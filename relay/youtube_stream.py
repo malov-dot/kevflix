@@ -1,20 +1,10 @@
-"""YouTube progressive playback and live relay (stdlib only; ffmpeg and yt-dlp run as hidden, below-normal-priority child processes).
+"""YouTube on-demand playback and live relay.
 
-Why this exists. relay/youtube_source.py used to download the WHOLE video before the TV could start. Measured on the installed
-0.4.65 server: about 30 s from the OK press to the first picture of a 12-minute video, minutes for long ones, and a live stream never
-played. Here a video starts while it is still arriving:
-
-  * RangeProxy   a loopback HTTP server. googlevideo throttles any read longer than 10 MiB to about 1.5x real time (measured: ranges
-                 of 10 MiB or less run at 30+ MB/s, one 20 MiB range or an open-ended one at 0.4 MB/s), which is exactly why yt-dlp
-                 reads in 10 MiB chunks. ffmpeg cannot do that by itself, so it reads this proxy, and the proxy asks YouTube for
-                 consecutive <= 10 MiB ranges. The proxy only serves the URLs registered for one download, on 127.0.0.1, behind a
-                 random path token, and only to googlevideo hosts over https.
-  * Streamer     one `ffmpeg -c copy` (no transcoding) that remuxes the video and audio inputs into ONE growing Matroska file at
-                 network speed. The segment producer of relay/tv.py plays from that file while it grows.
-  * MatroskaTail how many seconds of the growing file are really readable: an incremental reader of the file's own clusters (the
-                 smaller of the video and the audio track's newest block). The producer never starts a segment past this point.
-  * LiveHls      for a live stream: ONE ffmpeg reads the YouTube live HLS and writes a short-segment sliding HLS playlist into a
-                 per-session folder; relay/tv.py serves it through the signed /tv-media/<id>/ URLs.
+RangeSession owns the short-lived marker and loopback RangeProxy for one selection.
+FFmpeg seeks into the selected tracks for each requested window. RangeProxy sends
+bounded HTTPS byte requests to allowed media hosts and checks Content-Range before
+forwarding bytes. LiveHls handles broadcasts with a sliding playlist. Streamer and
+MatroskaTail describe the older growing-file implementation and are unused by new picks.
 """
 from __future__ import annotations
 
@@ -28,6 +18,7 @@ import shutil
 import subprocess
 import threading
 import time
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
@@ -37,7 +28,7 @@ BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 CHUNK_BYTES = 10 * 1024 * 1024               # the largest range googlevideo serves at full speed (what yt-dlp's http_chunk_size is)
 UPSTREAM_HOSTS = (".googlevideo.com",)       # nothing else is ever fetched by the proxy
 READABLE_MARGIN = 0.5                        # seconds past a segment's end that must be readable (B-frame reordering, audio frame)
-RETRIES = 5
+RETRIES = 2
 
 
 def host_allowed(host):
@@ -103,6 +94,7 @@ def _drain(proc, sink):
                 text = line.decode("utf-8", "replace").strip()
                 if text:
                     sink.append(text)
+            proc.stderr.close()
         except Exception:
             pass
     threading.Thread(target=run, daemon=True, name="ffmpeg-stderr").start()
@@ -114,10 +106,20 @@ def _drain(proc, sink):
 class Upstream:
     """One persistent HTTPS connection to googlevideo for ONE proxy request; `range(a, b)` yields the bytes of [a, b] inclusive."""
 
-    def __init__(self, source, timeout=30):
+    def __init__(self, source, timeout=3):
+        self.renewal = source.get("renewal")
+        self.kind = source.get("kind")
+        if self.renewal:
+            source = self.renewal.current[self.kind]
+        self.track = source
         self.url, self.headers, self.timeout = str(source["url"]), dict(source.get("headers") or {}), timeout
         self.total = source.get("length")
         self.conn, self.target = None, ""
+        self.cancelled = threading.Event()
+
+    def cancel(self):
+        self.cancelled.set()
+        self.close()
 
     def close(self):
         if self.conn is not None:
@@ -137,31 +139,51 @@ class Upstream:
 
     def range(self, start, end):
         response = None
+        renewed = False
         for _ in range(4):                                   # a media server may redirect to a nearer cache node
+            if self.cancelled.is_set():
+                raise OSError("Stream closed")
             if self.conn is None:
                 self._open()
+            conn = self.conn
+            if not conn or self.cancelled.is_set():
+                raise OSError("Stream closed")
             headers = {**self.headers, "Range": "bytes=%d-%d" % (start, end), "Accept-Encoding": "identity"}
             try:
-                self.conn.request("GET", self.target, headers=headers)
-                response = self.conn.getresponse()
+                conn.request("GET", self.target, headers=headers)
+                response = conn.getresponse()
             except (OSError, http.client.HTTPException) as error:
                 self.close()
                 raise OSError(str(error) or error.__class__.__name__)
+            if response.status in (403, 410) and self.renewal and not renewed:
+                response.close()
+                self.close()
+                if self.cancelled.is_set():
+                    raise OSError("Stream closed")
+                self.track = self.renewal.refresh(self.kind, self.track)
+                self.url = self.track["url"]
+                self.headers = dict(self.track.get("headers") or {})
+                renewed = True
+                continue
             if response.status in (301, 302, 303, 307, 308) and response.getheader("Location"):
                 self.url = urljoin(self.url, response.getheader("Location"))
-                response.read()
+                response.close()
                 self.close()
                 continue
             break
-        if response is None or response.status not in (200, 206) or (response.status == 200 and start > 0):
+        if response is None or response.status != 206:
             status = getattr(response, "status", 0)
+            if response is not None:
+                response.close()
             self.close()
-            raise OSError("YouTube answered HTTP %s" % status)
-        found = re.fullmatch(r"bytes \d+-\d+/(\d+)", response.getheader("Content-Range") or "")
-        if found:
-            self.total = int(found.group(1))
-        elif response.status == 200 and response.getheader("Content-Length"):
-            self.total = int(response.getheader("Content-Length"))
+            raise OSError("YouTube did not serve a byte range (HTTP %s)" % status)
+        found = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", response.getheader("Content-Range") or "")
+        if (not found or int(found[1]) != start or int(found[2]) != end or int(found[3]) <= end
+                or (self.total and int(found[3]) != self.total)):
+            response.close()
+            self.close()
+            raise OSError("YouTube returned an inconsistent byte range")
+        self.total = int(found[3])
         remaining = end - start + 1
         try:
             while remaining > 0:
@@ -201,6 +223,57 @@ def parse_range(header, total):
     return start, end, True
 
 
+_sessions = {}
+_sessions_lock = threading.Lock()
+
+
+def range_session(path):
+    """Only an in-process registration can resolve a stream. Files never contain URLs."""
+    with _sessions_lock:
+        session = _sessions.get(str(Path(path).resolve()))
+    if session is None:
+        raise ValueError("YouTube stream has ended. Reopen the video.")
+    return session
+
+
+class RangeSession:
+    """Per-playback seekable inputs. No source file is downloaded or appended.
+    The small, unique marker fences the job and its cached chunks to this selection."""
+
+    def __init__(self, folder, inputs, metadata, proxy=None):
+        self.metadata = metadata
+        self.proxy = proxy or RangeProxy(chunk=512 * 1024)
+        self.renewal = inputs[0].get("renewal") if inputs else None
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        if [v["kind"] for v in inputs] not in (["video", "audio"], ["muxed"]):
+            raise ValueError("Unsupported YouTube stream layout")
+        with tempfile.NamedTemporaryFile(dir=folder, suffix=".kvstream", delete=False) as marker:
+            self.path = Path(marker.name).resolve()
+            marker.write(secrets.token_bytes(32))
+        try:
+            for item in inputs:
+                self.proxy.add(item["kind"], item["url"], item.get("headers"), item.get("length"),
+                               renewal=self.renewal)
+            self.proxy.start()
+            self.video = self.proxy.url_for(inputs[0]["kind"])
+            self.audio = self.proxy.url_for(inputs[-1]["kind"])
+            self.audio_index = 0 if len(inputs) == 2 else 1
+            with _sessions_lock:
+                _sessions[str(self.path)] = self
+        except Exception:
+            self.close()
+            raise
+
+    def close(self):
+        with _sessions_lock:
+            _sessions.pop(str(self.path), None)
+        if self.renewal:
+            self.renewal.close()
+        self.proxy.stop()
+        self.path.unlink(missing_ok=True)
+
+
 class RangeProxy:
     """See the module doc. `upstream` builds the connection object (tests pass a fake with `range(a, b)`, `size()` and `close()`)."""
 
@@ -208,10 +281,12 @@ class RangeProxy:
         self.token = secrets.token_urlsafe(12)
         self.sources, self._upstream, self.chunk = {}, upstream, int(chunk)
         self.closed = threading.Event()
+        self._active, self._lock = set(), threading.Lock()
         self.server, self.port, self.bytes_served = None, 0, 0
 
-    def add(self, name, url, headers=None, length=None, content_type="application/octet-stream"):
-        self.sources[str(name)] = {"url": url, "headers": headers or {}, "length": length, "type": content_type}
+    def add(self, name, url, headers=None, length=None, content_type="application/octet-stream", *, renewal=None):
+        self.sources[str(name)] = {"url": url, "headers": headers or {}, "length": length, "type": content_type,
+                                   "kind": name, "renewal": renewal}
 
     def url_for(self, name):
         return "http://127.0.0.1:%d/%s/%s" % (self.port, self.token, name)
@@ -241,6 +316,9 @@ class RangeProxy:
 
     def stop(self):
         self.closed.set()
+        with self._lock:
+            for upstream in self._active:
+                getattr(upstream, "cancel", upstream.close)()
         server, self.server = self.server, None
         if server is not None:
             try:
@@ -266,6 +344,10 @@ class RangeProxy:
         if source is None:
             return self._fail(handler, 404)
         upstream = self._upstream(source)
+        with self._lock:
+            if self.closed.is_set():
+                return self._fail(handler, 410)
+            self._active.add(upstream)
         try:
             total = int(source.get("length") or 0) or upstream.size()
             try:
@@ -291,12 +373,15 @@ class RangeProxy:
                 before = position
                 try:
                     for piece in upstream.range(position, stop):
+                        if self.closed.is_set():
+                            return
                         try:
                             handler.wfile.write(piece)
                         except OSError:                       # ffmpeg went away (stopped, or finished): nothing more to do
                             return
                         position += len(piece)
                         self.bytes_served += len(piece)
+                    failures = 0
                 except OSError as error:
                     upstream.close()
                     failures = failures + 1 if position == before else 1
@@ -304,11 +389,15 @@ class RangeProxy:
                         logging.warning("YouTube range proxy gave up: %s", error)
                         handler.close_connection = True
                         return
-                    self.closed.wait(min(3.0, 0.4 * failures))
+                    # A new connection starts at the first unsent byte. Long
+                    # backoffs here consume the player's entire startup buffer.
+                    self.closed.wait(0.12 * failures)
         except OSError as error:
             logging.warning("YouTube range proxy: %s", error)
             handler.close_connection = True
         finally:
+            with self._lock:
+                self._active.discard(upstream)
             upstream.close()
 
 
@@ -441,7 +530,7 @@ def remux_command(ffmpeg, urls, out_path):
 
 
 def live_command(ffmpeg, urls, folder, codec, codec_options, *, threads, segment_seconds, list_size, height, maxrate, bufsize):
-    """ONE ffmpeg: the live HLS in, a TV-compatible sliding HLS (H.264 + AAC stereo, `segment_seconds` segments) out."""
+    """Remux the encoded picture and AAC into a sliding HLS window. AV1 needs fragmented MP4."""
     folder = Path(folder)
     command = [str(ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-rw_timeout", "15000000"]
     for url in urls:
@@ -456,8 +545,15 @@ def live_command(ffmpeg, urls, folder, codec, codec_options, *, threads, segment
                 "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2", "-sn", "-dn",
                 "-f", "hls", "-hls_time", "%g" % float(segment_seconds), "-hls_list_size", str(int(list_size)),
                 "-hls_delete_threshold", "3", "-start_number", "0",
-                "-hls_flags", "delete_segments+independent_segments+omit_endlist+temp_file",
-                "-hls_segment_type", "mpegts", "-hls_segment_filename", str(folder / "seg%06d.ts"), "-y", str(folder / "live.m3u8")]
+                "-hls_flags", "delete_segments+independent_segments+omit_endlist+temp_file"]
+    av1 = codec == "av1_nvenc"
+    if av1:
+        command += ["-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init.mp4"]
+    else:
+        command += ["-hls_segment_type", "mpegts"]
+    # FFmpeg resolves a relative init filename against the last '/' in the playlist path, even on Windows.
+    command += ["-hls_segment_filename", (folder / ("seg%06d.m4s" if av1 else "seg%06d.ts")).as_posix(),
+                "-y", (folder / "live.m3u8").as_posix()]
     return command
 
 
@@ -586,7 +682,7 @@ class LiveHls:
         out = []
         for offset, (name, seconds) in enumerate(parsed["segments"]):
             path = self.folder / Path(name).name
-            if path.suffix == ".ts" and path.is_file():
+            if (path.suffix == ".ts" or (path.suffix == ".m4s" and (self.folder / "init.mp4").is_file())) and path.is_file():
                 out.append((parsed["sequence"] + offset, seconds, path))
         return out, parsed["target"]
 

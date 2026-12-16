@@ -335,7 +335,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.app.tv.youtube_cancel()
                 return self.json_response(host.resume() if host is not None else {"state": "stopped", "handoff": False})
             if action == "cancel":
-                return self.json_response({"cancelled": bool(self.app.tv.youtube_cancel())})
+                return self.json_response({"cancelled": bool(self.app.tv.youtube_cancel(data.get("video_id")))})
             if action == "rate":                               # the YouTube-style Like / Dislike buttons: the PC's signed-in YouTube does it
                 from . import youtube_account as account
                 try:
@@ -456,7 +456,7 @@ class Handler(BaseHTTPRequestHandler):
         from . import youtube_video as video
         key, fmt = self.headers.get("Sec-WebSocket-Key", ""), str(query.get("format", "avc"))
         if "websocket" not in self.headers.get("Upgrade", "").lower() or not key or fmt not in video.FORMATS:
-            return self.json_response({"error": "A WebSocket request with format avc or fmp4 is needed"}, 400)
+            return self.json_response({"error": "A WebSocket request with format jpeg, avc or fmp4 is needed"}, 400)
         self.send_response(101, "Switching Protocols")
         self.send_header("Upgrade", "websocket")
         self.send_header("Connection", "Upgrade")
@@ -534,7 +534,7 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json_response(self.app.tv.catalog.alphabet(**{k: v for k, v in query.items()
                         if k in ("section", "query", "genre", "year", "collection")}))
                 if path == "/tv-api/plex/poster":
-                    content, kind = self.app.tv.plex_poster(query["key"])
+                    content, kind = self.app.tv.plex_poster(query["key"], grid=query.get("size") == "grid")
                     return self.bytes_response(content, kind, cache="private, max-age=86400")   # F24: the TV keeps it for a day
                 if path == "/tv-api/settings":
                     return self.json_response({"plex_url": self.app.config["plex"]["url"],

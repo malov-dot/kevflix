@@ -6,6 +6,7 @@ import json
 import sys
 import threading
 from pathlib import Path
+from . import russian
 
 from .ct2_policy import (CUDA_COMPUTE_TYPE, policy_metadata as ct2_policy_metadata,
                          require_loaded_runtime, require_runtime)
@@ -246,9 +247,11 @@ def row_max_words(value):
     return value
 
 
-def qwen3_prompt(text, language, max_words=None, min_words=None):
+def qwen3_prompt(text, language, max_words=None, min_words=None, context=''):
     """The exact user message of the approved demo prompt (max_words: the concise variant for one over-long line; min_words, when
     there is no max_words: the fuller variant for one far-too-short line)."""
+    if iso(language) == 'ru':
+        return russian.prompt(text, context, row_max_words(max_words), row_max_words(min_words))
     if row_max_words(max_words) is not None and row_max_words(min_words) is not None and min_words <= max_words:
         return QWEN3_TIMED_TEMPLATE.format(language=qwen3_language_name(language), text=text,
                                            range=('about %d' % max_words) if min_words == max_words
@@ -260,17 +263,26 @@ def qwen3_prompt(text, language, max_words=None, min_words=None):
     return QWEN3_PROMPT_TEMPLATE.format(language=qwen3_language_name(language), text=text)
 
 
-def qwen3_policy(quantization='none'):
+def shared_preparation(settings):
+    data = getattr(settings, 'data', settings)
+    return (data.get('gpu_lease') or {}).get('sem_mode') == 'keystone'
+
+
+def qwen3_batch_size(settings):
+    return 2 if shared_preparation(settings) else QWEN3_MAX_BATCH
+
+
+def qwen3_policy(quantization='none', *, batch=QWEN3_MAX_BATCH):
     """Everything that decides what a cached translation means; hashed into the analysis cache namespace.
 
-    quantization 'none' returns exactly the policy that existed before the int8 mode (so bf16 cache entries and engine
-    identities are unchanged); 'int8' changes basis and precision and adds the quantization scheme, so int8 and bf16
-    translations can never share a cache namespace."""
+    The Russian policy digest covers prompt construction and validation. The
+    int8 basis and precision keep its cache distinct from bf16."""
     policy = {'engine': 'qwen3', 'basis': QWEN3_BASIS, 'precision': 'torch.bfloat16', 'device': 'cuda only, no CPU fallback',
               'prompt': QWEN3_PROMPT_TEMPLATE, 'language_names': dict(sorted(QWEN3_LANGUAGE_NAMES.items())),
+              'russian_policy': hashlib.sha256(Path(russian.__file__).read_bytes()).hexdigest(),
               'chat_template': 'tokenizer.apply_chat_template(tokenize=False, add_generation_prompt=True, enable_thinking=False)',
               'decoding': {'do_sample': False, 'max_new_tokens': QWEN3_MAX_NEW_TOKENS},
-              'batching': 'left padded, at most %d rows per generate(); rows are independent' % QWEN3_MAX_BATCH,
+              'batching': 'left padded, at most %d rows per generate(); rows are independent' % batch,
               'limits': {'input_chars': QWEN3_MAX_INPUT_CHARS, 'input_tokens': QWEN3_MAX_INPUT_TOKENS},
               'output': 'surrounding quote pair and <think> block removed; empty or truncated output is refused'}
     if check_quantization(quantization) == 'int8':
@@ -285,9 +297,9 @@ def qwen3_policy(quantization='none'):
     return policy
 
 
-def qwen3_policy_text(quantization='none'):
+def qwen3_policy_text(quantization='none', *, batch=QWEN3_MAX_BATCH):
     """One cache-policy string: names the engine and pins the full policy by hash."""
-    digest = hashlib.sha256(json.dumps(qwen3_policy(quantization), sort_keys=True).encode('utf-8')).hexdigest()
+    digest = hashlib.sha256(json.dumps(qwen3_policy(quantization, batch=batch), sort_keys=True).encode('utf-8')).hexdigest()
     label = 'int8-weights' if quantization == 'int8' else 'bf16'
     return 'qwen3-8b %s greedy max_new_tokens=%d to English; policy sha256=%s' % (label, QWEN3_MAX_NEW_TOKENS, digest)
 
@@ -365,7 +377,7 @@ def qwen3_int8_budget(config, *, batch=QWEN3_MAX_BATCH, input_tokens=QWEN3_MAX_I
             'batch_rows': batch, 'prompt_tokens': prompt_tokens, 'new_tokens': new_tokens}
 
 
-def qwen3_model_report(model_dir, quantization='none'):
+def qwen3_model_report(model_dir, quantization='none', *, batch=QWEN3_MAX_BATCH):
     """Static check of a user-supplied Qwen3-8B directory. Imports no model library, never reads weights.
 
     Returns {'ok', 'problems', 'path', 'shard_files', 'weights_bytes', 'footprint_mib', 'quantization'} (plus
@@ -435,7 +447,7 @@ def qwen3_model_report(model_dir, quantization='none'):
         report['footprint_mib'] = None
         if metadata is not None:
             try:
-                budget = qwen3_int8_budget(metadata)
+                budget = qwen3_int8_budget(metadata, batch=batch)
             except (KeyError, TypeError, ValueError, ZeroDivisionError) as error:
                 problems.append('config.json lacks the usable Qwen3 shapes for the int8 VRAM estimate (%s: %s)'
                                 % (type(error).__name__, error))
@@ -776,7 +788,7 @@ class Qwen3Translator:
     production loader builds and names the basis returned with every translation (qwen3_basis); an injected loader owns
     what it builds."""
 
-    def __init__(self, model_dir, device='cuda:0', *, loader=None, quantization='none'):
+    def __init__(self, model_dir, device='cuda:0', *, loader=None, quantization='none', batch=QWEN3_MAX_BATCH):
         backend, index = model_device(device)
         if backend != 'cuda':
             raise MovieConfigurationError('translation_qwen3_cuda_only',
@@ -784,6 +796,8 @@ class Qwen3Translator:
         self.model_dir, self.device_name = str(model_dir), 'cuda:%d' % index
         self.quantization = check_quantization(quantization)
         self._loader = loader
+        self.batch = batch
+        self.parked = False
         self._lock = threading.RLock()
         self.tokenizer = self.model = self.state = None
         self.eos_ids = set()
@@ -846,15 +860,20 @@ class Qwen3Translator:
             if early is not None:
                 results[index] = early
             else:
-                work.setdefault((text, code, words, fuller), []).append(index)
+                context = row[4][:140] if code == 'ru' and len(row) > 4 and isinstance(row[4],str) else ''
+                work.setdefault((text, code, words, fuller, context), []).append(index)
         if not work:
             return results
         with self._lock:
             self.load()
             sized = []
-            for (text, code, words, fuller), indices in work.items():
+            for (text, code, words, fuller, context), indices in work.items():
                 try:
                     tokens = len(self.tokenizer(text, add_special_tokens=False)['input_ids'])
+                    if code == 'ru':
+                        message = qwen3_prompt(text, code, words, fuller, context)
+                        tokens = max(tokens, len(self.tokenizer(message, add_special_tokens=False)['input_ids'])
+                                     - QWEN3_PROMPT_OVERHEAD_TOKENS + 24)
                 except Exception as error:
                     self._settle(results, indices, backend_fault('translation', error, self.device_name))
                     continue
@@ -862,12 +881,12 @@ class Qwen3Translator:
                     self._settle(results, indices, MovieContentFallback('translation_input_too_long',
                                                                         'Dialogue is too long for one translation'))
                 else:
-                    sized.append((tokens, text, code, words, fuller, indices))
+                    sized.append((tokens, (text, code, words, fuller, context), indices))
             sized.sort(key=lambda item: item[0])         # similar lengths share a batch: less padding
-            for start in range(0, len(sized), QWEN3_MAX_BATCH):
-                chunk = sized[start:start + QWEN3_MAX_BATCH]
-                outcomes = self._run([(text, code, words, fuller) for _, text, code, words, fuller, _ in chunk])
-                for (_, _, _, _, _, indices), outcome in zip(chunk, outcomes):
+            for start in range(0, len(sized), self.batch):
+                chunk = sized[start:start + self.batch]
+                outcomes = self._run([item for _, item, _ in chunk])
+                for (_, _, indices), outcome in zip(chunk, outcomes):
                     self._settle(results, indices, outcome)
         return results
 
@@ -901,15 +920,38 @@ class Qwen3Translator:
         new = generated[:, encoded['input_ids'].shape[-1]:]
         texts, identifiers = tokenizer.batch_decode(new, skip_special_tokens=True), new.tolist()
         outcomes = []
-        for text, ids in zip(texts, identifiers):
+        for item, text, ids in zip(items, texts, identifiers):
             if self.eos_ids and len(ids) >= QWEN3_MAX_NEW_TOKENS and not self.eos_ids.intersection(ids):
                 outcomes.append(MovieContentFallback('translation_truncated',
                                                      'The translation did not finish within %d tokens' % QWEN3_MAX_NEW_TOKENS))
                 continue
             english = clean_translation(text)
+            if english and item[1] == 'ru':
+                reason = russian.problem(item[0],english)
+                if reason:
+                    outcomes.append(MovieContentFallback('translation_unfaithful',reason))
+                    continue
             outcomes.append((english, qwen3_basis(self.quantization)) if english else
                             MovieContentFallback('translation_empty', 'Translation returned no English text'))
         return outcomes
+
+    def park_for_recognition(self, park):
+        """The serial analysis child switches working sets between requests, never mid-generation."""
+        with self._lock:
+            if self.model is None or self.parked == park:
+                return
+            # Make room for Whisper Turbo and its workspace. Preserve quantized buffers
+            # and scales exactly. A failed transfer cannot leave a mixed-device model usable.
+            try:
+                for block in self.model.model.layers[:12]:
+                    block.to('cpu' if park else self.device_name)
+                self.parked = park
+            except Exception as exc:
+                self.model = self.tokenizer = self.state = None
+                self.parked = False
+                raise backend_fault('translation_transfer', exc, self.device_name) from exc
+            finally:
+                self._release_cache()
 
     @staticmethod
     def _release_cache():
@@ -962,6 +1004,8 @@ class LanguageTools:
         self.ct2_runtime = require_runtime(sys.executable)
         self.ct2_loaded_runtime = None
         self.asr = None
+        self.asr_parked = False
+        self.share_vram = shared_preparation(config)
         self.translator = None
         self.qwen3 = None
         self._qwen3_loader = None                  # tests only: replaces load_qwen3
@@ -989,6 +1033,9 @@ class LanguageTools:
                                  'device':'cpu' if self.vad_requested else None,
                                  'backend':'faster-whisper-silero-filter'},
                   'supporting_cpu_work': ['text-language-detection', 'tokenization', 'audio-decoding']}
+        if self.share_vram:
+            report['asr_parked'] = self.asr_parked
+            report['translation_partly_parked'] = bool(self.qwen3 and self.qwen3.parked)
         if self.qwen3 is not None:                 # only a qwen3 run reports the engine; m2m100 reports are unchanged
             report['translation_engine'] = 'qwen3'
             if self.qwen3.quantization != 'none':  # a bf16 qwen3 report keeps its original keys
@@ -1015,6 +1062,11 @@ class LanguageTools:
 
     def _asr_model(self):
         """The Whisper model, loaded on first use (shared by speech() and language_id())."""
+        if self.share_vram and self.qwen3 is not None:
+            self.qwen3.park_for_recognition(True)
+        if self.asr_parked:
+            self.asr.model.load_model()
+            self.asr_parked = False
         if self.asr is None:
             from faster_whisper import WhisperModel
             import ctranslate2
@@ -1066,7 +1118,7 @@ class LanguageTools:
         except Exception as error:
             raise backend_fault('asr', error, self.device_name) from error
 
-    def speech(self, wav, language=None, *, vad=True, beam_size=5, task='transcribe'):
+    def speech(self, wav, language=None, *, vad=True, beam_size=5, task='transcribe', spoken_numbers=False):
         if beam_size not in (1,5):raise ValueError('Unsupported bounded ASR beam size')
         if task not in ('transcribe', 'translate'):
             raise MovieConfigurationError('asr_task_invalid', 'ASR task must be transcribe or translate')
@@ -1087,9 +1139,17 @@ class LanguageTools:
                 source_language = ''
             if task == 'translate' and getattr(self.asr.model, 'num_decoder_layers', None) == 4:
                 raise MovieConfigurationError('asr_translate_turbo_refused', 'Four-decoder-layer model refused for translate')
+            options = {}
+            if spoken_numbers and task == 'transcribe' and source_language == 'ru':
+                # Force a lexical reading of an ambiguous numeral. Keep the
+                # default non-speech suppression and all timestamp tokens.
+                vocab = self.asr.hf_tokenizer.get_vocab()
+                limit = vocab['<|endoftext|>']
+                options['suppress_tokens'] = [-1] + [i for token,i in vocab.items()
+                                                     if i < limit and re.search('[0-9]',token)]
             segments, info = self.asr.transcribe(
                 str(wav), language=source_language or None, task=task, beam_size=beam_size,
-                vad_filter=vad, word_timestamps=(task == 'transcribe'), condition_on_previous_text=False)
+                vad_filter=vad, word_timestamps=(task == 'transcribe'), condition_on_previous_text=False, **options)
             # Consume the generator inside the failure boundary: CUDA execution
             # happens here, not necessarily inside transcribe().
             values = [{"start": float(x.start), "end": float(x.end), "text": x.text.strip(),
@@ -1197,13 +1257,19 @@ class LanguageTools:
                                                   'translation_engine is qwen3 but translation_llm_model is not an '
                                                   'existing local Qwen3-8B folder')
                 self.qwen3 = Qwen3Translator(path, self.device_name, loader=self._qwen3_loader,
-                                             quantization=translation_quantization_of(settings))
+                                             quantization=translation_quantization_of(settings),
+                                             batch=qwen3_batch_size(settings))
             return self.qwen3
 
     def _qwen3_translate(self, rows):
         """Qwen3 rows [(text, language[, max_words[, min_words]])] -> aligned [(english, basis) | MovieFault]; load failures raise."""
         translator = self._qwen3_translator()
-        results = translator.translate_batch([(row[0], iso(row[1])) + tuple(row[2:4]) for row in rows])
+        if self.share_vram:
+            if self.asr is not None and not self.asr_parked:
+                self.asr.model.unload_model(to_cpu=True)
+                self.asr_parked = True
+            translator.park_for_recognition(False)
+        results = translator.translate_batch([(row[0], iso(row[1])) + tuple(row[2:5]) for row in rows])
         if translator.model is not None and self.translator is None:
             self.translator = translator               # device_report() shows the loaded Qwen3 model
             self.translation_state = dict(translator.state or {})
@@ -1218,6 +1284,7 @@ class LanguageTools:
         unresolved/unsupported language, empty or oversized text, empty or truncated model output, a generation
         failure. Only whole-call problems raise: a model that cannot be loaded or a missing CUDA device. 'en' rows pass
         through as (text, 'already-English'). With translation_engine 'm2m100' rows are translated one by one."""
+        rows = list(rows)
         results, pending = [None] * len(rows), []
         for index, row in enumerate(rows):
             try:
@@ -1235,8 +1302,11 @@ class LanguageTools:
         if not pending:
             return results
         if self.translation_engine() == 'qwen3':
-            outcomes = self._qwen3_translate([_qwen3_row(text, language, words, fuller)
-                                              for _, text, language, words, fuller in pending])
+            outcomes = self._qwen3_translate([
+                (text, language, words, fuller, rows[i]['context'])
+                if isinstance(rows[i], dict) and rows[i].get('context') and iso(language) == 'ru'
+                else _qwen3_row(text, language, words, fuller)
+                for i, text, language, words, fuller in pending])
             for (index, _, _, _, _), outcome in zip(pending, outcomes):
                 results[index] = outcome
         else:

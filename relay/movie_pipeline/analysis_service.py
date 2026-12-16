@@ -1111,9 +1111,10 @@ class LanguageClient(_Client):
         code, confidence, basis = self._call('text_language', {'text': str(text), 'declared': declared})
         return str(code), float(confidence), str(basis)
 
-    def speech(self, wav, language=None, *, vad=True, beam_size=5, task='transcribe'):
+    def speech(self, wav, language=None, *, vad=True, beam_size=5, task='transcribe', spoken_numbers=False):
         segments, info = self._call('speech', {'wav': _FileArg(wav), 'language': language, 'vad': bool(vad),
-                                               'beam_size': int(beam_size), 'task': task})
+                                                'beam_size': int(beam_size), 'task': task,
+                                                **({'spoken_numbers': True} if spoken_numbers else {})})
         return list(segments), dict(info)
 
     def generic_vad(self, wav):
@@ -1181,6 +1182,7 @@ class LanguageClient(_Client):
         for row in rows:
             if isinstance(row, dict):
                 payload.append({'text': row.get('text'), 'language': row.get('language'),
+                                **({'context': row['context']} if row.get('context') else {}),
                                 **({'max_words': row['max_words']} if row.get('max_words') is not None else {}),
                                 **({'min_words': row['min_words']} if row.get('min_words') is not None else {})})
             elif isinstance(row, (list, tuple)) and len(row) in (2, 3):

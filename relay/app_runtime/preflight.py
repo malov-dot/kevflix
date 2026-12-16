@@ -241,9 +241,9 @@ def preflight(install_root, profile, *, setup_only=False, child_python=None):
         if data.get(key) and not _exists(data[key]):
             missing.append('%s = %s' % (key, data[key]))
     if qwen3:
-        from ..language import qwen3_model_report     # light: no torch/transformers import, no weights read
+        from ..language import qwen3_model_report, qwen3_batch_size
         quantization = data.get('translation_quantization') or 'none'      # validated by Config: 'none' | 'int8'
-        report = qwen3_model_report(data.get('translation_llm_model'), quantization)
+        report = qwen3_model_report(data.get('translation_llm_model'), quantization, batch=qwen3_batch_size(data))
         if quantization == 'int8':
             weights_note = ('about %.1f GB of resident weights on the GPU (int8 weight-only decoder linears, bf16 '
                             'embeddings/norms/lm_head; the bf16 checkpoint is quantized while it is loaded)'

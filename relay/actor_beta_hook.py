@@ -5,6 +5,7 @@ relay.config.Config (__getitem__/.data/.resolve, no .get) and plain dicts. B's g
 factory are loaded only on the beta path, so the default relay import graph is unchanged.
 """
 import hashlib
+import json
 import importlib.util
 import sys
 import threading
@@ -275,10 +276,46 @@ def release_vox_engines(config, reason):
     return len(keepers)
 
 
+class CadenceRequestGuard:
+    """Admission for IPC only. Cannot spawn a child or allocate a movie GPU lease."""
+    allow_real_transport = False
+
+    def __init__(self, module, options, lane_available, gpu_free):
+        from .resource_budget import ResourceBudget
+        self.lock = threading.Lock()
+        self.lane_available = lane_available
+        self.hold = module.LeaseHold
+        self.budget = ResourceBudget(**options['budget'], reserve_gpu_mib=max(3072, options['reserve_mib']))
+        self.budget.gpu_free = gpu_free
+        self.closed = False
+        self.service = module.adapter_module('cadence_client').CadenceClient(options, service_check=self.check)
+
+    def check(self):
+        with self.lock:
+            if self.closed or self.lane_available() is not True:
+                raise self.hold('cadence_lane_unavailable', 'Movie request lane unavailable')
+            if self.budget.should_yield():
+                # A failed reading must be checked again before retry, even within the probe interval.
+                self.budget._gpu_checked = 0
+                raise self.hold('cadence_resource_hold', self.budget.reason)
+        return True
+
+    def release(self, reason='window_closed'):
+        self.closed = True
+        self.service.close()
+
+
 def movie_lease_guard_factory(config, module):
     """The Vox guard: one process-level JobLeaseKeeper per lease configuration, so ONE GPU lease and warm engines
     span the windows, chunks and verification retries of a job (review P2-1). No gpu_lease -> fails closed."""
     import functools
+    path = _lookup(config, 'actor_runtime_manifest')
+    if path and Path(path).is_file():
+        data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+        if data.get('transport') == 'cadence-local-v1':
+            options = module.adapter_module('factory').host_options(ConfigView(config))
+            # Only the IPC client can use this guard. Local GPU engines still need the v2 lease.
+            return functools.partial(CadenceRequestGuard, module, options)
     source = movie_lease_source(config)
     if source is None:
         return functools.partial(module.MovieLeaseGuard, lease_source=None)
@@ -977,12 +1014,13 @@ def make_actor_renderer(config, owner, *, pipeline_context=None, default_factory
     lane.acquire(holder, 0.0)
     try:
         guard = guard_factory(lane.available_for(holder), gpu_free=gpu_free)
+        service = {'transport': guard.service} if isinstance(guard, CadenceRequestGuard) else {}
         # Constructor/gate errors (source, stem, geometry, hash, layout, model provenance) propagate: fatal.
         context = dict(pipeline_context or {})
         if actor_engine(config) == 'vox':
             context['selection_module_sha256'] = selection_module_sha256()
         inner = automatic_factory(ConfigView(config), owner, pipeline_context=context,
-                                  resource_guard=guard, **caption_gate_kwargs(config))
+                                  resource_guard=guard, **service, **caption_gate_kwargs(config))
     except BaseException:
         lane.release(holder)
         raise

@@ -29,12 +29,25 @@ def _cfg(cfg, key):
         return DEFAULTS[key]
 
 
+def audio_seconds(session):
+    """The translator works on whole windows, even when HLS publishes smaller pieces."""
+    return session.get("plex_window_seconds") or session["segment_seconds"]
+
+
+def pieces_per_window(session):
+    return int(audio_seconds(session) // session["segment_seconds"])
+
+
+def audio_window(session, piece):
+    return piece // pieces_per_window(session)
+
+
 def _n(session):
-    return int(math.ceil(session["duration"] / session["segment_seconds"]))
+    return int(math.ceil(session["duration"] / audio_seconds(session)))
 
 
 def contiguous_ready_through(session, chunk_states, position):
-    seg = session["segment_seconds"]
+    seg = audio_seconds(session)
     i = int(position // seg)
     while chunk_states.get(i) in READY:
         i += 1
@@ -45,7 +58,7 @@ def plan_requests(session, chunk_states, now, cfg=None):
     """Ordered [(index, priority)]: playback chunk upward first, continues toward EOF.
     Paused viewer does not stop production. Bounded by producer_queue in-flight."""
     q = int(_cfg(cfg, "producer_queue"))
-    seg = session["segment_seconds"]
+    seg = audio_seconds(session)
     start = int(session["position"] // seg)
     inflight = sum(1 for v in chunk_states.values() if v in INFLIGHT)
     out = []
@@ -60,7 +73,7 @@ def plan_requests(session, chunk_states, now, cfg=None):
 
 def seek(session, chunk_states, target, epoch, cfg=None, explicit_play=False):
     """Never clears cached audio; epoch only invalidates obsolete pending playback requests."""
-    seg = session["segment_seconds"]
+    seg = audio_seconds(session)
     idx = int(target // seg)
     lead = float(_cfg(cfg, "seek_lead_seconds"))
     need = min(session["duration"], target + lead)
@@ -82,7 +95,7 @@ def startup_ready(session, chunk_states, cfg=None):
 
 def tracking(session, chunk_states, completions, position):
     """completions: [(wall_start, wall_end, processed_seconds)] injected timestamps."""
-    seg = session["segment_seconds"]
+    seg = audio_seconds(session)
     through = contiguous_ready_through(session, chunk_states, position)
     far = sum(1 for i, v in chunk_states.items() if v in READY and i * seg >= through)
     processed = sum(c[2] for c in completions)
@@ -187,7 +200,7 @@ def playable_through(session):
 
 def on_seek(session, store, jobs, cfg, now):
     """After the existing seek request. Keeps cached audio; latches whether the target audio was ready AT seek."""
-    seg = session["segment_seconds"]
+    seg = audio_seconds(session)
     index = int(session["position"] // seg)
     if session.get("speech_engine") in ("generic", "xtranslator") and session.get("job_id"):
         jobs.set_generic_start(session["job_id"], index)
@@ -293,7 +306,10 @@ def producer_queue(session, cfg):
 def start_seconds(cfg, session=None):
     on = gate_enabled(cfg) if session is None else gate_active(session, cfg)
     default = STARTUP_SECONDS if on else LEGACY_STARTUP_SECONDS
-    return _number(_tv(cfg, "actor_beta_start_seconds", default), default)
+    seconds = _number(_tv(cfg, "actor_beta_start_seconds", default), default)
+    if session and session.get("plex_window_seconds"):
+        return min(seconds, 2 * session["segment_seconds"])
+    return seconds
 
 
 def _window_lead(session, cfg, seconds):
@@ -323,8 +339,24 @@ def required_seconds(session, cfg):
         if latch["target_ready_at_seek"]:  # immediate once the target segment itself is muxed
             return min(1.0, remaining), "seek_ready_target"
         lead = float(_tv(cfg, "actor_beta_seek_lead_seconds", DEFAULTS["seek_lead_seconds"]))
+        if session.get("plex_window_seconds"):
+            # Resume uses the seek path. Count the unplayed portion of the
+            # target segment and one following piece, even off the 5 s grid.
+            lead = min(lead, start_seconds(cfg, session),
+                       2 * session["segment_seconds"] - session["position"] % session["segment_seconds"])
+            return min(lead, remaining), "seek_unready_target"
         return min(_window_lead(session, cfg, lead), remaining), "seek_unready_target"
     start = start_seconds(cfg, session)
+    if session.get("plex_window_seconds"):
+        # Plex publishes two short HLS pieces before starting. A dubbed piece
+        # requires a complete audio window or a checked dialogue-free opening.
+        return min(start, remaining), "plex_opening"
+    if session.get("job_id") and session["position"] <= 1e-6 and not session.get("start_index"):
+        ahead = session.get("_mux_ahead") or {}
+        if ahead.get("generation") == session.get("generation") and ahead.get("quiet_windows", 0) > 0:
+            return min(start, session["segment_seconds"], remaining), "quiet_opening"
+        if session.get("yt_range"):
+            return min(start, session["segment_seconds"], remaining), "youtube_first_window"
     explicit = _tv(cfg, "actor_beta_max_prefill_segments", None)
     if gate_active(session, cfg):
         # The startup lead is the owner's ~60 s; the old prefill cap applies only when it is configured explicitly.
@@ -347,6 +379,14 @@ def mux_limit(session, limit, cfg):
     return min(total, max(limit, min(need, current + MAX_EXTRA_MUX_SEGMENTS)))
 
 
+def production_limit(session, total):
+    if not session.get("yt_range"):
+        return total
+    # A paused TV must not keep fetching the rest of a film. Two future windows
+    # cover actor preparation while the current one plays.
+    return min(total, int(session["position"] // session["segment_seconds"]) + 3)
+
+
 def produce(session, store, jobs, cfg, now, lookahead=0):
     """Bounded production toward EOF, independent of viewer pause. Each coordinator.request also queues
     `lookahead` following chunks; in-flight is re-read from the store after every request so the real
@@ -355,8 +395,10 @@ def produce(session, store, jobs, cfg, now, lookahead=0):
         return []
     session["producer_at"] = now
     queue = producer_queue(session, cfg)
-    seg = session["segment_seconds"]
-    total = int(math.ceil(session["duration"] / seg))
+    seg = audio_seconds(session)
+    if session.get("yt_range"):
+        lookahead = 0  # Coordinator.request adds no implicit windows for range sessions.
+    total = production_limit(session, int(math.ceil(session["duration"] / seg)))
     start = int(session["position"] // seg)
     requested = []
     states, rows = chunk_states(store, session["job_id"])
@@ -613,35 +655,51 @@ def choose_encoder(requested, *, nvenc_listed, free_vram_mib, min_free_mib, hdr_
 # ============================== picture path: codec choice (pure) ============================================
 HEVC_FAILURES = 2                 # player failure reports in one HEVC generation (both decoders tried) before H.264 returns
 PROBE_HEVC_CLIP = "hevc10_2160p24"   # relay/tv_probe.py CLIPS: HEVC Main10 4K 24 fps, played through MediaSource by the TV's decode test
-_PROBE_OK = re.compile(r"ok (\d+)x(\d+) adv ([0-9.]+)s dec (\d+|\?) drop (\d+|\?)")
+_PROBE_OK = re.compile(r"ok (\d+)x(\d+) adv (\d+(?:\.\d+)?)s dec (\d+|\?) drop (\d+|\?)")
 
 
 def probe_passes_hevc(probe):
     """True when the TV's stored decode-test report shows that the HEVC Main10 clip really played: the text made by
     SemTvProbe.describe() starts with 'ok', the picture was at least 1920 wide, playback advanced 1.5 s or more and,
     when the TV reports frame counts, no more than a quarter of the frames were dropped."""
-    match = _PROBE_OK.match(str((probe or {}).get(PROBE_HEVC_CLIP) or ""))
+    return _clip_played(probe, PROBE_HEVC_CLIP)
+
+
+def _clip_played(probe, name, min_width=1920, min_height=0):
+    match = _PROBE_OK.match(str((probe or {}).get(name) or ""))
     if not match:
         return False
     width, advanced, decoded, dropped = int(match.group(1)), float(match.group(3)), match.group(4), match.group(5)
-    if width < 1920 or advanced < 1.5:
+    if width < min_width or int(match.group(2)) < min_height or advanced < 1.5:
         return False
-    if decoded != "?" and dropped != "?" and int(decoded) > 0 and int(dropped) * 4 > int(decoded):
+    if decoded != "?" and (int(decoded) == 0 or (dropped != "?" and int(dropped) * 4 > int(decoded))):
         return False
     return True
 
 
-def choose_codec(setting, *, encoder, hevc_nvenc_listed, device_ok, device_failed=False, pinned=None, short_segments=False):
-    """('hevc'|'h264', reason). 'h264' keeps the MPEG-TS stream. 'auto' gives HEVC Main10 in fMP4 only when this TV
+def probe_passes_av1(probe, height, hdr):
+    if hdr:
+        return _clip_played(probe, "av1_10_2160p60", 3840, 2160)
+    return (_clip_played(probe, "av1_2160p60", 3840, 2160)
+            or (height <= 1080 and _clip_played(probe, "av1_1080p60", 1920, 1080)))
+
+
+def choose_codec(setting, *, encoder, hevc_nvenc_listed, device_ok, device_failed=False, pinned=None, short_segments=False,
+                 av1_nvenc_listed=False, av1_ok=False, av1_failed=False):
+    """Prefer hardware AV1 for a verified TV. 'h264' keeps the MPEG-TS stream. 'auto' gives HEVC Main10 in fMP4 when this TV
     passed the HEVC Main10 test, NVENC encodes this playback and ffmpeg lists hevc_nvenc. 'hevc' forces it (a test
     switch: no TV test needed, libx265 when NVENC is not usable). A playback that already fell back, a TV whose last
-    HEVC playback failed, and the YouTube fast-start / live profiles stay H.264."""
+    HEVC playback failed, and YouTube sessions without qualified AV1 use H.264."""
     if pinned:
         return "h264", "this playback fell back to H.264 (%s)" % (pinned,)
+    if setting in ("auto", "av1") and encoder == "nvenc" and av1_nvenc_listed and av1_ok and not av1_failed:
+        return "av1", "TV passed AV1 decode test and av1_nvenc is available"
+    if setting == "av1":
+        return "h264", "AV1 unavailable, unverified or failed on this TV"
     if setting not in ("auto", "hevc"):
         return "h264", "tv.video_codec is h264"
     if short_segments:
-        return "h264", "YouTube fast-start and live sessions stay H.264 MPEG-TS"
+        return "h264", "YouTube uses H.264 MPEG-TS when AV1 is unavailable"
     if setting == "hevc":
         return "hevc", "tv.video_codec forces HEVC"
     if device_failed:
@@ -656,7 +714,7 @@ def choose_codec(setting, *, encoder, hevc_nvenc_listed, device_ok, device_faile
 def status_fields(session, store, cfg, now):
     """Exact BACKEND-CONTRACT.json keys (unchanged) plus the run-ahead keys (additive). Playable lead = muxed
     segments of this generation, not store audio."""
-    seg, duration, position = session["segment_seconds"], session["duration"], session["position"]
+    seg, duration, position = audio_seconds(session), session["duration"], session["position"]
     states, rows = chunk_states(store, session.get("job_id"))
     remaining = max(0.0, duration - position)
     lead = max(0.0, playable_through(session) - position)
@@ -699,12 +757,15 @@ def status_fields(session, store, cfg, now):
                   "startable_rule": rule}}
     if gate is not None:
         fields.update(gate["fields"])
+    if session.get("plex_window_seconds"):
+        fields["start_threshold_seconds"] = fields["buffer_required_seconds"]
+        fields["audio_window_seconds"] = audio_seconds(session)
     return fields
 
 
 def _gate(session, rows, cfg, now, *, lead, remaining, base_required, base_rule, audio_through, paused, store=None):
     """Throughput-aware gate: rho from speech-bearing production samples and from non-cached mux timings."""
-    seg, duration, position = session["segment_seconds"], session["duration"], session["position"]
+    seg, duration, position = audio_seconds(session), session["duration"], session["position"]
     fast = _number(_tv(cfg, "start_gate_fast_rho", FAST_RHO), FAST_RHO, 1.0, 10.0)
     low_water = _number(_tv(cfg, "low_water_seconds", LOW_WATER_SECONDS), LOW_WATER_SECONDS, 0.0, 600.0)
     window = int(_number(_tv(cfg, "rho_window_chunks", RHO_WINDOW), RHO_WINDOW, 2, 64))
@@ -748,6 +809,13 @@ def _gate(session, rows, cfg, now, *, lead, remaining, base_required, base_rule,
     rebuffering = bool(latched.get("rebuffering")) and latched.get("epoch") == epoch and started
     parked_at = session.get("_mux_parked_at")
     ceiling = None if isinstance(parked_at, bool) or not isinstance(parked_at, (int, float)) else parked_at - position
+    if session.get("yt_range"):
+        horizon = production_limit(session, math.ceil(duration / seg)) * seg - position
+        ceiling = min(ceiling, horizon) if ceiling is not None and ceiling > 0 else horizon
+    if session.get("plex_window_seconds"):
+        # A single slow cold-start sample must not turn into an estimate over
+        # the entire film. Keep actual stall handling after playback begins.
+        max_need = min(max_need, seg if started and rho is not None and rho < 1 else base_required)
     decision = gate_decision(remaining=remaining, lead=lead, base_required=base_required, base_rule=base_rule, rho=rho,
                              started=started, rebuffering=rebuffering, fast_rho=fast, low_water=low_water,
                              lead_ceiling=ceiling, max_need=max_need)

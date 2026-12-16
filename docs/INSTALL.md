@@ -108,7 +108,7 @@ A third key, used only with "translation_engine": "qwen3", trades a little trans
 - One app guard owns the app's lifetime. It registers the active instance in the profile and runs the server.
 - The movie GPU lease is held inside the server. Only the GPU workers (Demucs, Vox) run in the lease's job.
 - If Sem starts, or VRAM runs short, those workers stop. The server keeps playing cached, published and original audio.
-- gpu_lease.sem_mode is "absent" when Sem is shut down for movies, and "running" (with gpu_lease.status_file) otherwise.
+- Independent installs use `gpu_lease.sem_mode` of `absent` when Sem is closed or `running` with a compatible live status file. Shared E1 installs use [Keystone reservations](AV1-AND-VOX.md#movie-preparation-with-shared-e1) and the authenticated voice worker.
 
 **Stopping.** Stop-KevFLIX.cmd (scripts/stop_worker.py) stops only the registered, validated KevFLIX instance. It reports "stopped", "not stopped" with the reason, or "no active instance". A stale entry is removed without signalling any process.
 
@@ -143,7 +143,7 @@ Do not open the worker to the public internet. Permit its configured port only f
 
 ## TV installation
 
-Version 0.4.71 remembers a successful PC address and opens directly into KevFLIX on future launches. The address form appears on first use, when the PC is unreachable, or from Settings > Change PC address. A paired TV keeps its pairing and starts on Home. Update the TizenBrew module or standalone WGT to receive bootstrap/launcher changes; worker-only interface updates do not replace the TV launcher.
+The TV launcher remembers a successful PC address and opens directly into KevFLIX on future launches. The address form appears on first use, when the PC is unreachable, or from Settings > Change PC address. A paired TV keeps its pairing and starts on Home. Update the TizenBrew module or standalone WGT to receive bootstrap/launcher changes; worker-only interface updates do not replace the TV launcher.
 
 Target API baseline: Tizen 6.5 or newer. TizenBrew integration was written against its documented application-module format and the v2.0.5 release; installation has not been exercised.
 

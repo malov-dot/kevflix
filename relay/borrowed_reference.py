@@ -34,6 +34,14 @@ def _refined_label(cue):
     return label if isinstance(label, str) and label.strip() else None
 
 
+def _ambiguous_overlap(cue):
+    """A raw majority label on a mostly shared interval cannot identify a solo voice."""
+    if not cue.get('overlap_relaxed'):
+        return False
+    length = float(cue['end']) - float(cue['start'])
+    return float(cue.get('overlap_seconds') or 0) >= .5 * length
+
+
 def _dominant_raw_label(cue, speech_regions):
     from .actor_pipeline import dominant_reference_label
     try:
@@ -73,6 +81,7 @@ def choose_reference_donors(cues, refused_ids, usable, speech_regions, *, max_ga
         if cue['id'] not in refused_ids:
             continue
         mine, mine_refined = label_of(cue, speech_regions), _refined_label(cue)
+        require_refined = strict and _ambiguous_overlap(cue)
         begin, stop = span(cue)
         ranked = []
         for donor in donors:
@@ -87,6 +96,8 @@ def choose_reference_donors(cues, refused_ids, usable, speech_regions, *, max_ga
             f1, f2 = cue.get('f0_median_hz'), donor.get('f0_median_hz')
             far = bool(f1 and f2 and abs(12 * math.log2(float(f1) / float(f2))) > DONOR_PITCH_SEMITONES)
             if strict and (not same or relation == 'contradicts' or far):
+                continue
+            if require_refined and relation != 'same':
                 continue
             # F15: two lines the film map puts under different film speakers never share a reference (a refusal only: lines
             # without a film speaker are judged exactly as before)
@@ -123,6 +134,8 @@ def borrowed_voice(cue, voices, all_cues):
         return None
     donor = all_cues.get(donor_id)
     if not isinstance(donor, dict) or donor.get('speaker') != ident:
+        return None
+    if _ambiguous_overlap(cue) and (not _refined_label(cue) or _refined_label(cue) != _refined_label(donor)):
         return None
     return voice
 

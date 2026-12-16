@@ -1,0 +1,733 @@
+"""Russian dialogue boundaries and source-only context for English dubbing."""
+import re
+
+_HUNDREDS = ('','сто','двести','триста','четыреста','пятьсот','шестьсот','семьсот','восемьсот','девятьсот')
+
+def _lexical_evidence(rows, offset, word, hundred):
+    tokens = [w for row in rows for w in row.get('words',())]
+    return any(_word(a) == 'тысяч' and _word(b) == hundred
+               and b.get('probability',0) >= .80
+               and a['start'] + offset < word['end'] and b['end'] + offset > word['start']
+               for a,b in zip(tokens,tokens[1:]))
+
+def _overlapping_echo(segments, index, word, hundred, read_full):
+    """A short ASR segment overlapping the corrected number can be a
+    misaligned echo. Realign only when a wider reading actually hears the
+    same quantity twice, with the second wholly inside the available gap."""
+    if index+1 >= len(segments):
+        return None
+    current, following = segments[index:index+2]
+    if (len(following.get('words') or []) != 1 or following['start'] >= word['end']
+            or following['start'] < word['start'] or following['end']-following['start'] > .8
+            or following['words'][0].get('probability',1) >= .9):
+        return None
+    limit = min(following['end']+1.5,segments[index+2]['start'] if index+2 < len(segments) else float('inf'))
+    wide = read_full()
+    if not _lexical_evidence(wide,0,word,hundred):
+        return None
+    for row in wide:
+        ws = row.get('words') or []
+        if (len(ws)==2 and [_word(t) for t in ws]==['тысяч',hundred]
+                and current['end'] <= row['start'] < row['end'] <= limit
+                and row['start'] <= following['end']+1
+                and ws[0].get('probability',0)>=.55 and ws[1].get('probability',0)>=.90):
+            return dict(row,recognition_pass='confirmed-number-echo')
+    return None
+
+def _recheck_split_hundred(segments, duration, reread, checks):
+    """A filler plus a spoken hundred can be misheard as one word plus 100.
+    Only restore a previously mentioned value when two aligned re-decodes agree
+    on the filler, the number and the words on both sides. Keep timestamps."""
+    for i, seg in enumerate(segments):
+        words = seg.get('words') or []
+        for j in range(2, len(words)-1):
+            lead, num = words[j-1:j+1]
+            if (_word(num) != '100' or num.get('probability',1) >= .75
+                    or lead.get('probability',1) >= .55 or _word(lead) in {'ну','около','примерно'}
+                    or num['end']-lead['start'] > .7):
+                continue
+            recent = {_word(w) for row in segments[:i+1] for w in row.get('words',[])
+                      if 0 <= lead['start'] - w['end'] <= 15}
+            if not any(str(k*100) in recent for k in range(2,10)):
+                continue
+            left, right = _word(words[j-2]), _word(words[j+1])
+            if not left or not right:
+                continue
+            votes = []
+            for pad in (2.1, 2.5):
+                start, stop = max(0.,num['start']-pad), min(duration,num['end']+1.2)
+                if votes and abs(start-votes[0][0]) < .25:
+                    break
+                alt = [w for row in reread(start,stop) for w in row.get('words',[])]
+                found = set()
+                for k in range(2,len(alt)-1):
+                    value = _word(alt[k])
+                    if (value in _HUNDREDS[2:] and str(100*_HUNDREDS.index(value)) in recent
+                            and [_word(alt[m]) for m in (k-2,k-1,k+1)] == [left,'ну',right]
+                            and abs(alt[k]['start']+start-num['start']) < .25
+                            and abs(alt[k]['end']+start-num['end']) < .25):
+                        found.add(value)
+                votes.append((start,stop,next(iter(found)) if len(found)==1 else None))
+                if not votes[-1][2]:
+                    break
+            accept = len(votes)==2 and votes[0][2]==votes[1][2] and bool(votes[0][2])
+            checks.append(dict(kind='split_hundred',before=lead['text']+num['text'],votes=votes,taken=accept))
+            if accept:
+                fixed = list(words)
+                fixed[j-1] = dict(lead,text=' ну')
+                fixed[j] = dict(num,text=num['text'].replace('100',str(100*_HUNDREDS.index(votes[0][2]))))
+                segments = list(segments)
+                segments[i] = dict(seg,words=fixed,text=''.join(w['text'] for w in fixed).strip())
+            return segments
+    return segments
+
+
+def edge_question(segments, cut, duration, reread, *, next_pause=None):
+    """Recheck a possible new question straddling a chunk cut by a few frames.
+
+    Both windows can hear the same short prefix. Require a timed word match
+    and an independent question boundary before splitting. Never move a
+    sentence already under way. Only the receiving window reads past the cut
+    to a speaker pause, using audio already separated for that window.
+    """
+    if cut <= 0 or duration-cut < 2.95:
+        return segments, []
+    words = [w for row in segments for w in row.get('words', ())]
+    questions = {'сколько','как','кто','что','где','почему','когда','зачем','какой','какая','куда'}
+    for i, w in enumerate(words[:-2]):
+        if not cut-.12 <= w['start'] <= cut+.12 or w['end'] <= cut+.10:
+            continue
+        if _word(w) not in questions and not (_word(w) == 'а' and _word(words[i+1]) in questions):
+            continue
+        if i and words[i-1]['end'] > cut+.12:
+            continue
+        def read(stop):
+            return [x for row in reread(cut,stop) for x in row.get('words',())]
+        short = read(min(duration,cut+3.))
+        n = next((k+1 for k,x in enumerate(short) if x['text'].rstrip().endswith('?')),0)
+        if n < 3 or i+n > len(words) or short[0]['start'] > .45:
+            continue
+        def matches(x,y):
+            return (_word(x) == _word(y) and abs(x['end']-cut-y['end']) <= .22)
+        if not all(matches(x,y) for x,y in zip(words[i:i+n], short[:n])):
+            continue
+        # Keep existing times, except the onset earlier than the independently
+        # confirmed question. Split on both sides of the question before grouping.
+        changes = {id(x):dict(x,text=y['text']) for x,y in zip(words[i:i+n],short[:n])}
+        changes[id(w)].update(start=max(cut,w['start']),ru_new_turn=True)
+        record = dict(kind='edge_question',cut=cut,taken=True,words=n)
+        if next_pause and cut+3.1 < next_pause <= cut+8:
+            longer = read(min(duration,next_pause+.30))
+            # Only transfer punctuation to time-aligned words. A common
+            # exception is a spoken hundred after a filler, which must be
+            # heard independently in both decodes with matching neighbours.
+            for k in range(n,min(len(longer),len(words)-i)):
+                x,y = words[i+k],longer[k]
+                if matches(x,y) or (_word(x) in ('наверно','наверное') and
+                                    _word(y) in ('наверно','наверное') and abs(x['end']-cut-y['end'])<.2):
+                    changes[id(x)] = dict(x,text=y['text'])
+                    if y['text'].rstrip().endswith(('.', '!', '?')):
+                        record['through'] = x['end']
+                        break
+                elif (k==n and k+2 < min(len(short),len(longer),len(words)-i)
+                      and _word(words[i+k+1])=='100' and words[i+k+1].get('probability',1)<.75
+                      and _word(y)=='ну' and _word(longer[k+1]) in _HUNDREDS[2:]
+                      and all(_word(short[j])==_word(longer[j]) for j in (k,k+1,k+2))
+                      and all(abs(words[i+k+1]['end']-cut-r[k+1]['end'])<.2 and
+                              matches(words[i+k+2],r[k+2]) for r in (short,longer))):
+                    changes[id(x)] = dict(x,text=y['text'])
+                    amount = str(100*_HUNDREDS.index(_word(longer[k+1])))
+                    changes[id(words[i+k+1])] = dict(words[i+k+1],text=' '+amount+',')
+                    record['amount'] = amount
+                elif k==n+1 and 'amount' in record:
+                    continue
+                else:
+                    break
+        result=[]
+        for row in segments:
+            if not any(id(x) in changes for x in row.get('words',())):
+                result.append(row)
+                continue
+            edited=[changes.get(id(x),x) for x in row['words']]
+            result.append(dict(row,words=edited,start=edited[0]['start'],
+                               text=''.join(x['text'] for x in edited).strip()))
+        return result,[record]
+    return segments,[]
+
+
+def restore_turns(segments, turns, origin, render_start, render_end, reread):
+    """Recover fast alternating speakers where unpunctuated ASR ran across pauses.
+
+    Use two clean, bounded turns at most. Reuse the existing recognizer on the
+    separated track. Only replace a continuous word span with anchored timings,
+    matching numbers and strong agreement. Never cross the playback cut.
+    """
+    from difflib import SequenceMatcher
+    regions = sorted(turns,key=lambda t:t['start'])
+    candidates = []
+    for prev,turn,nxt in zip(regions,regions[1:],regions[2:]):
+        a,b = turn['start'],turn['end']
+        if (not render_start+.3 <= a < b <= render_end-.3 or not 1.8 <= b-a <= 7
+                or a-prev['end']<.45 or nxt['start']-b<.45
+                or prev['speaker']==turn['speaker'] or nxt['speaker']==turn['speaker']):
+            continue
+        if any(t is not turn and t['start']<b and t['end']>a for t in regions):
+            continue
+        candidates.append((a-origin,b-origin))
+    if len(candidates)<2:
+        return segments,[]
+    checks=[]
+    for a,b in candidates:
+        if len(checks)>=2:
+            break
+        flat = [(i,j,w) for i,row in enumerate(segments) for j,w in enumerate(row.get('words') or [])]
+        if any(y[2]['end']<x[2]['end'] for x,y in zip(flat,flat[1:])):
+            continue  # overlapping recoveries must never be removed by a span replacement
+        span = [(i,j,w) for i,j,w in flat if a-.1 < w['end'] <= b+.26]
+        if len(span)<4 or any(re.search(r'[.!?…]',w['text']) for _,_,w in span):
+            continue
+        first,last = span[0][2],span[-1][2]
+        if first['start']>a+.4 or last['end']<b-.55 or first['start']+origin<render_start:
+            continue
+        start,stop=round(a-.25,2),round(b+.28,2)
+        rec = dict(kind='speaker_turn',start=start,stop=stop,taken=False)
+        checks.append(rec)
+        local = reread(start,stop,False)
+        fresh=[dict(w,start=w['start']+start,end=w['end']+start) for r in local for w in r.get('words',())]
+        if not fresh or not re.search(r'[.!?]$',fresh[-1]['text'].strip()):
+            continue
+        before=[_word(w) for _,_,w in span]
+        after=[_word(w) for w in fresh]
+        # A stretched filler can belong to the next speaker. Leave it there.
+        if before[-1] in ('ну','а','вот','и') and before[-1]!=after[-1] and last['end']>b:
+            span.pop()
+            before.pop()
+        if (before[0]!=after[0] or SequenceMatcher(None,before,after,autojunk=False).ratio()<.83
+                or [w for w in before if w.isdigit()]!=[w for w in after if w.isdigit()]
+                or [w for w in before if w in ('не','нет','ни','без')]!=[w for w in after if w in ('не','нет','ни','без')]
+                or sum(w.get('probability',0) for w in fresh)/len(fresh)<.65):
+            continue
+        lo,j,_=span[0]
+        hi,k,_=span[-1]
+        if any(not row.get('words') for row in segments[lo:hi+1]):
+            continue
+        left,right=segments[lo]['words'][:j],segments[hi]['words'][k+1:]
+        if (left and left[-1]['end']>fresh[0]['start']+.06) or (right and right[0]['end']<=fresh[-1]['end']):
+            continue
+        if right and right[0]['start']<fresh[-1]['end']:
+            right=[dict(right[0],start=fresh[-1]['end'])]+right[1:]
+        rebuilt=[]
+        for row,ws in ((segments[lo],left),(local[0],fresh),(segments[hi],right)):
+            if ws:
+                rebuilt.append(dict(row,start=ws[0]['start'],end=ws[-1]['end'],
+                                    text=''.join(w['text'] for w in ws).strip(),words=ws))
+        rec.update(taken=True,before=' '.join(before),after=' '.join(after))
+        segments=segments[:lo]+rebuilt+segments[hi+1:]
+    if len(checks)==2 and all(c['taken'] for c in checks):
+        segments=_exchange_after_turns(segments,regions,origin,render_end,reread,checks)
+    return segments,checks
+
+
+def _exchange_after_turns(segments, regions, origin, render_end, reread, checks):
+    """Recheck one remaining run-on exchange after confirmed alternating turns.
+
+    Stop at the first sentence end. Only use a punctuated read corroborated
+    by a second crop with matching word times, quantities and negations.
+    """
+    from difflib import SequenceMatcher
+    flat = [(i,j,w) for i,row in enumerate(segments) for j,w in enumerate(row.get('words') or [])
+            if w['start'] >= checks[-1]['stop']-.5]
+    if not flat or flat[0][1]!=0:
+        return segments
+    start=flat[0][2]['start']
+    last=next((n for n,(_,_,w) in enumerate(flat) if re.search(r'[.!?…]$',w['text'].strip())),0)
+    if last<17 or last+1>=len(flat):
+        return segments
+    end=flat[last][2]['end']
+    if end-start>15 or end+origin>render_end or end+.15>flat[last+1][2]['start']:
+        return segments
+    local=[r for r in regions if start<=r['start']-origin<end and r['end']-r['start']>.3]
+    if len(local)<4 or len({r['speaker'] for r in local})<2:
+        return segments
+    other=local[0]['start']-origin-.25
+    if not start+.2<=other<=start+.85:
+        return segments
+    def read(a,b):
+        return [dict(w,start=w['start']+a,end=w['end']+a)
+                for row in reread(a,b,False) for w in row.get('words',())]
+    first=read(start,end+.23)
+    second=read(other,end+.26)
+    before=[_word(r[2]) for r in flat[:last+1]]
+    after=[_word(w) for w in first]
+    if (not first or len(first)!=len(second) or before[0]!=after[0] or before[-1]!=after[-1]
+            or first[-1]['end']>flat[last+1][2]['start'] or abs(first[-1]['end']-end)>.25
+            or sum(w['text'].rstrip().endswith(('.','?','!')) for w in first)<3
+            or SequenceMatcher(None,before,after,autojunk=False).ratio()<.72):
+        return segments
+    def protected(tokens):
+        return [w for w in tokens if re.search(r'\d',w) or w in ('не','ни','нет','без')]
+    if protected(before)!=protected(after) or protected(after)!=protected([_word(w) for w in second]):
+        return segments
+    mismatches=[i for i,(x,y) in enumerate(zip(first,second)) if _word(x)!=_word(y)]
+    if len(mismatches)>1 or any(abs(x['end']-y['end'])>.22 for x,y in zip(first,second)):
+        return segments
+    if mismatches:
+        # A lone disputed word is accepted only with two agreeing local readings.
+        k=mismatches[0]
+        if k<2 or k+1>=len(first):
+            return segments
+        prev=[r for r in local if r['start']-origin < first[k]['end']]
+        if len(prev)<2:
+            return segments
+        stop=prev[-1]['end']-origin
+        if abs(stop-first[k]['end'])>.3:
+            return segments
+        votes=[]
+        for a,b in ((prev[-2]['start']-origin,stop+.27),(start,stop+.32)):
+            sample=read(a,b)
+            if (len(sample)<3 or abs(sample[-1]['end']-first[k]['end'])>.2
+                    or [_word(w) for w in sample[-3:-1]]!=after[k-2:k]):
+                return segments
+            votes.append(_word(sample[-1]))
+        if not votes[0] or votes[0]!=votes[1] or protected(votes):
+            return segments
+        first[k]=dict(first[k],text=' '+votes[0]+'.')
+    lo=flat[0][0]
+    hi,j,_=flat[last]
+    if any(not row.get('words') for row in segments[lo:hi+1]):
+        return segments
+    def segment(template,ws):
+        return dict(template,start=ws[0]['start'],end=ws[-1]['end'],words=ws,
+                    text=''.join(w['text'] for w in ws).strip())
+    rebuilt=[segment(segments[lo],first)]
+    tail=segments[hi]['words'][j+1:]
+    if tail:
+        rebuilt.append(segment(segments[hi],tail))
+    checks.append(dict(kind='exchange',start=start,end=end,taken=True,disputed=len(mismatches)))
+    return segments[:lo]+rebuilt+segments[hi+1:]
+
+
+def review(segments, duration, reread):
+    """Bounded re-decodes, on the existing recognizer, with an audit record."""
+    checks = []
+    original = ' '.join(s['text'] for s in segments)
+    if len(original.split()) >= 18 and not re.search('[.!?…]',original):
+        alternate = reread()
+        text = ' '.join(s['text'] for s in alternate)
+        # VAD sometimes strips sentence endings in a music bed. Only accept
+        # identical words, except a stranded modifier at the far context edge.
+        before, after = [re.findall(r'\w+',s.lower()) for s in (original,text)]
+        edge = (before[-1:] in (['много'],['немного'],['очень'],['слишком'])
+                and segments[-1]['end'] > duration-.5 and before[:-1] == after)
+        taken = (before == after or edge) and len(re.findall('[.!?]',text)) >= 2
+        checks.append(dict(kind='punctuation',before=original,after=text,taken=taken))
+        if taken:
+            segments = alternate
+    # "тысяч двести" (roughly 200 thousand) and "тысяча двести" (1200)
+    # sound similar. Never infer a multiplier from the salary topic alone.
+    for i,seg in enumerate(segments):
+        for j,w in enumerate(seg.get('words') or []):
+            value = _word(w)
+            if not re.fullmatch('1[1-9]00',value) or w.get('probability',1) >= .8:
+                continue
+            if seg['end']-seg['start'] > 6 or re.search(r'\b(?:год\w*|лет)\b',seg['text'],re.I):
+                continue
+            if not re.search(r'\b(?:зарплат\w*|доход\w*|зарабат\w*|бюджет\w*)\b',original,re.I):
+                continue
+            hundred = _HUNDREDS[int(value[1])]
+            votes = []
+            for left,right in ((.45,.45),(.52,1.40)):
+                a,b = max(0,seg['start']-left),min(duration,seg['end']+right)
+                if votes and votes[0][:2] == (a,b):
+                    break
+                rows = reread(a,b)
+                votes.append((a,b,_lexical_evidence(rows,a,w,hundred)))
+            ok = len(votes)==2 and all(v[2] for v in votes)
+            phrase = 'тысяч '+hundred
+            checks.append(dict(kind='spoken_number',before=value,after=phrase,votes=votes,taken=ok))
+            if ok:
+                words = list(seg['words'])
+                words[j] = dict(w,text=w['text'].replace(value,phrase))
+                segments = list(segments)
+                segments[i] = dict(seg,words=words,text=''.join(t['text'] for t in words).strip())
+                echo = _overlapping_echo(segments,i,w,hundred,lambda:reread(0,duration))
+                if echo:
+                    checks.append(dict(kind='number_echo',before=segments[i+1]['text'],
+                                       after=echo['text'],taken=True))
+                    segments[i+1] = echo
+            return segments,checks  # at most one uncertain number per window
+    return _recheck_split_hundred(segments,duration,reread,checks),checks
+
+# Keep timestamps and recognition evidence intact. Only move a boundary between
+# contiguous words with the same resolved speaker, before IDs/ownership exist.
+_OPEN = {'в', 'во', 'на', 'к', 'ко', 'с', 'со', 'по', 'из', 'за', 'для', 'от', 'об', 'о', 'про', 'под', 'без'}
+_INTRO = re.compile(r'(?:возьм[её]м|бер[её]м|посмотрим|перейд[её]м|верн[её]мся|начн[её]м|поговорим|расскажем|представим|обратимся)')
+_REPLY = re.compile(r'(?:хвата\w*|хватит|може\w*|знае\w*|знаю|хочу|хотите|буду|сможе\w*|получилось|понравилось|соглас\w*)')
+
+def _word(w):
+    return w['text'].strip().casefold().strip('.,?!…:;')
+
+def _group(key, words, **flags):
+    return dict(key=key, words=words, start=min(w['start'] for w in words),
+                end=max(w['end'] for w in words), **flags)
+
+def boundaries(groups):
+    """Repair cut-off introductions and unpunctuated question/negative echoes."""
+    split = []
+    for g in groups:
+        words = g['words']
+        edges = [i for i,w in enumerate(words) if w.get('ru_new_turn')]
+        if not edges:
+            split.append(g)
+            continue
+        start = 0
+        for stop in edges+[len(words)]:
+            if stop > start:
+                split.append(_group(g['key'],words[start:stop],
+                                    **({'boundary_before':'question'} if start in edges else {})))
+            start = stop
+    groups = split
+    result = []
+    for index,g in enumerate(groups):
+        key, words = g['key'], g['words']
+        if key[0] is None or key[1:] != (None, False):
+            result.append(g)
+            continue
+        if result and result[-1]['key'] == key and 0 <= g['start'] - result[-1]['end'] <= .18:
+            prior = result[-1]
+            left = prior['words']
+            if (prior.get('boundary_before') == 'answer' and _word(left[-1]) in _OPEN
+                    and len(words)==2 and _word(words[1])=='да' and index+1<len(groups)
+                    and groups[index+1].get('boundary_before')=='question'):
+                result[-1] = _group(key,left+words,boundary_before='answer',boundary_after='tag')
+                continue
+            if (prior.get('boundary_before') == 'answer' and _word(left[-1]) in _OPEN
+                    and len(words) >= 4 and _word(words[1]) == 'да' and _word(words[2]) == 'а'
+                    and _word(words[3]) in {'что','сколько','когда','где','как'}):
+                result[-1] = _group(key,left+words[:2],boundary_before='answer',boundary_after='tag')
+                result.append(_group(key,words[2:]))
+                continue
+            if (len(left) >= 5 and _word(left[-1]) in _OPEN and
+                    _INTRO.fullmatch(_word(left[-2])) and
+                    not re.search(r'[.!?…]$', left[-1]['text'].strip()) and
+                    left[-3]['end'] <= left[-2]['start'] and g['end'] - left[-2]['start'] <= 12):
+                result[-1] = _group(key, left[:-2], boundary_after='phrase')
+                words = left[-2:] + words
+                g = _group(key, words)
+        tokens = [_word(w) for w in words]
+        # Repeated noun with a change of case ("воду много воды") often
+        # marks a new sentence. Otherwise a pre-roll cue can own both lines
+        # and the warning in the current window never reaches translation.
+        for i in range(2,len(tokens)-2):
+            noun = tokens[i-1].rstrip('ауяю')
+            if (tokens[i] in {'много','слишком','мало','больше','меньше'} and len(noun)>=3
+                    and tokens[i+1] in {noun+suffix for suffix in ('а','ы','и','я','ов')}
+                    and words[i-1]['end'] <= words[i]['start']):
+                result.append(_group(key,words[:i],boundary_after='new_clause'))
+                words = words[i:]
+                tokens = tokens[i:]
+                g = _group(key,words)
+                break
+        # When the normal 12 s merge limit would strand a conditional's
+        # conclusion, break before the conjunction, not halfway through it.
+        if (result and result[-1]['key']==key and len(tokens)>=10
+                and 0 <= g['start']-result[-1]['end'] <= .6):
+            for i in range(3,len(tokens)-5):
+                if (tokens[i:i+2] in (['и','если'],['но','если'],['а','если'])
+                        and 'то' in tokens[i+2:] and words[i-1]['end'] <= words[i]['start']):
+                    result.append(_group(key,words[:i],boundary_after='conditional'))
+                    words = words[i:]
+                    tokens = tokens[i:]
+                    g = _group(key,words)
+                    break
+        for i in range(4, len(words)-1):
+            # e.g. "... хватало бы ... не хватало". A repeated predicate
+            # alone is insufficient evidence. Require an interrogative cue.
+            if (tokens[i] == 'не' and _REPLY.fullmatch(tokens[i+1])
+                    and tokens[i+1] in tokens[max(0,i-9):i-1]
+                    and {'бы','ли','сколько','как','что','когда'}.intersection(tokens[:i])
+                    and 'не' not in tokens[:i] and words[i-1]['end'] <= words[i]['start']):
+                result.append(_group(key, words[:i], boundary_after='question'))
+                g = _group(key, words[i:], boundary_before='answer')
+                break
+        result.append(g)
+    return result
+
+def stop_join(previous, following):
+    if previous.get('language') not in ('ru', 'rus'):
+        return False
+    if previous.get('boundary_after') or following.get('boundary_before'):
+        return True
+    if (re.search(r'[.!…][»"”]*$',previous['text'].strip()) and
+            previous.get('end',0) > following.get('start',0)+.10):
+        return True
+    # Never treat a short reply as a continuation just because it was
+    # too short to resolve a separate speaker embedding.
+    return bool(re.search(r'\?[»"”]*$', previous['text'].strip()))
+
+# A topic hint contains no dialogue, so a model cannot substitute another
+# speaker's words for a short answer. Keep the vocabulary closed at the RPC.
+CALL = 'discussing an incoming phone call'
+WORK = 'an interviewer asking people what they do for a living'
+EXPENSES = 'an interview about the cost of living and basic expenses'
+TOPICS = {
+    CALL: r'\b(?:кто (?:по)?звонил|(?:по)?звонили|звонок)\b',
+    'ordering food at a restaurant': r'бизнес\s*-?\s*ланч|меню|закаж\w+|официант\w*',
+    'a street interview about living costs': r'зарплат\w*|зарабатыва\w*|прожиточн\w+ минимум',
+    'cooking instructions': r'творог\w*|рецепт\w*|отмер\w+|разогрейте|замеси\w*',
+    'a weather broadcast': r'прогноз\w*|осадк\w*|погод\w*|мороз\w*',
+    WORK: r'\b(?:из какой сферы|в какой сфере (?:вы |ты )?работа\w+|кем (?:вы |ты )?работа\w+)\b',
+    EXPENSES: r'\bна базовые потребности\b',
+}
+
+def add_context(rows, active):
+    """Infer a topic from nearby recognized speech in the same window."""
+    by_id = {c['id']: c for c in active}
+    for i, row in enumerate(rows):
+        if row['language'] not in ('ru','rus'):
+            continue
+        cue = by_id[row['id']]
+        if cue.get('boundary_after') == 'question':
+            row['text'] = row['text'].rstrip(' ,') + '?'
+        elif cue.get('boundary_after') == 'tag':
+            row['text'] = re.sub(r'^(не \S+) (.+) да$',r'\1. \2, да?',row['text'],flags=re.I)
+        nearby = [row['text']]
+        for j in (i-1, i+1, i-2, i+2):
+            if not 0 <= j < len(rows) or rows[j]['language'] != row['language']:
+                continue
+            other = by_id[rows[j]['id']]
+            gap = max(cue['start'], other['start']) - min(cue['end'], other['end'])
+            if 0 <= gap < 8:
+                nearby.append(other['text'])
+        topic = next((t for line in nearby for t,p in TOPICS.items() if t != CALL and re.search(p,line,re.I)),None)
+        if topic is None:
+            # Require a phone and a call within earshot. A lone "звонили"
+            # could just as easily be somebody ringing the doorbell.
+            local = ' '.join(r['text'] for r in rows if r['language']==row['language']
+                             and abs(by_id[r['id']]['start'] - cue['start']) < 18)
+            if re.search(r'\bтелефон\w*',local,re.I) and re.search(TOPICS[CALL],local,re.I):
+                topic = CALL
+        # Follow a job question across short replies, but never infer an
+        # occupation from a location unless an earlier question supports it.
+        if topic == WORK and not any(re.search(TOPICS[WORK],prior['text'],re.I)
+                for prior in rows[max(0,i-3):i+1] if prior['language']==row['language']
+                and 0 <= cue['start']-by_id[prior['id']]['start'] < 10):
+            topic = None
+        if topic:
+            row['context'] = topic
+
+def request(row, **budgets):
+    return {k:row[k] for k in ('text','language','context') if k in row} | budgets
+
+_NEGATIVE = re.compile(r"\b(?:no|not|never|cannot|without|insufficient|nope|avoid|against|disagree\w*|"
+                       r"disapprov\w*|skip|omit|refrain|stop|leave out|hold off|keep from)\b|n['’]t\b", re.I)
+_NEG_COMMAND = re.compile(r'^(?:пожалуйста,\s*)?не\s+(?:[а-яё]+(?:йте|ьте|ай|уй)|'
+                          r'(?:клад|бер|говор|звон|включ|выключ|уход|спеш|сол)ите)\b', re.I)
+_PRICE_RANGE = re.compile(r'\bот\s+(\d+)\s+до\s+(\d+)\s+тысяч[аи]?\b', re.I)
+_CORRECTION = re.compile(r'\bв\s+(\w+),?\s+(?:а\s+)?не\s+в\s+(\w+)\b', re.I)
+_HOURS = dict(zip('час два три четыре пять шесть семь восемь девять десять одиннадцать двенадцать'.split(),
+                  'one two three four five six seven eight nine ten eleven twelve'.split()))
+_CHANGE = dict(zip('ста двухсот трехсот четырехсот пятисот шестисот семисот восьмисот девятисот'.split(),
+                   'one two three four five six seven eight nine'.split()))
+_KEEP_CHANGE = re.compile(r'^(?:спасибо[,.!]?\s+)?сдачи\s+не\s+(?:надо|нужно)(?=[.! …,]*$)',re.I)
+
+
+def _facts(text):
+    """Source-derived constraints for a short retry. Don't include previous model responses."""
+    facts = []
+    if re.search(r'\bполтор[аы]\b', text, re.I):
+        facts.append('one and a half')
+    for low, high in _PRICE_RANGE.findall(text):
+        facts.append('from %s,000 to %s,000' % (low, high))
+    for sign, n in re.findall(r'\b(минус|плюс)\s+(\d+)\b', text, re.I):
+        facts.append(('minus ' if sign.lower() == 'минус' else 'plus ') + n)
+    for n, unit in re.findall(r'\b(\d+)\s+(тысяч[аи]?|грамм(?:а|ов)?|минут[уы]?)\b', text, re.I):
+        facts.append(n + ' ' + ('thousand' if unit.lower().startswith('тыс') else
+                                'grams' if unit.lower().startswith('гр') else 'minutes'))
+    if _NEG_COMMAND.match(text) and not text.rstrip().endswith('?'):
+        facts.append("a prohibition (do not)")
+    if re.search(r'\bне соглас(?:ен|на|ны)\b', text, re.I):
+        facts.append('disagreement')
+    for yes, no in _CORRECTION.findall(text.lower()):
+        if yes in _HOURS and no in _HOURS:
+            facts.append('at %s, not %s' % (_HOURS[yes], _HOURS[no]))
+    for amount in re.findall(r'\bсдач[ауи]\s+с[о]?\s+(\w+)\b', text.lower().replace('ё','е')):
+        if amount in _CHANGE:
+            facts.append('change for %s hundred' % _CHANGE[amount])
+    return facts
+
+
+def _number_problem(source, english):
+    text = normalize(source).lower().replace('ё','е')
+    plain = re.sub(r'(?<=\d)[, \u00a0](?=\d{3}\b)', '', english.lower())
+    for n in re.findall(r'\bплюс\s+(\d+)\b', text):
+        if re.search(r'(?:\bminus\s+|[-−]\s*)'+n+r'\b|\b'+n+r'\s*(?:degrees )?below zero',plain):
+            return 'changed_sign'
+    for low, high in _PRICE_RANGE.findall(text):
+        if not re.search(r'\b'+low+r'(?:000|\s*(?:thousand|k))?\s*(?:to|and|[-–—])\s*'
+                         r'(?:[$€£₽]\s*)?'+high+r'(?:000|\s*(?:thousand|k))\b',plain):
+            return 'changed_range'
+    for amount in re.findall(r'\bсдач[ауи]\s+с[о]?\s+(\w+)\b', text):
+        if amount in _CHANGE:
+            digit = list(_CHANGE).index(amount)+1
+            if not re.search(r'\b(?:%d00|%s hundred)\b' % (digit, _CHANGE[amount]), plain):
+                return 'changed_amount'
+    # Compare explicit quantities by unit. Leave spelled-out English, conversions,
+    # fractions and ranges alone when the corresponding value is uncertain.
+    for ru, en in ((r'грамм(?:а|ов)?',r'g(?:rams?)?'), (r'минут[уы]?',r'min(?:ute)?s?'),
+                   (r'руб(?:ль|ля|лей)',r'rou?bles?|rub'), (r'килограмм(?:а|ов)?',r'kg|kilograms?')):
+        wanted = re.findall(r'(?<![\d.,-])\b(\d+)\s*(?:'+ru+r')\b',text)
+        got = re.findall(r'(?<![\d.,-])\b(\d+)\s*(?:'+en+r')\b',plain)
+        if wanted and len(wanted)==len(got) and sorted(wanted)!=sorted(got):
+            return 'changed_quantity'
+    for yes, no in _CORRECTION.findall(text):
+        if yes in _HOURS and no in _HOURS:
+            correct = r'(?:'+_HOURS[yes]+'|'+str(list(_HOURS).index(yes)+1)+r')\b'
+            if re.search(r"\bnot\s+(?:at\s+)?"+correct, plain):
+                return 'reversed_correction'
+    return None
+
+
+def problem(source, english):
+    """Reject definite errors before budgeting a second take or speaking it."""
+    # A single spoken turn should never contain a separate explanatory paragraph.
+    # Reject instead of splitting it and guessing which part is the dialogue.
+    if re.search(r'\n\s*\n', english) and '\n' not in source:
+        return 'translator_meta_text'
+    if _KEEP_CHANGE.match(source) and re.search(r'\b(?:to change|changing) (?:any|some)thing\b',english,re.I):
+        return 'wrong_sense_of_change'
+    if re.search(r'\bполтор[аы]\b', source, re.I) and re.search(
+            r'\b(?:just|a little|slightly) (?:over|more than) (?:a|one)\b', english, re.I):
+        return 'lost_fraction'
+    if re.match(r'^(?:ты|вы)\s+же\s+не\s+забыл[аи]?\b',source,re.I) and re.match(
+            r"^didn['’]t you forget\b",english,re.I):
+        return 'reversed_question'
+    if re.search(r'(?i)\b(?:here(?: is|.s) (?:the |your )?(?:english |translated )?(?:line|translation)|'
+                 r'idiomatic spoken english|output only the translation|context only:|^translation:)', english):
+        return 'translator_meta_text'
+    for _, expected in names(source):
+        if not re.search(r'(?<!\w)'+re.escape(expected).replace(r'\-',r'[- ‑]')+r'(?!\w)',english,re.I):
+            return 'place_name_changed'
+    reason = _number_problem(source, english)
+    if reason:
+        return reason
+    # Check unambiguous negative temperatures and amounts in thousands.
+    # Allow both "200 thousand" and "200,000" without guessing a currency.
+    for n in re.findall(r'\bминус\s+(\d+)\b',source,re.I):
+        if not re.search(r'(?:\b(?:minus|negative)\s+|[-−]\s*)'+n+r'\b|\b'+n+r'\s*(?:degrees )?below zero',english,re.I):
+            return 'lost_negative_number'
+    for n in re.findall(r'(?<![.,\d])\b(\d{2,})\s+тысяч[аи]?\b',normalize(source),re.I):
+        if not re.search(r'\b'+n+r'(?:[ ,]?000\b|\s*(?:thousand|k)\b)',english,re.I):
+            return 'changed_thousands'
+    if re.search(r'\bне соглас(?:ен|на|ны)\b',source,re.I) and re.search(r'\b(?:i|we|they|he|she)\s+agree(?:s|d)?\b',english,re.I) and not _NEGATIVE.search(english):
+        return 'reversed_agreement'
+    if ((_NEG_COMMAND.match(source.strip()) and not source.rstrip().endswith('?')) or
+            re.match(r'^\s*(?:нет\b|не (?:хват|буд|мог(?!ли бы)|надо|нуж|рекоменд))',source,re.I)
+            or re.search(r'\bне (?:рекомендую|будем делать)\b',source,re.I)):
+        if not _NEGATIVE.search(english):
+            return 'lost_negative'
+    return None
+
+# Use case-insensitive inflections, without rewriting the stored transcript.
+# The two recognition variants are only accepted with geographic evidence.
+_NAMES = (
+    (r'уф[аеуы]|уфой', 'Ufa'),
+    (r'омск[аеу]?', 'Omsk'),
+    (r'чит[аеуы]|читой', 'Chita'),
+    (r'улан\s*[-‑ ]\s*удэ', 'Ulan-Ude'),
+    (r'владивосток[аеу]?', 'Vladivostok'),
+    (r'приамурь[еяю]|приамури[еяюи]|приамурьем', 'Amur region'),
+    (r'приморь[еяю]|приморск\w+ кра[йяею]', 'Primorsky Krai'),
+    (r'оймякон[аеу]?', 'Oymyakon'),
+    (r'эвенки[яиую]', 'Evenkia'),
+)
+
+def names(text):
+    terms = list(_NAMES)
+    if re.search(r'якутии|полюс\w* холода',text,re.I):
+        terms.append((r'имикон[аеу]?', 'Oymyakon'))
+    if re.search(r'красноярск\w+ кра',text,re.I):
+        terms.append((r'ивенки[яиую]', 'Evenkia'))
+    return [(m.group(), en) for pat,en in terms
+            for m in [re.search(r'\b(?:'+pat+r')\b',text,re.I)] if m]
+
+INSTRUCTION = ('Translate this Russian speech into natural conversational English. Preserve the meaning, '
+               'questions, negatives and numbers. Keep digits as digits. Do not invent missing words. '
+               'Output only the translation.')
+
+def normalize(text):
+    """Normalize spoken quantities and polite address for the translator."""
+    if _KEEP_CHANGE.match(text):
+        text = re.sub(r'\bсдачи\s+не\s+(?:надо|нужно)\b','оставьте сдачу себе',text,flags=re.I)
+    text = re.sub(r'^(?:Девушка|Молодой человек),\s*(?:под)?скажите,\s*пожалуйста,\s*',
+                  'Извините, ',text,flags=re.I)
+    text = re.sub(r'^Как вы думаете,\s*','По вашему мнению, ',text,flags=re.I)
+    text = re.sub(r'\bв районе (?=\d+\b(?!\s*[-‑]?[а-яё]\b|\s*[-‑]))', 'примерно ',text,flags=re.I)
+    text = re.sub(r'\bне на (?:всю|широкую) ногу шиковать\b','не жить так роскошно',text,flags=re.I)
+    text = re.sub(r'\bне шиковать\b','не тратить деньги на роскошь',text,flags=re.I)
+    text = re.sub(r'\bхватало бы в целом на жизнь\b','можно было бы на эти деньги прожить',text,flags=re.I)
+    # A reminder expects confirmation. Keep the opposite question ("didn't
+    # you forget ...?") out of the source rephrasing. Only finite что-clauses.
+    text = re.sub(r'^ты же не забыл[а]?(?=,?\s+что\b)','Ты ведь помнишь',text,flags=re.I)
+    text = re.sub(r'^вы же не забыли(?=,?\s+что\b)','Вы ведь помните',text,flags=re.I)
+    # Без запятой "да" усиливает отрицание. "Да, нет" can be a list of separate answers.
+    text = re.sub(r'^да\s+нет(?=,|\s+наверное\b|[.!…]*$)','Нет',text,flags=re.I)
+    text = re.sub(r'^нет,?\s*наверное(?=[.!…]*$)','Наверное, нет',text,flags=re.I)
+    text = re.sub(r'^Откуда (ты|вы) знае(шь|те)\?$',r'Как \1 об этом знае\2?',text,flags=re.I)
+    text = re.sub(r'\b(тысяч|миллионов)\s+(\d+)(?=[,.!?…]|$|\s+(?:минимум|максимум|рублей|долларов|евро)\b)',
+                  r'около \2 \1',text,flags=re.I)
+    def quantity(match):
+        return 'около %d тысяч' % (100*_HUNDREDS.index(match[1].lower()))
+    text = re.sub(r'\bтысяч ('+'|'.join(_HUNDREDS[1:])+r')(?=[,.!?…]|$|\s+(?:рублей|долларов|евро)\b)',
+                  quantity,text,flags=re.I)
+    return re.sub(r'(?<=[а-яё])\s+-\s*(?=[а-яё])','-',text,flags=re.I)
+
+def prompt(text, context='', maximum=None, minimum=None):
+    parts = [INSTRUCTION]
+    if maximum:
+        parts.append('Aim for %s%d words without changing meaning.' %
+                     (('%d-' % minimum) if minimum else 'at most ',maximum))
+        facts = ', '.join(_facts(normalize(text)))
+        if facts and len(facts) <= 112:
+            parts.append('Preserve these facts even if it takes more words: '+facts+'.')
+    elif minimum:
+        parts.append('Use at least %d words only if natural.' % minimum)
+    terms = names(text)
+    if terms:
+        parts.append('Names: '+', '.join(src+' = '+en for src,en in terms))
+    if context in TOPICS:
+        parts.append('Situation: '+context+'.')
+    if context == WORK:
+        text = re.sub(r'\bиз банковской(?=[.!?,]| у нас|$)',
+                      'из банковской сферы',text,flags=re.I)
+        text = re.sub(r'^Я (?=на (?:заводе|фабрике|стройке|почте)[.!…]*$)',
+                      'Я работаю ',text,flags=re.I)
+    if context == EXPENSES:
+        text = re.sub(r'^База(?=\s+\d+[.!…]*$)','Базовые расходы —',text,flags=re.I)
+        text = re.sub(r'\bбыло бы комфортно вам\b','вам было бы комфортно жить',text,flags=re.I)
+    if re.search(r'\bполтор[аы]\b', text, re.I):
+        parts.append('Полтора or полторы means exactly one and a half. Preserve the quantity.')
+    if context == 'ordering food at a restaurant' and re.search(r'\bвод[ауые]\s+без газа\b',text,re.I):
+        parts.append('Вода без газа means still water. Use that term without further explanation.')
+    if context == 'cooking instructions' and re.search(r'\bмарл[яюеи]\b',text,re.I):
+        parts.append('In cooking марля is cheesecloth.')
+    if context == CALL:
+        parts.append('The phone is "it". For an omitted plural subject use "they" for the callers.')
+        # Physical handling of a handset disambiguates the masculine
+        # pronoun. A location question by itself could refer to a person.
+        handling = r'(?:положить|засунуть|сунуть|спрятать|уронить|зарядить|выключить|включить|подключить)'
+        if (re.search(r'\bего\s+'+handling+r'\b',text,re.I)
+                and re.search(r'\bгде он\b',text,re.I)):
+            text = re.sub(r'\bгде он\b','где телефон',text,flags=re.I)
+        # Make unmarked third-person plural explicit only where there is
+        # no Russian subject or direct address. Never change a named caller.
+        if not re.search(r'\b(?:вы|мы|они|кто|ты|я)\b',text,re.I):
+            text = re.sub(r'^(?:А )?что,?\s+(?=хотели\b|спрашивали\b)','Что они ',text,flags=re.I)
+            text = re.sub(r'^(?:А )?что,\s+(?=звонили\?)','Они ',text,flags=re.I)
+            text = re.sub(r'^(?=не сказали\b|спрашивали\b|звонили\b)','Они ',text,flags=re.I)
+        if re.search(r'спрашивали (тебя|вас|меня|его|ее|её)\b',text,re.I):
+            parts.append('On the phone спрашивали means asked to speak to someone.')
+    if re.search(r'\bсырник[аио]\w*',text,re.I):
+        parts.append('Сырники are cottage cheese pancakes.')
+    parts.append('\n'+normalize(text))
+    return '\n'.join(parts)

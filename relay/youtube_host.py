@@ -483,7 +483,7 @@ class YouTubeHost:
             self._clients += 1
         self.touch()
         if self.state == "running" and self._loop:
-            asyncio.run_coroutine_threadsafe(self._screencast(True), self._loop)
+            asyncio.run_coroutine_threadsafe(self._ensure_cast(), self._loop)
 
     def client_leave(self):
         with self._cond:
@@ -514,7 +514,10 @@ class YouTubeHost:
         if self._video_clients:
             return (*video_size(s), min(100, max(40, int(s.get("video_capture_quality", 85)))),
                     max(1, round(60 / max(1, int(s.get("video_fps", 30))))))
-        return (*self.picture(), max(1, int(s["every_nth_frame"])))
+        # A menu highlight can be the ONLY compositor update. Sampling every third
+        # change can leave the TV on the old selection until another key press.
+        # Limit the send rate after capture, where the last change is always kept.
+        return (*self.picture(), 1)
 
     def latest(self):
         with self._cond:
@@ -582,6 +585,8 @@ class YouTubeHost:
         size, quality = PICTURE_LEVELS[min(self._governor.level, len(PICTURE_LEVELS) - 1)]
         s = self.settings
         width, height = int(s.get("stream_width") or s["width"]), int(s.get("stream_height") or s["height"])
+        if s.get("screen_transport", "auto") == "auto":
+            size *= min(1.0, 1280 / max(1, width), 720 / max(1, height))
         return (max(2, int(width * size) // 2 * 2), max(2, int(height * size) // 2 * 2), min(95, max(20, int(s["jpeg_quality"]) + quality)))
 
     def cpu_seconds(self):
@@ -592,6 +597,7 @@ class YouTubeHost:
         status = self.status()
         return {"state": status["state"], "width": status["width"], "height": status["height"],
                 "screen_ticket": self.ticket, "play_seq": self._play_seq, "frame_pull": True,
+                "menu_socket": self.settings.get("screen_transport", "auto") == "auto",
                 # F20: the TV may open /tv-api/youtube/ws for the picture as video; video_forced = ignore what it remembers
                 "video": str(self.settings.get("screen_transport", "auto")) != "jpeg",
                 "video_forced": str(self.settings.get("screen_transport", "auto")) == "video"}

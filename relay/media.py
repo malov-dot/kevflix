@@ -36,6 +36,9 @@ def fingerprint(path):
 
 
 def probe(config, owner, path):
+    if str(path).lower().endswith(".kvstream"):
+        from .youtube_stream import range_session
+        return range_session(path).metadata
     data = json.loads(owner.run([config["ffprobe"], "-v", "error", "-show_format",
                                 "-show_streams", "-of", "json", path], timeout=60))
     duration = float(data.get("format", {}).get("duration", 0))
@@ -69,6 +72,14 @@ def extract_audio(config, owner, source, audio_index, start, seconds, dest, rate
         mix = []
     else:
         mix = ["-ac", channels]
+    stream = None
+    if str(source).lower().endswith(".kvstream"):
+        from .youtube_stream import range_session
+        stream = range_session(source)
+        source, audio_index = stream.audio, stream.audio_index
+        if stream.renewal:
+            kind = "muxed" if stream.audio_index == 1 else "audio"
+            previous = stream.renewal.current[kind]
     command = [config["ffmpeg"], "-hide_banner", "-loglevel", "error", "-nostdin",
                "-ss", f"{start:.6f}", "-i", source, "-t", f"{seconds:.6f}",
                "-map", f"0:{audio_index}", "-vn", "-sn", *mix, "-ar", rate,
@@ -78,8 +89,18 @@ def extract_audio(config, owner, source, audio_index, start, seconds, dest, rate
         return None
     # A film, 2026-11-25 22:19: one window's decode came out 25.3 s of the 36 s asked (a read hiccup on the film) and
     # the whole dub stopped. A short decode is made once more; a film whose audio really ends early stays short.
-    if _decoded_seconds(dest, CHANNEL_LAYOUTS[preserve_layout], rate) < seconds - SHORT_DECODE_TOLERANCE:
+    tolerance = min(.08, seconds / 4) if stream else SHORT_DECODE_TOLERANCE
+    if _decoded_seconds(dest, CHANNEL_LAYOUTS[preserve_layout], rate) < seconds - tolerance:
+        if stream and stream.renewal:
+            owner.check()
+            try:
+                stream.renewal.refresh(kind, previous)
+            except OSError:
+                # A concurrent refresh or cooldown can still leave a valid URL.
+                owner.check()
         owner.run(command, timeout=max(60, seconds * 4))
+        if stream and _decoded_seconds(dest, CHANNEL_LAYOUTS[preserve_layout], rate) < seconds - tolerance:
+            raise ValueError("Incomplete YouTube audio window. Cannot translate missing dialogue.")
     expected = CHANNEL_LAYOUTS[preserve_layout]
     header = wav_format(dest)
     if header is None or header["channels"] != expected:

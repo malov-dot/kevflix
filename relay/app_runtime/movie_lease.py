@@ -128,8 +128,8 @@ class Holder:
         data = _data(config)
         cfg = dict(data.get('gpu_lease') or {})
         self.sem_mode = cfg.get('sem_mode', 'absent')
-        if self.sem_mode not in ('running', 'absent'):
-            raise MovieConfigurationError('lease_invalid_config', 'gpu_lease.sem_mode must be "running" or "absent"')
+        if self.sem_mode not in ('running', 'absent', 'keystone'):
+            raise MovieConfigurationError('lease_invalid_config', 'unknown GPU lease mode')
         status_file = cfg.get('status_file') or None
         if self.sem_mode == 'running' and not status_file:
             raise MovieConfigurationError('lease_invalid_config', 'gpu_lease.sem_mode "running" needs gpu_lease.status_file')
@@ -150,9 +150,14 @@ class Holder:
         # (relay/app_runtime/guard-source/relay/: the five pinned files, byte-identical to the client's GUARD_CLOSURE),
         # never from the app's own relay/, so app version bumps or module changes cannot make the lease refuse.
         try:
-            self.client = self.lc.LeaseClient(status_file=status_file or self.lc.DEFAULT_STATUS, sem_mode=self.sem_mode,
-                                              reserve_mib=self.reserve_mib, state_dir=str(state),
-                                              grace_s=self.grace_s, guard_packages=[str(GUARD_SOURCE)])
+            options = dict(reserve_mib=self.reserve_mib, state_dir=str(state),
+                           grace_s=self.grace_s, guard_packages=[str(GUARD_SOURCE)])
+            if self.sem_mode == 'keystone':
+                from .keystone_lease import Client
+                self.client = Client(data, margin=self.admission_margin_mib, **options)
+            else:
+                self.client = self.lc.LeaseClient(status_file=status_file or self.lc.DEFAULT_STATUS,
+                                                  sem_mode=self.sem_mode, **options)
         except (TypeError, ValueError) as error:
             raise MovieConfigurationError('lease_invalid_config', str(error)) from error
         self._lock = threading.Lock()
@@ -191,6 +196,8 @@ class Holder:
         try:
             budget = self._budget_now()
             lease = self.client.acquire(budget['budget_mib'], ttl_s=TTL_S, wait_s=0.0, holder=str(holder))
+            if self.sem_mode == 'keystone':
+                budget.update(free_mib=lease.vram.free_mib, total_mib=lease.vram.total_mib)
         except Exception as error:  # noqa: BLE001 -- converted to an explicit fault
             self.telemetry['refusals'] += 1
             fault = acquire_fault(self.lc, error)
@@ -230,6 +237,10 @@ class Holder:
         record = {'mode': 'fixed' if isinstance(self.budget_mib, int) else 'auto', 'reserve_mib': self.reserve_mib,
                   'admission_margin_mib': self.admission_margin_mib, 'budget_cap_mib': self.budget_cap_mib,
                   'free_mib': None, 'total_mib': None, 'budget_mib': None, 'at': time.time()}
+        if self.sem_mode == 'keystone':
+            record.update(self.client.plan())
+            self.last_budget = record
+            return record
         if record['mode'] == 'fixed':
             record['budget_mib'] = self.budget_mib
             self.last_budget = record
@@ -301,6 +312,12 @@ class Holder:
         block = self._sem_block()
         if block is not None:
             return refused(*block)
+        if self.sem_mode == 'keystone':
+            try:
+                record.update(self.client.plan())
+            except MovieResourceWait as error:
+                return refused(error.fault_code, error.detail)
+            return record
         try:
             free = int(self.client.available_vram().free_mib)
         except Exception as error:  # noqa: BLE001 -- unreadable free VRAM is a hold, never a guess (as in _budget_now)

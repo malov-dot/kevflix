@@ -12,6 +12,10 @@ ENGINE = 'VoxCPM2/audio.cpp'
 QUANTIZATION = 'Q4_K, AudioVAE F16'
 MODEL_SHA256 = '1d0b2970e08894e086bed0f1af5a041ebce7ee9801bb667086b7f9b9a76f896e'
 MODEL_BYTES = 1697232640
+# E1 is verified in place and served only by the resident host. Personal references are never used.
+E1_SHA256 = 'ca975e2b75e2e93ab0c880c12854eeb0d294fb5ae17f7ef522d8703950e3b0c7'
+E1_BYTES = 1697232608
+MODEL_DIGESTS = (MODEL_SHA256, E1_SHA256)
 # The approved native runtime, by content: every artifact the manifest lists must have exactly these hashes (the
 # manifest's own paths are machine-specific, so the manifest FILE is not pinned; ActorVoice re-verifies every artifact
 # and the model at load).

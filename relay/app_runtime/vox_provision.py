@@ -2,8 +2,8 @@
 (scripts/provision_vox.py); never at app startup and never implicitly.
 
 What the app's Vox path needs (W3's runtime requirements):
-  * model  voxcpm2-actor-q4_k.gguf, sha256/size/quantization from actor-tts/runtime-adapter/approved.py
-           (MODEL_SHA256, MODEL_BYTES, QUANTIZATION)
+  * model  voxcpm2-actor-q4_k.gguf or an explicitly referenced E1 GGUF. Both are verified by size and SHA-256
+           from actor-tts/runtime-adapter/approved.py. E1 uses the resident Cadence worker only.
   * native runtime  every file in approved.py RUNTIME_ARTIFACTS_SHA256 (audiocpp.dll v0.9.1 + PCM callback, ggml*,
            CUDA 13 cublas/cublasLt/cudart, cufft 12, msvcp/vcruntime, LICENSE), each sha256-verified
   * engine python  actor_beta.vox.python, else top-level `python`, else the relay interpreter; Python 3.11 with
@@ -57,7 +57,7 @@ def approved_constants(install_root=INSTALL_ROOT):
     if not path.is_file():
         raise ProvisionError('%s is missing from this install; the Vox adapter is not installed' % APPROVED)
     tree = ast.parse(path.read_text(encoding='utf-8'), str(path))
-    wanted = {'MODEL_SHA256', 'MODEL_BYTES', 'QUANTIZATION', 'RUNTIME_ARTIFACTS_SHA256'}
+    wanted = {'MODEL_SHA256', 'MODEL_BYTES', 'E1_SHA256', 'E1_BYTES', 'QUANTIZATION', 'RUNTIME_ARTIFACTS_SHA256'}
     out = {}
     for node in tree.body:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) \
@@ -80,15 +80,19 @@ def _model_in(source):
     return source / MODEL_NAME if source.is_dir() else source
 
 
-def verify_model(path, approved):
+def verify_model(path, approved, *, reference_in_place=False):
     path = Path(path)
     if not path.is_file():
         raise ProvisionError('Vox model not found: %s (expected %s)' % (path, MODEL_NAME))
-    if path.stat().st_size != int(approved['MODEL_BYTES']):
-        raise ProvisionError('Vox model %s has %d bytes, expected %d' % (path, path.stat().st_size, approved['MODEL_BYTES']))
+    candidates = {int(approved['MODEL_BYTES']): approved['MODEL_SHA256']}
+    if reference_in_place:
+        candidates[int(approved['E1_BYTES'])] = approved['E1_SHA256']
+    expected = candidates.get(path.stat().st_size)
+    if not expected:
+        raise ProvisionError('Unexpected Vox model size. E1 requires --reference-in-place.')
     have = _sha256(path)
-    if have != approved['MODEL_SHA256']:
-        raise ProvisionError('Vox model %s sha256 %s != approved %s' % (path, have, approved['MODEL_SHA256']))
+    if have != expected:
+        raise ProvisionError('Vox model %s sha256 %s != approved %s' % (path, have, expected))
     return have
 
 
@@ -141,9 +145,11 @@ def configured_manifest_ok(config_data, approved):
         return False, 'configured actor_runtime_manifest is missing: %s' % path
     manifest = json.loads(path.read_text(encoding='utf-8-sig'))
     try:
-        if manifest.get('modelSha256') != approved['MODEL_SHA256']:
+        _refuse_private(manifest['model'])
+        if manifest.get('modelSha256') != verify_model(manifest['model'], approved, reference_in_place=True):
             return False, 'configured manifest names another model'
-        verify_model(manifest['model'], approved)
+        if (manifest['modelSha256'] == approved['E1_SHA256']) != (manifest.get('transport') == 'cadence-local-v1'):
+            return False, 'E1 requires shared Cadence provisioning'
         library = Path(manifest['library'])
         verify_runtime(library.parent, approved)
     except (KeyError, ProvisionError) as error:
@@ -172,11 +178,16 @@ def engine_python(config_data, fallback):
     return path
 
 
-def write_runtime_manifest(path, *, model, library, artifacts, approved, dependency_directories=()):
+def write_runtime_manifest(path, *, model, library, artifacts, approved, dependency_directories=(), digest=None):
+    digest = digest or approved['MODEL_SHA256']
+    if digest not in (approved['MODEL_SHA256'], approved['E1_SHA256']):
+        raise ProvisionError('unrecognized Vox checkpoint')
     manifest = {'upstream': UPSTREAM, 'quantization': approved['QUANTIZATION'], 'model': str(model),
-                'modelSha256': approved['MODEL_SHA256'], 'library': str(library),
+                'modelSha256': digest, 'library': str(library),
                 'artifacts': [{'file': name, 'sha256': digest} for name, digest in sorted(artifacts.items())],
                 'written_utc': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'written_by': 'KevFLIX provisioning'}
+    if digest == approved['E1_SHA256']:
+        manifest['transport'] = 'cadence-local-v1'
     if dependency_directories:
         manifest['dependency_directories'] = [str(d) for d in dependency_directories]
     path = Path(path)
@@ -231,7 +242,7 @@ def provision(profile, *, model_source=None, runtime_source=None, reference_in_p
         _refuse_private(model_source)
         _refuse_private(runtime_source)
         model = _model_in(model_source)
-        verify_model(model, approved)
+        digest = verify_model(model, approved, reference_in_place=reference_in_place)
         artifacts = verify_runtime(runtime_source, approved)
         if reference_in_place:
             model_path, library_dir, mode = model, Path(runtime_source), 'referenced in place'
@@ -242,15 +253,20 @@ def provision(profile, *, model_source=None, runtime_source=None, reference_in_p
             record['runtime_copy'] = {n: _copy_verified(Path(runtime_source) / n, library_dir / n, d)
                                       for n, d in sorted(artifacts.items())}
             mode = 'copied into the profile'
-        manifest_path = profile.root / 'models' / 'actor-q4-runtime.json'
+        filename = 'actor-e1-q4-runtime.json' if digest == approved['E1_SHA256'] else 'actor-q4-runtime.json'
+        manifest_path = profile.root / 'models' / filename
         write_runtime_manifest(manifest_path, model=model_path, library=library_dir / LIBRARY, artifacts=artifacts,
-                               approved=approved)
+                               approved=approved, digest=digest)
         record.update(mode=mode, manifest=str(manifest_path), model=str(model_path), runtime=str(library_dir))
     sources = vox_sources_sha256(install_root)
     from .leasehold import LEASE_PATH, LEASE_SHA256
     if not LEASE_PATH.is_file() or _sha256(LEASE_PATH) != LEASE_SHA256:
         raise ProvisionError('bundled lease client is missing or changed: %s' % LEASE_PATH)
-    sem_mode = ((config.get('gpu_lease') or {}).get('sem_mode')) or 'absent'
+    movie = config.get('gpu_lease') or {}
+    sem_mode = movie.get('sem_mode') or 'absent'
+    if sem_mode == 'keystone':
+        sem_mode = movie.get('previous_sem_mode', 'absent')
+    shared = json.loads(manifest_path.read_text(encoding='utf-8-sig')).get('transport') == 'cadence-local-v1'
 
     example = {}
     example_path = Path(install_root) / 'config.example.json'
@@ -266,6 +282,13 @@ def provision(profile, *, model_source=None, runtime_source=None, reference_in_p
 
     def update(raw):
         raw['actor_runtime_manifest'] = str(manifest_path)
+        if shared:
+            gpu = raw.setdefault('gpu_lease', {})
+            gpu.update(previous_sem_mode=sem_mode, sem_mode='keystone')
+            gpu.setdefault('keystone_port', 8094)
+        elif (raw.get('gpu_lease') or {}).get('sem_mode') == 'keystone':
+            gpu = raw['gpu_lease']
+            gpu['sem_mode'] = gpu.pop('previous_sem_mode', 'absent')
         if raw.get('speech_engine') in (None, 'actor'):
             raw['speech_engine'] = 'actor'                   # preserve an explicit generic/legacy selection
         beta = raw.setdefault('actor_beta', {})

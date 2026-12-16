@@ -479,7 +479,8 @@ class Coordinator:
         seconds = spec["segment_seconds"]
         self.store.request_chunk(job_id, index, {"start": index * seconds,
                                   "end": min(spec["duration"], (index + 1) * seconds)}, priority)
-        for next_index in range(index + 1, min(spec["chunks_total"], index + 1 + self.config["lookahead_segments"])):
+        lookahead = 0 if str(spec.get("source", "")).lower().endswith(".kvstream") else self.config["lookahead_segments"]
+        for next_index in range(index + 1, min(spec["chunks_total"], index + 1 + lookahead)):
             self.store.request_chunk(job_id, next_index,
                                      {"start": next_index * seconds,
                                       "end": min(spec["duration"], (next_index + 1) * seconds)}, priority + 10)
@@ -489,6 +490,8 @@ class Coordinator:
 
     def request_all(self, job_id):
         job = self.store.job(job_id)
+        if str(job["payload"].get("source", "")).lower().endswith(".kvstream"):
+            raise ValueError("A YouTube stream can only be processed during playback")
         for index in range(job["payload"]["chunks_total"]):
             self.request(job_id, index, 100 + index)
 
@@ -501,7 +504,8 @@ class Coordinator:
         continue (missing, cancelled, error, needs_review, complete, or not an on-demand job)."""
         job = self.store.job(job_id)
         if not job or job["state"] in ("cancelled", "error", "needs_review", "complete") \
-                or job["payload"].get("mode") != "ondemand":
+                or job["payload"].get("mode") != "ondemand" \
+                or str(job["payload"].get("source", "")).lower().endswith(".kvstream"):
             return False
         for other in [ident for ident in self._background if ident != job_id]:
             self.cancel(other)

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import threading
 import time
+from collections import OrderedDict
 from urllib.parse import parse_qsl, urlsplit
 
 
@@ -15,6 +16,28 @@ class PlexBrowse:
         self.plex = plex
         self.cache = {}
         self.lock = threading.Lock()
+        self._thumbs = OrderedDict()
+
+    def listed_item(self, item):
+        """Remember only what Plex returned, never a thumb URL supplied by a TV."""
+        result = self.item(item)
+        key = result["id"]
+        with self.lock:
+            self._thumbs.pop(key, None)
+            if result["poster"]:
+                self._thumbs[key] = (time.monotonic(), str(item["thumb"]))
+                if len(self._thumbs) > 1000:
+                    self._thumbs.popitem(last=False)
+        return result
+
+    def poster_path(self, key):
+        if not str(key).isdigit():
+            raise ValueError("Invalid Plex item ID")
+        with self.lock:
+            saved = self._thumbs.get(str(key))
+        if saved and time.monotonic() - saved[0] < 300:
+            return saved[1]
+        return str(self.plex.metadata(key).get("thumb", ""))
 
     def cached(self, key, fetch):
         with self.lock:
@@ -123,7 +146,7 @@ class PlexBrowse:
             raise ValueError("Choose a Plex library")
         result = self.plex.call(f"/hubs/sections/{section}/continueWatching/items",
                                {"X-Plex-Container-Start": 0, "X-Plex-Container-Size": 10})
-        return [self.item(item) for item in self.plex.entries(result, "Metadata") if item.get("ratingKey")]
+        return [self.listed_item(item) for item in self.plex.entries(result, "Metadata") if item.get("ratingKey")]
 
     def watched(self, key, enabled):
         if not str(key).isdigit():
@@ -153,7 +176,7 @@ class PlexBrowse:
         count = int(container.get("size", len(items)))
         total = container.get("totalSize")
         filters = [str(f.get("filter", "")).split(".")[-1] for f in array(details.get("Filter"))]
-        return {"items": [self.item(item) for item in items if item.get("ratingKey")],
+        return {"items": [self.listed_item(item) for item in items if item.get("ratingKey")],
                 "offset": offset, "next_offset": offset + count,
                 "more": offset + count < int(total) if total is not None else count == 100,
                 "total": int(total) if total is not None else None,

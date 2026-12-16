@@ -106,7 +106,7 @@ var SemTvProbe=(function(){
     return (r.played?'ok ':'no-play ')+(r.width||0)+'x'+(r.height||0)+' adv '+(Number(r.advanced)||0).toFixed(1)+'s dec '+(r.decoded==null?'?':r.decoded)+' drop '+(r.dropped==null?'?':r.dropped)+mc;
   }
   function summarize(results,environment){
-    var out={};
+    var out={env_frames:'presented-v1'};
     Object.keys(environment||{}).slice(0,8).forEach(function(key){out['env_'+key]=String(environment[key]).slice(0,120);});
     results.forEach(function(r){out[r.name]=describe(r);});
     return out;
@@ -132,6 +132,15 @@ var SemTvProbe=(function(){
       try{if(env.capability)result.mc=await env.capability(clip,mime);}catch(ignore){}
       if(!result.supported)return result;
       var video=env.createVideo(),source=new env.MediaSource(),url=env.createUrl(source);
+      var active=true,frameHandle=null,firstFrame=null,shown=0;
+      function observeFrame(now,meta){
+        if(!active)return;
+        if(meta&&typeof meta.presentedFrames==='number'){
+          if(firstFrame===null)firstFrame=meta.presentedFrames;
+          shown=Math.max(shown,meta.presentedFrames-firstFrame+1);
+        }
+        try{frameHandle=video.requestVideoFrameCallback(observeFrame);}catch(ignore){}
+      }
       try{
         video.muted=true;video.src=url;
         await env.waitOpen(source,5000);
@@ -139,17 +148,35 @@ var SemTvProbe=(function(){
         var data=await env.fetchClip(clip.name);
         await env.append(buffer,data);
         if(source.readyState==='open')source.endOfStream();
+        if(video.requestVideoFrameCallback)try{frameHandle=video.requestVideoFrameCallback(observeFrame);}catch(ignore){}
         await env.play(video);
         var begun=env.now(),from=video.currentTime||0;
         while(env.now()-begun<PLAY_MS&&(video.currentTime-from)<GOAL_SECONDS&&!video.ended)await env.sleep(100);
         result.advanced=Math.max(0,(video.currentTime||0)-from);
         result.width=video.videoWidth;result.height=video.videoHeight;
-        var quality=video.getVideoPlaybackQuality&&video.getVideoPlaybackQuality();
+        var quality=null;
+        try{quality=video.getVideoPlaybackQuality&&video.getVideoPlaybackQuality();}catch(ignore){}
         if(quality){result.decoded=quality.totalVideoFrames;result.dropped=quality.droppedVideoFrames;}
-        result.played=result.advanced>=1&&result.width>0;
+        if(!result.decoded){
+          var decoded=Number(video.webkitDecodedFrameCount)||0;
+          var needed=Math.max(2,Math.ceil(result.advanced*(Number(clip.fps)||1)*0.75));
+          if(decoded>=needed){
+            result.decoded=decoded;
+            result.dropped=Math.max(result.dropped||0,Number(video.webkitDroppedFrameCount)||0);
+          }else if(shown>=needed){
+            result.decoded=shown;
+          }else if(shown||decoded||result.decoded===0){
+            result.decoded=0;
+          }
+        }
+        result.played=result.advanced>=1&&result.width>0&&result.decoded!==0&&!video.error;
         if(video.error)result.error='media error '+video.error.code;
       }catch(error){result.error=(error&&error.message)||String(error);}
-      finally{try{env.dispose(video,url);}catch(ignore){}}
+      finally{
+        active=false;
+        if(frameHandle!==null&&video.cancelVideoFrameCallback)try{video.cancelVideoFrameCallback(frameHandle);}catch(ignore){}
+        try{env.dispose(video,url);}catch(ignore){}
+      }
       return result;
     }
     async function run(clips,onStep,cancelled){
@@ -241,14 +268,15 @@ var SemTvProbe=(function(){
   }());
   if(typeof module!=='undefined'&&module.exports)module.exports=SemBufferGate;
   var bufferGate=SemBufferGate.create(),resuming=false;
-  var VERSION='0.4.6', $=function(id){return document.getElementById(id);};
+  var $=function(id){return document.getElementById(id);}, VERSION=$('version').textContent;
   var token=localStorage.getItem('sem-tv-token')||'', device=localStorage.getItem('sem-tv-device')||'';
   var folder=null,parent=null,offset=0,rows=[],session=null,loadedGeneration=0,wantedPlay=false;
   var operation=0,polling=false,loading=false,pollTimer=null,hideTimer=null,lastHeartbeat=0,reportedError='';
   var video=$('video'),desiredPosition=0,mediaStart=0,loadAbort=null,loadSerial=0,openedAt=0;
   // Local proof only: muted before any play; native HLS first, hls.js (MSE) fallback, direct files native.
   var proofDecoder=SemProofDecoder.create(video,typeof Hls==='undefined'?null:Hls);video.muted=true;video.defaultMuted=true;
-  var sourceMode='folders',posterUrls=[],posterEpoch=0,captionKey='',setupOnly=false;
+  var sourceMode='folders',captionKey='',setupOnly=false;
+  var nextPage=null,browseRequest='',pageRetry=false;
   var page='home',selectedItem=null,selectedCard=null,choiceReturn=null,noticeTimer=null,editingSearch=false;
   var libraries=[],localLibraries=[],browseSerial=0,plexTrail=[],alphabetItems=[],browsePrefs={},sourceChosen=false;
   var filters={genre:'',year:'',collection:'',sort:'titleSort:asc'},filterLabels={},availableFilters=[],availableSorts=[];
@@ -319,7 +347,7 @@ var SemTvProbe=(function(){
       var result=await api('pair',{code:code,name:'KevFLIX TV'},true);
       token=result.token;device=result.device_id;
       localStorage.setItem('sem-tv-token',token);localStorage.setItem('sem-tv-device',device);
-      $('pair-code').value='';pairPanel(false);message('TV paired.');await initializeLibrary();
+      $('pair-code').value='';pairPanel(false);resumePosters();message('TV paired.');await initializeLibrary();
     }catch(error){message(error.message);$('pin-first').focus();}
     finally{pairing=false;$('pair-submit').disabled=false;}
   }
@@ -334,13 +362,13 @@ var SemTvProbe=(function(){
   $('pin-clear').onclick=function(){$('pair-code').value='';$('pin-first').focus();};
   $('forget').onclick=async function(){
     await leave();localStorage.removeItem('sem-tv-token');localStorage.removeItem('sem-tv-device');
-    token='';device='';pairPanel(true);message('Local pairing removed. You can also revoke this TV on the PC dashboard.');
+    clearLibraryArt();token='';device='';pairPanel(true);message('Local pairing removed. You can also revoke this TV on the PC dashboard.');
   };
   function button(item){
     var b=document.createElement('button');b.className='movie'+(item.folder?' folder':'');
     var poster=document.createElement('div');poster.className='poster';
     var title=document.createElement('strong');title.textContent=item.title;
-    if(item.plex&&item.poster){var image=document.createElement('img');image.alt='';image.dataset.key=item.id;poster.appendChild(image);}
+    if(item.plex&&item.poster){var image=document.createElement('img');image.alt='';image.decoding='async';image.dataset.key=item.id;poster.appendChild(image);}
     else{var symbol=document.createElement('span');symbol.className='poster-symbol';symbol.textContent=item.folder?'▤':'▷';poster.appendChild(symbol);}
     b.appendChild(poster);b.appendChild(title);
     if(!item.folder){
@@ -371,20 +399,52 @@ var SemTvProbe=(function(){
     var saved=(browsePrefs.libraries||{})[$('plex-section').value]||{};
     filters=Object.assign({genre:'',year:'',collection:'',sort:'titleSort:asc'},saved.filters||{});filterLabels=saved.labels||{};
   }
-  async function browse(id,append,jump){
-    var number=++browseSerial,oldCount=append?rows.length:0,activeId=document.activeElement&&document.activeElement.id;
-    message('Loading library…');
-    var result;
-    if(sourceMode==='plex'){
-      if(!$('plex-section').value)await loadPlexSections();
-      result=await api('plex/library?'+new URLSearchParams(Object.assign(browseQuery(),{offset:append?offset:jump||0,sort:filters.sort,parent:plexTrail.length?plexTrail[plexTrail.length-1].id:''})));
-    }else result=await api('library?'+new URLSearchParams({folder:id||'',offset:append?offset:0,query:$('search').value.trim()}));
-    if(number!==browseSerial)return;
-    folder=id;parent=result.parent;rows=append?rows.concat(result.items):result.items;offset=result.next_offset===undefined?rows.length:result.next_offset;
-    if(!id&&sourceMode==='folders'&&rows.length===1&&rows[0].folder)return browse(rows[0].id);
-    rows.forEach(function(item){if(!item.plex&&resumeMap[item.id])item.resume=resumeMap[item.id].position;});
-    $('library').replaceChildren.apply($('library'),rows.map(button));
+  function libraryRequest(id){
+    return sourceMode==='plex'?'plex/library?'+new URLSearchParams(Object.assign(browseQuery(),{sort:filters.sort,parent:plexTrail.length?plexTrail[plexTrail.length-1].id:''})):
+      'library?'+new URLSearchParams({folder:id||'',query:$('search').value.trim()});
+  }
+  function appendCards(items){
+    var fragment=document.createDocumentFragment();
+    items.forEach(function(item){
+      if(!item.plex&&resumeMap[item.id])item.resume=resumeMap[item.id].position;
+      var card=button(item);card.dataset.index=rows.length;rows.push(item);fragment.appendChild(card);
+    });
+    $('library').appendChild(fragment);
+  }
+  function pageInfo(result,jump){
+    offset=result.next_offset===undefined?Number(result.offset||0)+result.items.length:result.next_offset;
     $('more').hidden=!result.more;$('empty').hidden=rows.length!==0;
+    $('browse-summary').textContent=result.total==null?rows.length+' titles':result.total+' titles'+(jump?' · jumped to selected letter':'');
+  }
+  // A speculative page must never replace existing cards, change focus or invalidate the alphabet.
+  async function appendPage(manual){
+    if(nextPage){if(manual)nextPage.focus=true;return;}
+    if(!browseRequest||$('more').hidden||(!manual&&pageRetry))return;
+    var job=nextPage={focus:manual},number=browseSerial,start=offset,oldCount=rows.length;
+    try{
+      var result=await api(browseRequest+'&offset='+start);
+      if(number!==browseSerial)return;
+      if(result.more&&!(result.next_offset>start||result.next_offset===undefined&&result.items.length))throw Error('The library returned an empty page. Try again.');
+      var move=(job.focus&&document.activeElement===$('more'))||(job.from&&job.from===document.activeElement);
+      appendCards(result.items);pageInfo(result);pageRetry=false;
+      if(move&&rows.length>oldCount)focusCard($('library').children[Math.min(job.target||oldCount,rows.length-1)]);
+      loadPosters();
+    }catch(error){
+      if(number===browseSerial){pageRetry=true;if(job.focus||job.from)message(error.message);}
+    }finally{if(nextPage===job)nextPage=null;}
+  }
+  async function browse(id,append,jump){
+    if(append)return appendPage(true);
+    var number=++browseSerial,activeId=document.activeElement&&document.activeElement.id;
+    nextPage=null;browseRequest='';pageRetry=false;
+    message('Loading library…');
+    if(sourceMode==='plex'&&!$('plex-section').value)await loadPlexSections();
+    if(number!==browseSerial)return;
+    var request=libraryRequest(id),result=await api(request+'&offset='+(jump||0));
+    if(number!==browseSerial)return;
+    if(!id&&sourceMode==='folders'&&result.items.length===1&&result.items[0].folder)return browse(result.items[0].id);
+    browseRequest=request;folder=id;parent=result.parent;rows=[];
+    $('library').replaceChildren();appendCards(result.items);pageInfo(result,jump);$('main').scrollTop=0;
     $('back-folder').hidden=sourceMode==='plex'?!plexTrail.length:!folder;$('back-folder').disabled=false;message('');
     var continuing=page==='home'?rows.filter(function(item){return !item.folder&&item.resume>10;}).slice(0,5):[];
     $('continue-section').hidden=!continuing.length;$('continue-row').replaceChildren.apply($('continue-row'),continuing.map(button));
@@ -392,12 +452,11 @@ var SemTvProbe=(function(){
     $('library-heading').textContent=plexTrail.length?plexTrail[plexTrail.length-1].title:page==='search'?'Search results · '+label:label;
     $('source-button').textContent=label;$('source-label').textContent=sourceMode==='plex'?'Plex':'Local movie folders';
     if(page==='movies')$('heading').textContent=label;
-    $('browse-summary').textContent=result.total===null||result.total===undefined?rows.length+' titles':result.total+' titles'+(jump?' · jumped to selected letter':'');
     availableFilters=result.filters||[];availableSorts=result.sorts||[];renderBrowseControls();renderLibraryNav();saveBrowse();
-    if(!append){void loadAlphabet(number);if(page==='home'&&sourceMode==='plex')void loadContinuing(number);}
+    void loadAlphabet(number);if(page==='home'&&sourceMode==='plex')void loadContinuing(number);
     void loadPosters();
-    var cards=$('library').querySelectorAll('button'),first=cards[oldCount]||cards[0];
-    if($('choice-panel').hidden&&page!=='settings'&&first)first.focus();
+    var first=$('library').firstElementChild;
+    if($('choice-panel').hidden&&page!=='settings'&&first)focusCard(first);
     else if(!first&&activeId&&$(activeId)&&!$(activeId).hidden)$(activeId).focus();
   }
   async function loadPlexSections(){
@@ -465,25 +524,107 @@ var SemTvProbe=(function(){
     else localLibraries=(await api('library')).items.filter(function(item){return item.folder;});
     renderLibraryNav();await browse(sourceMode==='folders'?browsePrefs.folder||null:null);
   }
-  async function loadPosters(){
-    var epoch=++posterEpoch,images=Array.prototype.slice.call($('main').querySelectorAll('img[data-key]'));
-    // F24: pictures already on screen stay; only the URLs no card uses any more are released and only cards without a picture are fetched.
-    var used={};images.forEach(function(image){if(image.src)used[image.src]=true;});
-    posterUrls=posterUrls.filter(function(url){if(used[url])return true;URL.revokeObjectURL(url);return false;});
-    images=images.filter(function(image){return !image.src;});
-    async function next(){
-      while(images.length&&epoch===posterEpoch){
-        var image=images.shift();
-        try{
-          var response=await fetch('/tv-api/plex/poster?key='+encodeURIComponent(image.dataset.key),{headers:{Authorization:'Bearer '+token}});
-          if(!response.ok)continue;
-          var blob=await response.blob();if(epoch!==posterEpoch)return;
-          var url=URL.createObjectURL(blob);posterUrls.push(url);image.src=url;
-        }catch(ignore){}
-      }
-    }
-    await Promise.all([next(),next()]);
+  // Only the visible rows and a small look-ahead hold decoded images. A key can
+  // occur both in Continue watching and in the library, with one fetch for both.
+  var artCache=new Map(),artJobs=new Map(),artWanted=new Map(),artFrame=0,artPaused=false;
+  function columns(){return parseInt(getComputedStyle($('library')).getPropertyValue('--columns'),10)||5;}
+  function focusCard(card){
+    card.focus({preventScroll:true});
+    card.scrollIntoView({block:'nearest',inline:'nearest'});
   }
+  function pausePosters(){
+    artPaused=true;
+    artJobs.forEach(function(job){job.abort();});
+  }
+  function clearLibraryArt(){
+    pausePosters();browseSerial++;nextPage=null;browseRequest='';
+    artWanted.clear();artQueue=[];
+    artCache.forEach(function(url){URL.revokeObjectURL(url);});artCache.clear();
+    $('library').replaceChildren();$('continue-row').replaceChildren();$('detail-poster').replaceChildren();
+    rows=[];selectedCard=null;selectedItem=null;
+  }
+  function resumePosters(){artPaused=false;loadPosters();}
+  function loadPosters(){
+    if(!artFrame&&!artPaused)artFrame=requestAnimationFrame(updatePosters);
+  }
+  function showArt(key,url){
+    (artWanted.get(key)||[]).forEach(function(img){
+      if(img.getAttribute('src')!==url)img.src=url;
+    });
+  }
+  function trimArt(){
+    if(artCache.size<=72)return;
+    artCache.forEach(function(url,key){
+      if(artCache.size>72&&!artWanted.has(key)){
+        URL.revokeObjectURL(url);artCache.delete(key);
+      }
+    });
+  }
+  async function fetchArt(key){
+    var job=new AbortController(),timer=setTimeout(function(){job.abort();},12000);
+    artJobs.set(key,job);
+    try{
+      var response=await fetch('/tv-api/plex/poster?key='+encodeURIComponent(key)+'&size=grid',
+        {signal:job.signal,headers:{Authorization:'Bearer '+token}});
+      if(!response.ok)return;
+      var blob=await response.blob();
+      if(job.signal.aborted||!artWanted.has(key))return;
+      var url=URL.createObjectURL(blob);artCache.set(key,url);showArt(key,url);trimArt();
+    }catch(ignore){}finally{
+      clearTimeout(timer);artJobs.delete(key);pumpArt();
+    }
+  }
+  var artQueue=[];
+  function pumpArt(){
+    while(!artPaused&&artJobs.size<4&&artQueue.length){
+      var key=artQueue.shift();
+      if(artJobs.has(key)){
+        if(artJobs.get(key).signal.aborted){artQueue.unshift(key);return;}
+      }else if(!artCache.has(key))void fetchArt(key);
+    }
+  }
+  function updatePosters(){
+    artFrame=0;
+    if(artPaused||$('main').hidden||$('library-panel').hidden||!token)return;
+    var grid=$('library'),cards=grid.children,main=$('main'),count=columns();
+    var wanted=new Map(),first=0,last=0;
+    function want(card){
+      var img=card&&card.querySelector('img[data-key]');
+      if(!img)return;
+      var key=img.dataset.key;
+      if(!wanted.has(key))wanted.set(key,[]);
+      if(wanted.get(key).indexOf(img)<0)wanted.get(key).push(img);
+    }
+    var active=document.activeElement;
+    if(grid.contains(active)||$('continue-row').contains(active))want(active);
+    if(!$('continue-section').hidden&&$('continue-row').getBoundingClientRect().bottom>0)
+      Array.prototype.forEach.call($('continue-row').children,want);
+    if(cards.length){
+      var top=grid.getBoundingClientRect().top;
+      var stride=cards.length>count?cards[count].offsetTop-cards[0].offsetTop:cards[0].offsetHeight;
+      if(stride<=0)return;
+      first=Math.max(0,Math.floor(-top/stride))*count;
+      last=Math.min(cards.length,Math.ceil((main.clientHeight-top)/stride)*count);
+      for(var i=first;i<Math.min(cards.length,last+count*2);i++)want(cards[i]);
+      for(var j=first-1;j>=Math.max(0,first-count);j--)want(cards[j]);
+      if(last>=cards.length-count*7)void appendPage(false);
+    }
+    artWanted.forEach(function(images,key){
+      var keep=wanted.get(key)||[];
+      images.forEach(function(img){if(keep.indexOf(img)<0)img.removeAttribute('src');});
+    });
+    artWanted=wanted;artQueue=[];
+    artJobs.forEach(function(job,key){if(!wanted.has(key))job.abort();});
+    wanted.forEach(function(images,key){
+      var url=artCache.get(key);
+      if(url){artCache.delete(key);artCache.set(key,url);showArt(key,url);}
+      else artQueue.push(key);
+    });
+    trimArt();pumpArt();
+  }
+  $('main').addEventListener('scroll',loadPosters,{passive:true});
+  $('library-panel').addEventListener('focusin',loadPosters);
+  window.addEventListener('resize',loadPosters);
   $('library-source').onchange=async function(){
     sourceMode=$('library-source').value;$('plex-section').hidden=sourceMode!=='plex';
     try{if(sourceMode==='plex')await loadPlexSections();await browse(null);}catch(error){message(error.message);}
@@ -561,13 +702,18 @@ var SemTvProbe=(function(){
     if(SemBufferGate.autoResume(bufferGate,value,{loaded:loadedGeneration===value.generation&&!loading,paused:video.paused,ended:video.ended,busy:resuming,error:!!reportedError,wantedPlay:wantedPlay})){resuming=true;$('buffering').hidden=true;playVideo().catch(function(e){playerMessage(e.message);}).then(function(){resuming=false;});}
     updateCaptions(false);uiEmit('status',session);
   }
-  // YouTube hand-off (stage 3): the PC downloads the picked video (yt-dlp) and KevFLIX plays it like a film. 'open' answers {preparing:true,youtube:{text,percent}}
-  // until the file is staged; that text goes on the normal buffering card. Back cancels the download. Any failure throws, and youtube.js returns to its view.
+  // The PC resolves a stream for the selected video. Back cancels the pending selection.
   var youtubeOpening=null;
-  async function openYoutubeValue(item,number){
-    var mine={cancelled:false};youtubeOpening=mine;
+  function cancelYoutubeOpening(){
+    var mine=youtubeOpening;
+    if(!mine||mine.cancelled)return;
+    mine.cancelled=true;
+    var data=mine.sessionId?{id:mine.sessionId,action:'stop'}:{video_id:mine.videoId};
+    fetch(mine.sessionId?'/tv-api/control':'/tv-api/youtube/cancel',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify(data),keepalive:true}).catch(function(){});
+  }
+  async function openYoutubeValue(item,number,mine){
     $('details').hidden=true;$('main').hidden=true;$('sidebar').hidden=true;$('player').hidden=false;$('player-controls').classList.add('controls-hidden');
-    bufferView('Downloading from YouTube','Checking the video on YouTube…',null);
+    bufferView('Opening YouTube','Checking the available streams…',null);
     try{
       for(;;){
         var value=await api('open',{youtube:item.id});
@@ -575,22 +721,22 @@ var SemTvProbe=(function(){
           if(!value.preparing&&value.id){try{await api('control',{id:value.id,action:'stop'});}catch(ignore){}}
           throw Error('Cancelled');
         }
-        if(!value.preparing)return value;
+        if(!value.preparing){mine.sessionId=value.id;return value;}
         var info=value.youtube||{};
-        bufferView(info.state==='downloading'?'Downloading from YouTube':'Preparing YouTube video',info.text||'',info.state==='downloading'?(info.percent||0)/100:null);
-        await new Promise(function(resolve){setTimeout(resolve,1000);});
+        bufferView('Opening YouTube',info.text||'Preparing the stream…',null);
+        await new Promise(function(resolve){setTimeout(resolve,100);});
+        if(mine.cancelled||number!==operation)throw Error('Cancelled');
       }
     }catch(error){
       $('buffering').hidden=true;$('player').hidden=true;$('player-controls').classList.remove('controls-hidden');$('main').hidden=false;$('sidebar').hidden=false;
       throw error;
-    }finally{if(youtubeOpening===mine)youtubeOpening=null;}
+    }
   }
   // The OK that picked the video in the YouTube view is the viewer's own Play: apply the saved sound choice now (the player starts muted and a library film
   // is unmuted by its Play button's click, which a YouTube pick never presses: without this the video played silently).
   window.KevFlixPlayer={openYoutube:function(id){try{if(window.KevFlixAudio)window.KevFlixAudio.apply();}catch(ignore){}var item={id:String(id),youtube:true,title:'YouTube video'};if(!(session&&session.youtube))return openMovie(item,true,false);youtubeSwitch=item;return openMovie(item,true,true).then(function(value){if(youtubeSwitch===item)youtubeSwitch=null;return value;},function(error){if(youtubeSwitch===item)youtubeSwitch=null;throw error;});},   // from inside a playing YouTube video (Next / Previous / autoplay) the player screen stays up, and until the new video is open no key reaches the library behind it (youtubeSwitch)
-    // While the YouTube view is on screen the library posters stop loading (a library page fetches and decodes up to ~100 of them, two at a time, on the
-    // TV's one page thread: the YouTube picture and the remote keys waited behind them); they continue when the view closes.
-    pausePosters:function(){posterEpoch+=1;},resumePosters:function(){void loadPosters();},
+    // Give YouTube all the TV's image decoding capacity until the library returns.
+    pausePosters:pausePosters,resumePosters:resumePosters,
     // Next / Previous episode from the Plex skin: opens the Plex item exactly as the library does (openMovie with item.plex and id = the Plex key), from the start.
     // Inside a playing session the player screen stays up with a buffering card; any failure returns to the library (never a black screen), Back cancels.
     openPlex:function(key,title){
@@ -613,7 +759,7 @@ var SemTvProbe=(function(){
   async function openMovie(item,restart,quiet){
     if(item.plex&&item.playable===false){message('This library item is available to browse. KevFLIX currently plays videos.');return;}
     if(setupOnly){message('Setup-only mode: TV pairing is available; playback and dubbing remain disabled.');return;}
-    var prefs=moviePrefs||defaults,pressedAt=Date.now();quietNext=quiet===true;item.cancelled=false;posterEpoch+=1;   // F24: a new attempt; the library posters stop loading while a film opens
+    var prefs=moviePrefs||defaults,pressedAt=Date.now();quietNext=quiet===true;item.cancelled=false;pausePosters();
     await leave();
     if(item.cancelled)return;var number=++operation;
     message('');
@@ -622,7 +768,8 @@ var SemTvProbe=(function(){
     if(opening){switchOpening=item;$('details').hidden=true;$('main').hidden=true;$('sidebar').hidden=true;$('player').hidden=false;$('player-controls').classList.add('controls-hidden');bufferView('Opening',item.title||'',null);}
     var sent=item.youtube?null:{quality:prefs.quality,upscale:!!prefs.upscale,hdr_mode:prefs.hdr_mode,surround:prefs.surround||'auto',encoder:prefs.encoder,encoder_threads:prefs.threads||2,dub:!!prefs.dub,watch:!!prefs.watch,watch_mode:prefs.commentary,progress_sync:!!(item.plex&&prefs.progress_sync!==false),subtitles:prefs.subtitles||'off',resume_position:(!item.plex&&!restart&&item.resume>10)?item.resume:null};
     try{
-    var value=item.youtube?await openYoutubeValue(item,number):await api('open',item.plex?{plex_key:item.id,resume:!restart,prefs:sent}:{node:item.id,prefs:sent});
+    var mine=item.youtube?(youtubeOpening={cancelled:false,videoId:item.id}):null;
+    var value=item.youtube?await openYoutubeValue(item,number,mine):await api('open',item.plex?{plex_key:item.id,resume:!restart,prefs:sent}:{node:item.id,prefs:sent});
     if(!value.prefs_applied){     // a server without F24 ignored "prefs": send them as before
     if(!item.plex&&!restart&&item.resume>10)value=await api('control',{id:value.id,action:'seek',position:item.resume});
     if(prefs.quality!==value.quality||prefs.upscale!==value.upscale||prefs.hdr_mode!==value.hdr_mode||(prefs.surround||'auto')!==value.surround)
@@ -635,10 +782,17 @@ var SemTvProbe=(function(){
     if(prefs.subtitles&&prefs.subtitles!=='off')value=await api('control',{id:value.id,action:'subtitles',subtitles:prefs.subtitles});
     }
     }catch(error){
+      // A preference or dub request can fail between opening the range session and
+      // assigning it to the player. Close it even though leaveSession cannot see it.
+      if(item.youtube&&value&&value.id)api('control',{id:value.id,action:'stop'}).catch(function(){});
+      if(mine&&youtubeOpening===mine){
+        $('buffering').hidden=true;$('player').hidden=true;$('player-controls').classList.remove('controls-hidden');$('main').hidden=false;$('sidebar').hidden=false;
+        if(mine.cancelled)throw Error('Cancelled');
+      }
       if(opening&&switchOpening===item){$('buffering').hidden=true;$('player').hidden=true;$('player-controls').classList.remove('controls-hidden');if(selectedItem)showDetails(selectedItem,selectedCard);else{$('main').hidden=false;$('sidebar').hidden=false;}}
       throw error;
-    }finally{if(opening&&switchOpening===item)switchOpening=null;}
-    if(number!==operation){await api('control',{id:value.id,action:'stop'});return;}
+    }finally{if(opening&&switchOpening===item)switchOpening=null;if(mine&&youtubeOpening===mine)youtubeOpening=null;}
+    if(number!==operation||(mine&&mine.cancelled)){await api('control',{id:value.id,action:'stop'}).catch(function(){});if(mine&&mine.cancelled)throw Error('Cancelled');return;}
     bufferGate=SemBufferGate.create();$('buffering').hidden=true;
     uiItem=item;session=value;desiredPosition=value.position;wantedPlay=true;loadedGeneration=0;reportedError='';openedAt=Date.now();stallWatch=null;switchedEngine=false;engineConfirmed=false;progressMark=null;
     $('details').hidden=true;$('player').hidden=false;$('main').hidden=true;$('sidebar').hidden=true;message('');
@@ -653,7 +807,16 @@ var SemTvProbe=(function(){
     $('quality').value=value.quality;$('upscale').value=value.upscale?'on':'off';$('hdr-mode').value=value.hdr_mode;
     $('subtitle-track').value=value.subtitles;$('watch-mode').value=value.watch_mode;$('progress-sync').value=value.sync_progress?'on':'off';
     updateStatus(value);showControls();$('play-pause').focus();
-    clearInterval(pollTimer);pollTimer=setInterval(poll,2000);
+    clearInterval(pollTimer);
+    // A ready opening should not sit behind a two-second heartbeat. Poll faster
+    // only at startup. poll() already permits just one request at a time.
+    pollTimer=setInterval(function(){
+      if(!session||session.id!==value.id)return;
+      if(loading||loadedGeneration===session.generation||Date.now()-openedAt>=15000){
+        clearInterval(pollTimer);pollTimer=setInterval(poll,2000);
+      }
+      void poll();
+    },350);
     reportFailure('capabilities',{open:{ms:Date.now()-pressedAt,prefs_applied:value.prefs_applied===true,plex:!!item.plex,youtube:!!item.youtube}});   // F24: how long Play -> session took on this TV, in the PC's log
   }
   function waitFor(event,number,timeout,signal){
@@ -799,9 +962,8 @@ var SemTvProbe=(function(){
       message('Test failed: '+((error&&error.message)||'unknown error'));
     }finally{probeRunning=false;}
   }
-  // F19: the same test by itself and unseen, once per TV (the PC asks for it with 'video_probe' in /tv-api/settings): three silent clips in a
-  // 2-pixel video while the library is on screen. The report goes to the PC, which then knows whether this TV really decodes HEVC Main10.
-  var AUTO_PROBE_CLIPS=['h264_1080p60','hevc_1080p60','hevc10_2160p24'],autoProbing=false;
+  // Run silent decode checks while the library is idle. The PC selects the codec from this TV's playback results.
+  var AUTO_PROBE_CLIPS=['h264_1080p60','hevc_1080p60','hevc10_2160p24','av1_1080p60','av1_2160p60','av1_10_2160p60'],autoProbing=false;
   async function autoProbe(){
     if(autoProbing||probeRunning||session||setupOnly)return;
     autoProbing=true;
@@ -814,7 +976,7 @@ var SemTvProbe=(function(){
         status=await api('probe/status');
       }
       var clips=wanted().filter(function(c){return c.state==='ready';});
-      if(busy()||clips.length<AUTO_PROBE_CLIPS.length)return;          // a film started, or the PC could not make the clips: again at the next start
+      if(busy()||!clips.length)return; // A failed clip must not suppress evidence from the others.
       var env=probeEnv(),make=env.createVideo;
       env.createVideo=function(){var v=make();v.style.cssText='position:fixed;left:0;top:0;width:2px;height:2px;opacity:0.01;pointer-events:none';return v;};
       var results=await SemTvProbe.create(env).run(clips,null,busy);
@@ -971,12 +1133,12 @@ var SemTvProbe=(function(){
   $('play-pause').onclick=playPause;
   $('rewind').onclick=function(){if(session)seekTo(position()-10);};
   $('forward').onclick=function(){if(session)seekTo(position()+10);};
-  // A live stream cannot be dubbed, and a YouTube video that is still downloading cannot be dubbed yet: say so WITHOUT touching playback (change() pauses and reloads).
+  // Live broadcasts and older progressive servers have no on-demand dub track.
   $('dub').onclick=function(){
     if(!session)return;
     var y=session.youtube;
     if(session.live){playerMessage(session.dub_unsupported||'Dubbing is not available for live streams.');return;}
-    if(!session.dub&&y&&y.streaming&&!y.complete){playerMessage('Dubbing needs the whole video, which is still downloading'+(typeof y.download_percent==='number'?' ('+Math.round(y.download_percent)+'%)':'')+'. Try again in a moment.');return;}
+    if(!session.dub&&y&&y.streaming&&!y.on_demand&&!y.complete){playerMessage('This server does not support live dubbing for this stream.');return;}
     void change('dub',{enabled:!session.dub});
   };
   $('playback-settings').onclick=function(){$('playback-panel').hidden=false;renderPlaybackSettings();clearTimeout(hideTimer);};
@@ -1020,12 +1182,33 @@ var SemTvProbe=(function(){
   video.addEventListener('error',function(){if(session&&!loading){reportFailure('playback-error');playerMessage('Playback could not continue. Lower the output limit, select SDR conversion, or turn dubbing off.');showControls();}});
   document.addEventListener('visibilitychange',function(){if(document.hidden&&session){wantedPlay=false;video.pause();void poll();}});
   window.addEventListener('pagehide',function(){
+    cancelYoutubeOpening();
     if(session)fetch('/tv-api/control',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({id:session.id,action:'stop'}),keepalive:true}).catch(function(){});
   });
   function focusMove(direction){
     var scope=!$('choice-panel').hidden?$('choice-panel'):!$('info-panel').hidden?$('info-panel'):!$('movie-options').hidden?$('movie-options'):!$('pair-panel').hidden?$('pair-panel'):session?($('playback-panel').hidden?$('player-controls'):$('playback-panel')):!$('details').hidden?$('details'):document;
-    var targets=Array.prototype.filter.call(scope.querySelectorAll('button,input,select,a[href],[tabindex="0"]'),function(e){return !e.disabled&&e.tabIndex>=0&&e.getClientRects().length;});
-    var active=document.activeElement,rect=active.getBoundingClientRect(),cx=rect.left+rect.width/2,cy=rect.top+rect.height/2;
+    var active=document.activeElement;
+    // D-pad moves inside the grid should cost the same at title 10 and title 1,000.
+    if(scope===document&&$('library').contains(active)&&active.dataset.index!==undefined){
+      var index=Number(active.dataset.index),width=columns(),col=index%width,dest=-1;
+      if(direction===37&&col)dest=index-1;
+      if(direction===39&&col+1<width&&index+1<rows.length)dest=index+1;
+      if(direction===38&&index>=width)dest=index-width;
+      if(direction===40&&index+width>=rows.length&&!$('more').hidden){
+        if(pageRetry){$('more').focus();return;}
+        void appendPage(false);
+        if(nextPage){nextPage.from=active;nextPage.target=index+width;}
+        return;
+      }
+      if(direction===40&&index-col+width<rows.length)dest=Math.min(index+width,rows.length-1);
+      if(dest>=0){focusCard($('library').children[dest]);return;}
+      if(direction===40){if(!$('more').hidden)$('more').focus();return;}
+      if(direction===39){
+        if(!$('alphabet').hidden){returnFromAlphabet=active;$('alphabet').firstElementChild.focus();}
+        return;
+      }
+    }
+    var rect=active.getBoundingClientRect(),cx=rect.left+rect.width/2,cy=rect.top+rect.height/2;
     // Playback controls: Up/Down follow the layout (Back, seek bar, then the button rows) instead of the nearest-centre guess.
     if(session&&$('playback-panel').hidden&&$('player-controls').contains(active)){
       var vertical=null;
@@ -1042,10 +1225,7 @@ var SemTvProbe=(function(){
       var sibling=direction===38?active.previousElementSibling:active.nextElementSibling;
       (sibling||(direction===38?$('nav-movies'):($('nav-youtube')&&!$('nav-youtube').hidden?$('nav-youtube'):$('nav-search')))).focus();if(sibling)sibling.scrollIntoView({block:'nearest'});return;
     }
-    if(scope===document&&$('library').contains(active)&&direction===39&&!$('alphabet').hidden){
-      var neighbor=active.nextElementSibling;
-      if(!neighbor||Math.abs(neighbor.getBoundingClientRect().top-rect.top)>20){returnFromAlphabet=active;$('alphabet').querySelector('button').focus();return;}
-    }
+    var targets=Array.prototype.filter.call(scope.querySelectorAll('button,input,select,a[href],[tabindex="0"]'),function(e){return !e.disabled&&e.tabIndex>=0&&e.getClientRects().length;});
     if(targets.indexOf(active)<0){if(targets[0])targets[0].focus();return;}
     var best=null,score=Infinity,inRow=null,rowScore=Infinity;
     targets.forEach(function(e){
@@ -1070,7 +1250,7 @@ var SemTvProbe=(function(){
     if(youtubeSwitch&&!youtubeOpening){event.preventDefault();return;}   // a YouTube video is opening from inside the player and its download phase (which Back cancels, below) is over: for that moment no key reaches the library behind the player
     if(switchOpening){event.preventDefault();if(key===10009||key===27||key===8){switchOpening.cancelled=true;switchOpening=null;operation++;$('buffering').hidden=true;void leave();}return;}   // Back while the next Plex episode opens (the player screen is up with no session): cancel and return to the library
     if(probeRunning){event.preventDefault();if(key===10009||key===27||key===8)probeCancel=true;return;}
-    if(youtubeOpening){event.preventDefault();if(key===10009||key===27||key===8){youtubeOpening.cancelled=true;api('youtube/cancel',{}).catch(function(){});}return;}   // Back while downloading cancels
+    if(youtubeOpening){event.preventDefault();if(key===10009||key===27||key===8)cancelYoutubeOpening();return;}
     if(session&&$('choice-panel').hidden&&$('playback-panel').hidden&&$('player-controls').classList.contains('controls-hidden')&&[13,37,38,39,40].indexOf(key)>=0){
       event.preventDefault();showControls();$('play-pause').focus();return;
     }
@@ -1214,8 +1394,20 @@ var SemTvProbe=(function(){
     $('detail-play').disabled=item.plex&&item.playable===false;
     $('detail-poster').replaceChildren();
     var existing=card&&card.querySelector('img');
-    if(existing&&existing.src){var img=document.createElement('img');img.src=existing.src;img.alt='';$('detail-poster').appendChild(img);}
-    else $('detail-poster').textContent='▷';
+    if(existing){
+      var img=document.createElement('img');img.alt='';
+      if(existing.src)img.src=existing.src;
+      else{
+        // Opening details can beat the next animation frame or an in-flight grid request.
+        var key=existing.dataset.key;
+        if(artCache.has(key))img.src=artCache.get(key);
+        else{
+          artWanted.set(key,[existing,img]);
+          artQueue.unshift(key);pumpArt();
+        }
+      }
+      $('detail-poster').appendChild(img);
+    }else $('detail-poster').textContent='▷';
     $('detail-play').focus();
     if(item.plex)api('plex/metadata?key='+encodeURIComponent(item.id)).then(function(value){
       if(selectedItem!==item||$('details').hidden)return;
@@ -1254,7 +1446,12 @@ var SemTvProbe=(function(){
   };
   function closeDetails(){
     $('details').hidden=true;$('main').hidden=false;$('sidebar').hidden=false;
-    if(selectedCard&&selectedItem&&document.contains(selectedCard)){var updated=button(selectedItem),oldPoster=selectedCard.querySelector('img[data-key]'),newPoster=updated.querySelector('img[data-key]');if(oldPoster&&newPoster&&oldPoster.src)newPoster.src=oldPoster.src;selectedCard.replaceWith(updated);selectedCard=updated;void loadPosters();}
+    if(selectedCard&&selectedItem&&document.contains(selectedCard)){
+      var updated=button(selectedItem);
+      if(selectedCard.dataset.index!==undefined)updated.dataset.index=selectedCard.dataset.index;
+      selectedCard.replaceWith(updated);selectedCard=updated;
+    }
+    resumePosters();
     if(selectedCard&&document.contains(selectedCard))selectedCard.focus();else $('nav-'+page).focus();
   }
   $('details-back').onclick=closeDetails;

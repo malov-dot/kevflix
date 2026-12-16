@@ -19,7 +19,7 @@ import threading
 import time
 from pathlib import Path
 
-SPEC_VERSION = 'tv-probe-clips-v1'
+SPEC_VERSION = 'tv-probe-clips-v2-av1'
 SECONDS = 3
 NAME = re.compile(r'[a-z0-9_]{1,40}')
 # name, label, MSE codec string, encoder family, size, frame rate, bitrate, level; levels: H.264 5.1 = 4K30, HEVC 5.1 = 4K60, 5.2 = 4K120.
@@ -38,6 +38,10 @@ CLIPS = (
      'height': 2160, 'fps': 120, 'bitrate': '40M', 'level': '5.2'},
     {'name': 'hevc10_2160p24', 'label': 'HEVC Main10 4K 24 fps', 'codec': 'hvc1.2.4.L153.B0', 'family': 'hevc10', 'width': 3840,
      'height': 2160, 'fps': 24, 'bitrate': '25M', 'level': '5.1'},
+    {'name': 'av1_1080p60', 'label': 'AV1 1080p 60 fps', 'codec': 'av01.0.09M.08', 'family': 'av1', 'width': 1920,
+     'height': 1080, 'fps': 60, 'bitrate': '6M', 'level': '4.1'},
+    {'name': 'av1_10_2160p60', 'label': 'AV1 4K 10-bit 60 fps', 'codec': 'av01.0.13M.10', 'family': 'av1', 'width': 3840,
+     'height': 2160, 'fps': 60, 'bitrate': '20M', 'level': '5.1', 'ten_bit': True},
     {'name': 'av1_2160p60', 'label': 'AV1 4K 60 fps', 'codec': 'av01.0.13M.08', 'family': 'av1', 'width': 3840,
      'height': 2160, 'fps': 60, 'bitrate': '35M', 'level': '5.1'},
 )
@@ -67,7 +71,8 @@ def ffmpeg_args(ffmpeg, clip, output, seconds=None):
         encode = ['-c:v', 'libx265', '-preset', 'ultrafast', '-tag:v', 'hvc1', '-pix_fmt', 'yuv420p10le' if family == 'hevc10' else 'yuv420p',
                   '-b:v', rate, '-x265-params', params]
     elif family == 'av1':
-        encode = ['-c:v', 'libsvtav1', '-preset', '10', '-pix_fmt', 'yuv420p', '-b:v', rate, '-g', str(fps),
+        encode = ['-c:v', 'libsvtav1', '-preset', '10', '-pix_fmt', 'yuv420p10le' if clip.get('ten_bit') else 'yuv420p',
+                  '-b:v', rate, '-g', str(fps),
                   '-svtav1-params', 'tile-columns=2:tile-rows=1']
     else:
         raise ValueError('unknown clip family %r' % (family,))
@@ -228,6 +233,8 @@ def check_clip(ffprobe, path, clip):
         return 'no video stream'
     if video.get('codec_name') != EXPECTED_CODEC[clip['family']]:
         return 'codec is %s' % video.get('codec_name')
+    if clip.get('ten_bit') and video.get('pix_fmt') != 'yuv420p10le':
+        return 'missing 10-bit video'
     if (video.get('width'), video.get('height')) != (clip['width'], clip['height']):
         return 'size is %sx%s' % (video.get('width'), video.get('height'))
     try:

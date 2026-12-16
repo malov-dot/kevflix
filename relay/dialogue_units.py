@@ -13,6 +13,7 @@ import math
 import re
 
 from .dialogue import caption_text
+from .russian import stop_join
 
 POLICY_VERSION = 'dialogue-unit-v1'
 VOICE_POLICY_VERSION = 'bank-first-line-fallback-v1'
@@ -318,6 +319,8 @@ is NOT sentence-final, i.e. when one sentence is demonstrably still open, and ne
         joined_stub = bridged = False
         while indices[-1] + 1 < len(raw):
             previous, following = raw[indices[-1]], raw[indices[-1] + 1]
+            if stop_join(previous, following):
+                break
             stub = fragment_seconds > 0 and min(_span(previous)[1] - _span(previous)[0],
                                                 _span(following)[1] - _span(following)[0]) < fragment_seconds
             unresolved = following.get('speaker') is None or previous.get('speaker') is None

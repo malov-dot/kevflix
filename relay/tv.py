@@ -181,6 +181,20 @@ class ResourceBusy(Exception):
     pass
 
 
+class _PlexLoudnessOwner(ProcessOwner):
+    """Only sample the NAS while the first translation is still pending."""
+
+    def __init__(self, ahead):
+        super().__init__()
+        self.ahead = ahead
+        self.priority = "below_normal"
+
+    def check(self):
+        super().check()
+        if self.ahead.get("launched", 0):
+            raise TimeoutError("Playback audio is ready")
+
+
 class TVService:
     def __init__(self, config, store, coordinator, plex=None):
         self.config, self.store, self.jobs = config, store, coordinator
@@ -202,7 +216,7 @@ class TVService:
         self._encodes, self._encoder_choice, self._encoder_listing = {}, {}, {}
         # F19: one cached hevc_nvenc listing per ffmpeg path; picture-path pins of this server run (a GPU filter chain
         # or hevc_nvenc that failed once is not tried again until the server restarts).
-        self._hevc_listing, self._picture_pins = {}, {}
+        self._hevc_listing, self._av1_listing, self._picture_pins = {}, {}, {}
         self._picture_checked = {}         # picture plan -> {"ok", "psnr_db", "limit_db"}: one self-check per plan and server run
         self._encoder_lock = threading.Lock()
         self._premeasure_thread = None
@@ -361,14 +375,15 @@ class TVService:
                     continue
             parent = None if root in self._roots() else self._node(root.parent)["id"]
             return {"items": items, "parent": parent, "more": offset + 60 < len(entries),
-                    "offset": offset, "folder": node}
+                    "offset": offset, "next_offset": offset + 60, "folder": node}
 
-    def open_movie(self, device, node, audio_index=None, _preset=None):
+    def open_movie(self, device, node, audio_index=None, _preset=None, *, _plex=False):
         """_preset (YouTube progressive sessions only): {metadata, fingerprint, spec}. The growing file cannot be probed or fingerprinted
         (its length and bytes change), so the caller supplies the probe result, a stable id-based fingerprint and spec overrides."""
         with self.lock:
             source = self.nodes.get(node)
-        if source is None or source.suffix.lower() not in MEDIA_EXTENSIONS:
+        if source is None or (source.suffix.lower() not in MEDIA_EXTENSIONS and
+                              not (_preset and _preset["spec"].get("yt_range") and source.suffix == ".kvstream")):
             raise ValueError("Choose a movie from the library")
         self._node(source)
         source = self.config.media_path(source)
@@ -413,6 +428,12 @@ class TVService:
                         generic_producer_queue=settings.get("generic_producer_queue", 4))
         if _preset is not None:
             spec.update(_preset["spec"])
+        if (_plex and _actor_beta_on(self.config) and not _full_pcm_on(self.config)
+                and _producer._flag(self._tv_cfg(), "mux_ahead_unlimited", True)
+                and spec["segment_seconds"] >= 10 and spec["segment_seconds"] % 5 == 0):
+            # HLS can publish several pieces of one finished translation. Install
+            # both clocks before the scheduler sees this playback.
+            spec.update(plex_window_seconds=spec["segment_seconds"], segment_seconds=5)
         with self.lock:
             self.sessions[ident] = spec
         self.wake.set()
@@ -447,23 +468,20 @@ class TVService:
             logging.exception("YouTube prefetch failed")
         return False
 
-    def youtube_cancel(self):
-        """Stop a running YouTube download or start-up (the TV's Back while 'Starting the video' / 'Downloading from YouTube'), and the
-        sessions that were created for it but never handed to the TV."""
+    def youtube_cancel(self, video_id=None):
+        """Back cancels only the selected video. Legacy clients can omit its id."""
         with self.lock:
-            pending = [ident for ident, v in self.sessions.items() if v.get("yt_pending")]
+            pending = [ident for ident, v in self.sessions.items() if v.get("yt_pending")
+                       and (video_id is None or v.get("youtube", {}).get("id") == video_id)]
         for ident in pending:
             self.stop(ident)
-        return bool((self._yt_source is not None and self._yt_source.cancel()) or pending)
+        return bool((self._yt_source is not None and self._yt_source.cancel(video_id)) or pending)
 
     def open_youtube(self, device, video_id, wait=None):
         """Hand a video picked in the YouTube view to the player.
 
-        Ordinary (English or otherwise not-to-be-dubbed) videos START WHILE THEY ARRIVE: as soon as the first seconds of the video are in
-        the growing local file a session is created with the YouTube profile (4 s segments, a ~6 s start lead, 1080p / 6 Mbit/s cap) and
-        the reply is the session status once its first segment exists. A live stream gets a per-session live relay (2 s segments, status
-        `live: true`). A video that defaults to dubbing, or one the progressive path cannot read, is downloaded completely first and
-        then opens like a library movie (dubbing needs the whole file).
+        New selections read seekable video and audio ranges on demand. Previously cached
+        files and true live broadcasts retain their own paths.
 
         Until a session can start the reply is {preparing: true, youtube: {video_id, state, percent, text}}; the request itself waits up to
         `wait` seconds (youtube.open_wait_seconds) for the answer to change, so the TV does not lose time between its once-a-second asks."""
@@ -485,6 +503,8 @@ class TVService:
                 raise ValueError(info["error"])
             if info["state"] == "live":
                 value = self._open_live(device, info)
+            elif info["state"] == "range":
+                return self._open_youtube_range(device, info)
             elif info["state"] in ("streaming", "ready") and self._youtube_fast(info):
                 if not (info["complete"] or info["readable"] >= self._first_segment_end(info)):
                     return self._youtube_preparing(info)
@@ -564,6 +584,25 @@ class TVService:
                     "tags": {"language": audio.get("language") or "und"}, "disposition": {}}]
         return streams
 
+    def _open_youtube_range(self, device, info):
+        source = self.youtube_source()
+        streams = self._yt_stream_dicts(info["formats"])
+        metadata = {"streams": streams, "audio": streams[1:], "duration": float(info["duration"])}
+        route = _ystream.RangeSession(source.media_dir, source.range_inputs(info["video_id"]), metadata)
+        try:
+            spec = {"compatibility": True, "yt_range": True, "yt_stream": True,
+                    "segment_seconds": int(self._yt_opt("stream_segment_seconds")),
+                    "yt_wait_dub": bool(info["dub_default"]), "title": info["title"],
+                    "youtube": {"id": info["video_id"], "language": info["language"],
+                                "uploader": info["uploader"], "dub_default": bool(info["dub_default"]),
+                                "on_demand": True},
+                    "yt_channel": info.get("channel") or info["uploader"], "yt_captions": info.get("captions", [])}
+            return self.open_movie(device, self._node(route.path)["id"], None, _preset={
+                "metadata": metadata, "fingerprint": fingerprint(route.path), "spec": spec})
+        except Exception:
+            route.close()
+            raise
+
     def _open_youtube_stream(self, device, info):
         """A YouTube-profile session over media_dir/<id>/<id>.mkv, which may still be growing. Returns the (pending) session."""
         source = Path(info["path"])
@@ -621,8 +660,8 @@ class TVService:
     def _start_live_process(self, value, requested):
         """(Re)start the live ffmpeg of a session with the encoder `requested` ('auto' / 'nvenc' / 'software')."""
         probe_value = dict(value, encoder=requested)
-        encoder, _ = self._resolve_encoder(probe_value, False)
-        codec, options = self._video_codec(encoder, False, value["encoder_threads"])
+        encoder, choice = self._resolve_encoder(probe_value, False)
+        codec, options = self._video_codec(encoder, False, value["encoder_threads"], choice["codec"], value["quality"])
         folder = self.config.cache / "tv-live" / value["id"]
         command = _ystream.live_command(
             self.config["ffmpeg"], [item["url"] for item in value["live_inputs"]], folder, codec, options,
@@ -634,6 +673,9 @@ class TVService:
     # ---- YouTube-profile sessions: status fields, segment scheduling, leaving the profile --------------------------------
     def _yt_progress(self, value):
         """{readable, complete, error, running} of the file a progressive YouTube session plays from."""
+        if value.get("yt_range"):
+            # Seekable input. Only successfully muxed segments count as playable.
+            return {"readable": value["duration"], "complete": False, "running": True, "error": ""}
         source = self._yt_source
         if source is None:
             return {"readable": float(value["duration"]), "complete": True, "error": "", "running": False}
@@ -659,6 +701,10 @@ class TVService:
             youtube.update(streaming=not progress["complete"], complete=bool(progress["complete"]),
                            readable=round(float(progress["readable"]), 2),
                            download_percent=100 if progress["complete"] else min(99, int(100 * progress["readable"] / duration)) if duration else 0)
+            if value.get("yt_range"):
+                youtube.pop("download_percent", None)
+                youtube.pop("readable", None)
+                youtube.update(streaming=False, on_demand=True)
         startable = bool(result["ready"]) and (lead + 1e-9 >= required or at_end)
         return {"startable": startable, "buffer_required_seconds": float(required), "contiguous_lead_seconds": float(lead),
                 "paused_intent": paused, "seek_epoch": int(value.get("epoch", 0)), "buffer_seconds": round(lead, 3),
@@ -683,7 +729,7 @@ class TVService:
 
         def renderable(index):
             # a segment is started only when the file really covers it (plus a margin for reordering); the last one waits for the end
-            return complete or (index + 1) * seg + _ystream.READABLE_MARGIN <= readable
+            return value.get("yt_range") or complete or (index + 1) * seg + _ystream.READABLE_MARGIN <= readable
 
         first = next((i for i in range(current, total) if i not in muxed), None)
         waiting = str(value.get("resource_wait") or "").startswith("Waiting for the video")
@@ -730,9 +776,30 @@ class TVService:
             return
         if time.time() > value["expires"]:
             return self.stop(ident)
+        if value.get("_live_restart"):
+            # Only the scheduler replaces a live producer. Stop can race with this slow operation.
+            live.stop()
+            with self.lock:
+                if self.sessions.get(ident) is not value or value.get("_live") is not live:
+                    return
+                requested = value.pop("_live_restart")
+                new = dict(value)
+            try:
+                self._start_live_process(new, requested)
+            except Exception:
+                with self.lock:
+                    value.pop("_live", None)
+                    value["error"] = "The live stream could not be restarted."
+                return
+            with self.lock:
+                if self.sessions.get(ident) is value and value.get("_live") is live:
+                    value.update(_live=new["_live"], _live_encoder=new["_live_encoder"])
+                    return
+            new["_live"].stop()
+            return
         segments, target = live.segments()
         with self.lock:
-            if self.sessions.get(ident) is not value:
+            if self.sessions.get(ident) is not value or value.get("_live_restart") or value.get("_live") is not live:
                 return
             if segments:
                 value["segments"] = {sequence: str(path) for sequence, _, path in segments}
@@ -748,9 +815,7 @@ class TVService:
         if not live.alive():
             elapsed = time.monotonic() - live.started_at
             if not segments and elapsed < 30 and value.get("_live_encoder") == "nvenc":
-                live.stop()
-                self._pin_software(value, "live h264_nvenc encode failed: " + live.reason())
-                self._start_live_process(value, "software")
+                self._restart_picture(ident, value["generation"], "live NVENC encode failed", codec_pin="encode-failed")
                 return
             with self.lock:
                 value["error"] = "The live stream has ended." if segments else "The live stream could not be started: " + live.reason()
@@ -845,7 +910,7 @@ class TVService:
                 return self.status(ident, device)
             if action == "quality" and value.get("yt_stream") and self._youtube_quality_unchanged(value, quality, upscale, hdr_mode, surround):
                 return self.status(ident, device)       # the TV sends its saved quality right after every open: nothing to restart
-            if action == "dub" and bool(enabled) and value.get("yt_stream"):
+            if action == "dub" and bool(enabled) and value.get("yt_stream") and not value.get("yt_range"):
                 self._youtube_to_library(value)           # dubbing needs the whole file: leave the short-segment YouTube profile
             old_job = value["job_id"]
             if action == "processing":
@@ -895,13 +960,22 @@ class TVService:
                                             **({"resume_cancelled": True}
                                                if getattr(self.jobs, "RESUME_CANCELLED_VERSION", 0) >= 1 else {}),
                                             **({"initial_index": int(min(max(0, new_position), max(0, value["duration"] - .1))
-                                                                    // value["segment_seconds"])}
+                                                                    // (self.config["segment_seconds"] if value.get("yt_range") else _producer.audio_seconds(value)))}
                                                if _playback_buffering_on(self.config) else {}))
                     self._job_attached(job["id"])
                 finally:
                     with self.lock:
                         self._enqueueing -= 1
             with self.lock:
+                # Back may have closed the proxy while enqueue was outside the lock.
+                # Attach under the same lock as stop() or retire the orphan job.
+                if value.get("yt_range") and self.sessions.get(ident) is not value:
+                    if job:
+                        self.cancel_unshared_job(job["id"], linger=False)
+                    raise ValueError("YouTube playback was stopped")
+                if action == "dub" and value.get("yt_range"):
+                    value.update(yt_wait_dub=False, yt_stream=not bool(enabled),
+                                 segment_seconds=int(self.config["segment_seconds"] if enabled else self._yt_opt("stream_segment_seconds")))
                 value["position"] = min(max(0, new_position), max(0, value["duration"] - .1))
                 value["start_index"] = int(value["position"] // value["segment_seconds"])
                 value["generation"] += 1
@@ -926,7 +1000,7 @@ class TVService:
             self._cancel_encodes(ident)     # run-ahead encodes of the old generation (epoch rule); no-op otherwise
             if value["job_id"]:
                 try:
-                    self.jobs.request(value["job_id"], value["start_index"], -int(time.time()))
+                    self.jobs.request(value["job_id"], _producer.audio_window(value, value["start_index"]), -int(time.time()))
                 except ValueError:
                     # P1-1: seeking within a blocked job's ready parts is allowed; status reports the boundary.
                     if not self._keeps_ready(value["job_id"]):
@@ -939,7 +1013,7 @@ class TVService:
             if old_job and old_job != value["job_id"]:
                 # Replaced by another dub job (audio track): that one needs the GPU now. Dubbing switched off: linger,
                 # the viewer may switch it on again.
-                self.cancel_unshared_job(old_job, linger=not value["job_id"])
+                self.cancel_unshared_job(old_job, linger=not value["job_id"] and not value.get("yt_range"))
         elif action in ("play", "pause"):
             value["state"] = "playing" if action == "play" else "paused"
             if _playback_buffering_on(self.config) or value.get("yt_stream") or value.get("live"):
@@ -985,32 +1059,42 @@ class TVService:
     def video_probe_needed(self, device):
         """True while this TV should run its silent decode test by itself (asked once per app start through
         /tv-api/settings): tv.video_codec is 'auto' and no result for the current clip set is stored for this TV."""
-        if str(_producer._tv(self._tv_cfg(), "video_codec", "h264")) != "auto":
+        if str(_producer._tv(self._tv_cfg(), "video_codec", "h264")) not in ("auto", "av1"):
             return False
-        return self._device_video(device).get("probe_spec") != PROBE_SPEC
+        video = self._device_video(device)
+        if video.get("probe_spec") != PROBE_SPEC:
+            return True
+        # Some Tizen builds advance the playback clock but report zero
+        # totalVideoFrames. Recheck those once using presentation evidence.
+        probe = video.get("probe") or {}
+        return probe.get("env_frames") != "presented-v1" and any(
+            key.startswith("av1_") and str(report).startswith("ok ") and " dec 0 " in str(report)
+            for key, report in probe.items())
 
     def _note_diagnostic(self, device, record):
-        """F19: keep what the TV proved about itself with its record (the decode test, an HEVC playback that ran for
-        30 s), and send a playback that fails on the HEVC stream (both decoders tried, a failure the player does not
-        retry, or more than a tenth of the frames dropped) back to H.264 MPEG-TS. The TV itself is marked when the HEVC
-        stream never played in this playback or dropped frames."""
+        """Record the TV's test and playback evidence. Retry AV1 or HEVC failures in H.264, remembering
+        the failing codec for this device if the stream never played or dropped too many frames."""
         stage = record.get("stage")
         if stage == "probe" and isinstance(record.get("probe"), dict):
-            self._store_device_video(device, probe=record["probe"], probe_at=time.time(), probe_spec=PROBE_SPEC,
-                                     hevc_failed=None, hevc_failed_stage=None, hevc_failed_picture=None)
+            probe = record["probe"]
+            # An older TV page can still send its pre-AV1 probe after a worker update.
+            current = PROBE_SPEC if "av1_1080p60" in probe else None
+            self._store_device_video(device, probe=probe, probe_at=time.time(), probe_spec=current,
+                                     hevc_failed=None, hevc_failed_stage=None, hevc_failed_picture=None,
+                                     av1_failed=None, av1_failed_stage=None, av1_failed_picture=None)
             return
         weight, dropping = PLAYER_FAILURE_WEIGHT.get(stage), False
         picture = record.get("picture") if stage == "picture" and isinstance(record.get("picture"), dict) else None
         if picture is not None:
-            if picture.get("codec") != "hevc":
+            codec = picture.get("codec")
+            if codec not in ("hevc", "av1"):
                 return
             decoded, dropped = picture.get("dec"), picture.get("drop")
             dropping = (isinstance(decoded, (int, float)) and isinstance(dropped, (int, float)) and decoded > 0
                         and dropped * 10 > decoded)
             if not dropping and (picture.get("adv") or 0) >= 25 and (picture.get("w") or 0) > 0:
-                self._store_device_video(device, hevc_played=time.time(), hevc_played_engine=record.get("engine"),
-                                         hevc_played_picture="%sx%s dec %s drop %s" % (
-                                             picture.get("w"), picture.get("h"), decoded, dropped))
+                self._store_device_video(device, **{codec + "_played": time.time(), codec + "_played_engine": record.get("engine"),
+                    codec + "_played_picture": "%sx%s dec %s drop %s" % (picture.get("w"), picture.get("h"), decoded, dropped)})
                 return
             weight = _producer.HEVC_FAILURES if dropping else None
         if not weight:
@@ -1024,15 +1108,18 @@ class TVService:
             played = bool(value.get("beta_started")) and value.get("beta_epoch") == value.get("epoch")
         with self._encoder_lock:
             choice = self._encoder_choice.get(ident)
-            if not choice or choice.get("generation") != generation or choice.get("codec") != "hevc":
+            if not choice or choice.get("generation") != generation or choice.get("codec") not in ("hevc", "av1"):
+                return
+            codec = choice["codec"]
+            if picture is not None and codec != picture.get("codec"):
                 return
             choice["player_failures"] = int(choice.get("player_failures") or 0) + weight
             failures = choice["player_failures"]
         if failures >= _producer.HEVC_FAILURES and self._restart_picture(
-                ident, generation, "the TV reported '%s' on the HEVC stream" % stage, codec_pin="tv-playback") \
+                ident, generation, "the TV reported '%s' on the %s stream" % (stage, codec), codec_pin="tv-playback") \
                 and (dropping or not played):
-            self._store_device_video(device, hevc_failed=time.time(), hevc_failed_stage=stage,
-                                     hevc_failed_picture=PICTURE_VERSION)
+            self._store_device_video(device, **{codec + "_failed": time.time(), codec + "_failed_stage": stage,
+                                               codec + "_failed_picture": PICTURE_VERSION})
 
     def _restart_picture(self, ident, generation, reason, codec_pin=None):
         """The stream format or look must change (HEVC goes back to H.264, a tone-map chain failed): one new playback
@@ -1048,6 +1135,10 @@ class TVService:
             value["epoch"] += 1
             value["start_index"] = int(value["position"] // value["segment_seconds"])
             value["segments"] = {}
+            if value.get("live"):
+                value.update(live_window=[], start_index=0, position=0.0, duration=0.0, error=None,
+                             resource_wait="Starting the live stream…",
+                             _live_restart="software" if codec_pin == "encode-failed" else value["encoder"])
         logging.warning("tv picture path restarted for %s: %s", ident[:8], reason)
         self._cancel_encodes(ident)
         self.wake.set()
@@ -1214,14 +1305,20 @@ class TVService:
             self.active_owner.cancel()
         self._cancel_encodes(ident)
         self._encoder_choice.pop(ident, None)
-        if value and value["job_id"]:
-            self.cancel_unshared_job(value["job_id"])
-        if value and (value.get("yt_stream") or value.get("live")):
-            self._youtube_session_closed(value)
+        try:
+            if value and value["job_id"]:
+                self.cancel_unshared_job(value["job_id"], linger=not value.get("yt_range"))
+        finally:
+            if value and (value.get("yt_stream") or value.get("live") or value.get("yt_range")):
+                self._youtube_session_closed(value)
 
     def _youtube_session_closed(self, value):
         """A YouTube session ended (Back, stop, idle, revoke, 12 h expiry, server close): stop its live relay or its still-running
         download and drop the short segments it made. Nothing it started outlives it."""
+        if value.get("yt_range"):
+            _ystream.range_session(value["source"]).close()
+            self._drop_stream_segments(value)
+            return
         live = value.pop("_live", None)
         if live is not None:
             live.stop()
@@ -1423,7 +1520,7 @@ class TVService:
                             "source_language", "speaker_count", "speaker_state_reset_count", "backend_identity",
                             "receipt_path", "receipt_sha256")}}
             if _playback_buffering_on(self.config) and not youtube_fast:
-                lead = self.store.chunk(value["job_id"], current) if value["job_id"] else None
+                lead = self.store.chunk(value["job_id"], _producer.audio_window(value, current)) if value["job_id"] else None
                 result.update(buffer_metrics(value, time.time(), self.config["tv"], lead))
                 result.update(_producer.status_fields(value, self.store, self.config["tv"], time.time()))
                 result["run_ahead"] = self._run_ahead_status(value)
@@ -1519,7 +1616,7 @@ class TVService:
             receipt["english_generated_seconds"] = 0.0
             return receipt
         try:
-            chunk = self.store.chunk(value["job_id"], index)
+            chunk = self.store.chunk(value["job_id"], _producer.audio_window(value, index))
             payload = chunk["payload"] if chunk else {}
             if payload.get("sha256") != audio_hash:
                 receipt["accounting_status"] = "chunk-payload-hash-mismatch-or-missing"
@@ -1756,7 +1853,7 @@ class TVService:
         total = math.ceil(value["duration"] / seg)
         states, _ = _producer.chunk_states(self.store, value["job_id"])
         index = max(value["start_index"], int(value["position"] // seg))
-        while index < total and (index in value["segments"] or states.get(index) in READY_CHUNK_STATES):
+        while index < total and (index in value["segments"] or states.get(_producer.audio_window(value, index)) in READY_CHUNK_STATES):
             index += 1
         return None if index >= total else index * seg
 
@@ -1865,7 +1962,15 @@ class TVService:
     def _loudness_key(self, value):
         from . import loudness_job as _lj
         cfg = self._loudness_cfg(value)
-        return _lj.job_key(value["fingerprint"], value["audio_index"], value["duration"], cfg)[0]
+        return _lj.job_key(value["fingerprint"], value["audio_index"], self._gain_span(value), cfg)[0]
+
+    @staticmethod
+    def _gain_span(value):
+        if value.get("plex_window_seconds"):
+            # Keep the opening measurement sequential. Seeking across the NAS
+            # while it serves dialogue and video can stall all three readers.
+            return min(120.0, value["duration"])
+        return min(30.0, value["duration"]) if value.get("yt_range") else value["duration"]
 
     def _stored_loudness(self, value, job):
         """The job's current gain record ({"key", "result"}) or None. In-process copy first, then the job payload."""
@@ -1903,13 +2008,21 @@ class TVService:
                 return record["result"]
             cfg = self._loudness_cfg(value)
             key = self._loudness_key(value)
+            budget = cfg["budget_seconds"]
+            if value.get("plex_window_seconds"):
+                # The premeasurement yields as soon as a mux is scheduled.
+                # If a cached dub is already ready, reuse its gain or keep
+                # unity without starting an extra NAS read on the mux thread.
+                budget = min(budget, 15.0) if isinstance(owner, _PlexLoudnessOwner) else 0.0
             stream = next((s for s in value["streams"] if s.get("index") == value["audio_index"]
                            and s.get("codec_type") == "audio"), None)
             self._loudness_active = job["id"]
             try:
+                route = _ystream.range_session(value["source"]) if value.get("yt_range") else None
                 result = _lj.compute_job_gain(
-                    value["source"], self.config["ffmpeg"], self.config["ffprobe"], audio_index=value["audio_index"],
-                    stream=stream, duration=value["duration"], owner=owner, budget_seconds=cfg["budget_seconds"],
+                    route.audio if route else value["source"], self.config["ffmpeg"], self.config["ffprobe"],
+                    audio_index=route.audio_index if route else value["audio_index"],
+                    stream=stream, duration=self._gain_span(value), owner=owner, budget_seconds=budget,
                     samples=cfg["samples"], excerpt_seconds=cfg["excerpt_seconds"], target_lufs=cfg["target_lufs"],
                     layout=cfg["layout"], key=key, resume=self._loudness_resume.setdefault(job["id"], {}))
             finally:
@@ -1934,7 +2047,8 @@ class TVService:
         job = self.store.job(value["job_id"])
         if job is None or self._stored_loudness(value, job) is not None:
             return
-        owner = ProcessOwner()
+        owner = (_PlexLoudnessOwner(value.get("_mux_ahead") or {}) if value.get("plex_window_seconds")
+                 else ProcessOwner())
         self.active_owner, self.active_session = owner, ident
         try:
             self._playback_loudness(dict(value), job, owner)
@@ -1979,10 +2093,13 @@ class TVService:
             window = list(value.get("live_window") or ())
             if not window:
                 raise ValueError("The first live segment is still being prepared")
-            lines = ["#EXTM3U", "#EXT-X-VERSION:3", "#EXT-X-TARGETDURATION:" + str(int(value.get("live_target") or value["segment_seconds"])),
+            fmp4 = self._container(value) == "fmp4"
+            lines = ["#EXTM3U", "#EXT-X-VERSION:" + ("7" if fmp4 else "3"), "#EXT-X-TARGETDURATION:" + str(int(value.get("live_target") or value["segment_seconds"])),
                      "#EXT-X-MEDIA-SEQUENCE:" + str(window[0][0]), "#EXT-X-INDEPENDENT-SEGMENTS"]
+            if fmp4:
+                lines.append('#EXT-X-MAP:URI="%s"' % self.media_url(value, "init.mp4"))
             for sequence, seconds in window:
-                lines += ["#EXTINF:%.6f," % seconds, self.media_url(value, str(sequence) + ".ts")]
+                lines += ["#EXTINF:%.6f," % seconds, self.media_url(value, str(sequence) + (".m4s" if fmp4 else ".ts"))]
             return ("\n".join(lines) + "\n").encode()
 
     def playlist(self, value):
@@ -2017,22 +2134,24 @@ class TVService:
         return Path(path)
 
     def _container(self, value):
-        """'fmp4' when this playback generation is muxed as HEVC in fragmented MP4, else 'ts'."""
+        """AV1 and HEVC use fragmented MP4. H.264 uses MPEG-TS."""
         choice = self._encoder_choice.get(value["id"])
         return choice.get("container", "ts") if choice and choice.get("generation") == value["generation"] else "ts"
 
     def init_segment(self, value):
         """The init segment (EXT-X-MAP) every fMP4 segment of this playback generation shares."""
+        if value.get("live") and self._container(value) == "fmp4" and value.get("live_window"):
+            return self.config.cache / "tv-live" / value["id"] / "init.mp4"
         choice = self._encoder_choice.get(value["id"])
         if not choice or choice.get("generation") != value["generation"] or not choice.get("init"):
             raise ValueError("That playback segment is not ready")
         return self.config.cache / "tv-media" / choice["init"]
 
     def master_playlist(self, value):
-        """One-variant master playlist of an HEVC playback: codec, size and dynamic range before any segment is loaded."""
+        """Advertise codec, size and dynamic range before loading fragmented MP4."""
         with self.lock:
             if self._container(value) != "fmp4":
-                raise ValueError("This playback has no HEVC stream")
+                raise ValueError("This playback has no fragmented MP4 stream")
             video = next((s for s in value["streams"] if s.get("codec_type") == "video"
                           and not s.get("disposition", {}).get("attached_pic")), {})
             transfer = video.get("color_transfer")
@@ -2044,10 +2163,14 @@ class TVService:
                 box_w, box_h = min(box_w, source_w), min(box_h, source_h)
             factor = min(box_w / max(1, source_w), box_h / max(1, source_h))
             out_w, out_h = max(2, int(source_w * factor) // 2 * 2), max(2, int(source_h * factor) // 2 * 2)
+            choice = self._encoder_choice[value["id"]]
+            advertised = hevc_codec_string(out_h)
+            if choice["codec"] == "av1":
+                advertised = "av01.0.%sM.%s" % ("13" if height > 1080 else "09", "10" if preserve else "08")
             bandwidth = (20000000 if height == 2160 else 6000000) + (384000 if self._surround_stream(value) is not None else 192000)
             lines = ["#EXTM3U", "#EXT-X-VERSION:7", "#EXT-X-INDEPENDENT-SEGMENTS",
                      '#EXT-X-STREAM-INF:BANDWIDTH=%d,CODECS="%s,mp4a.40.2",RESOLUTION=%dx%d,VIDEO-RANGE=%s' % (
-                         bandwidth, hevc_codec_string(out_h), out_w, out_h, video_range(transfer) if preserve else "SDR"),
+                         bandwidth, advertised, out_w, out_h, video_range(transfer) if preserve else "SDR"),
                      self.media_url(value, "index.m3u8")]
             return ("\n".join(lines) + "\n").encode()
 
@@ -2118,7 +2241,7 @@ class TVService:
             if (self.sessions.get(ident) is value and value["generation"] == generation and current_job):
                 value["segments"][index] = str(path)
                 value["resource_wait"] = None
-                if value.get("yt_stream"):
+                if value.get("yt_stream") or value.get("yt_range"):
                     value.setdefault("yt_files", set()).add(str(path))       # every short segment this session made (removed when it ends)
                 evidence = self._playback_evidence(value)
                 prepared = render_value.get("_prepared_media_evidence")
@@ -2127,6 +2250,42 @@ class TVService:
                 self._note_mux(value, index, started, finished, render_value)
                 return True
         return False
+
+    def _check_opening(self, ident, value, state, index):
+        pieces = _producer.pieces_per_window(value)
+        if index != state.get("quiet_windows", 0) or index >= 3 * pieces or state.get("checking_intro") or state.get("intro_done"):
+            return
+        if value["start_index"] or value.get("seek_latch") or not _actor_beta_on(self.config):
+            return
+        owner = ProcessOwner()
+        snapshot = dict(value, segment_seconds=_producer.audio_seconds(value))
+        with self.lock:
+            if self.sessions.get(ident) is not value or state["generation"] != value["generation"]:
+                return
+            state["checking_intro"] = owner
+            self._encodes.setdefault(ident, set()).add(owner)
+
+        def check():
+            quiet = False
+            try:
+                from .opening import quiet_window
+                quiet = quiet_window(self.config, owner, snapshot, index // pieces)
+            except Cancelled:
+                return
+            except Exception as error:
+                logging.info("tv opening check unavailable: %s", type(error).__name__)
+            finally:
+                with self.lock:
+                    self._encodes.get(ident, set()).discard(owner)
+            with self.lock:
+                if self.sessions.get(ident) is value and value["generation"] == snapshot["generation"]:
+                    state["checking_intro"] = None
+                    state["quiet_windows"] = index + pieces if quiet else index
+                    state["intro_done"] = not quiet
+                    logging.info("tv opening segment %d: %s", index, "no speech detected" if quiet else "wait for dub")
+                    self.wake.set()
+
+        threading.Thread(target=check, name="tv-opening", daemon=True).start()
 
     def _ahead_tick(self, ident, value):
         now = time.time()
@@ -2143,6 +2302,7 @@ class TVService:
             return
         position = value["position"]
         current = max(value["start_index"], int(position // seg))
+        total = _producer.production_limit(value, total)
         muxed = value["segments"]
 
         def chunk_ready(max_age):
@@ -2151,7 +2311,11 @@ class TVService:
             if snapshot is None or now - snapshot[0] >= max_age:
                 states, _ = _producer.chunk_states(self.store, job_id)
                 state["snapshot"] = snapshot = (now, states)
-            return {i for i, s in snapshot[1].items() if s in _producer.READY}
+            pieces = _producer.pieces_per_window(value)
+            if pieces == 1:
+                return {i for i, s in snapshot[1].items() if s in _producer.READY}
+            return {part for i, s in snapshot[1].items() if s in _producer.READY
+                    for part in range(i * pieces, min(total, (i + 1) * pieces))}
 
         ready = chunk_ready(self.SNAPSHOT_TTL)
         self._note_dub_blocked(value, job, state["snapshot"][1], now)
@@ -2160,12 +2324,15 @@ class TVService:
             return
         if first not in ready:
             ready = chunk_ready(0.25)       # the playback segment's audio is awaited: look again promptly
+            if job["state"] not in KEEP_READY_STATES:
+                self._check_opening(ident, value, state, first)
         # 2. The chunk playback needs next is requested ahead of the far-ahead producer (buffer_policy convention).
         gap = next((i for i in range(current, total) if i not in ready), None)
         last = state["request"]
         if gap is not None and (last is None or last[0] != gap or now - last[1] >= 1.0):
             try:
-                self.jobs.request(job_id, gap, -_producer.priority_anchor(value, now) + int(max(0.0, gap * seg - position)))
+                self.jobs.request(job_id, _producer.audio_window(value, gap),
+                                  -_producer.priority_anchor(value, now) + int(max(0.0, gap * seg - position)))
             except ValueError:
                 pass            # a blocked job (P1-1) still muxes its ready chunks
             state["request"] = (gap, now)
@@ -2198,7 +2365,17 @@ class TVService:
         parked = set(exhausted) | {i for i, r in failed.items() if now < r["next_try"]}
         with self.lock:
             inflight = set(state["inflight"])
-        reason = self._original_due(value, cfg, job, first, ready, position)
+        quiet = first < state.get("quiet_windows", 0) and first not in ready and job["state"] not in KEEP_READY_STATES
+        reason = "intro" if quiet else self._original_due(value, cfg, job, first, ready, position)
+        if (value.get("plex_window_seconds") and not quiet
+                and first < max(value["start_index"], state.get("quiet_windows", 0)) + _producer.pieces_per_window(value)):
+            # Resource pressure must not substitute untranslated speech for the
+            # first dialogue. Only a checked quiet opening can use source audio.
+            reason = None
+        if reason == "late" and first == state.get("quiet_windows", 0) and first > 0:
+            # Starting the intro early must not pre-empt the first translated
+            # line just because the normal original-audio deadline is close.
+            reason = None
         if (reason and first not in inflight and first not in parked
                 and self._encode_total() < _producer.mux_workers(cfg) + 1):
             # The dub of the window playback needs next cannot reach the TV in time: the film's own audio for that one
@@ -2354,7 +2531,7 @@ class TVService:
             if self._publish_segment(ident, value, generation, index, path, render_value, current_job, started, finished):
                 state["completed"] += 1
                 state["failed"].pop(index, None)
-                if original:
+                if original and index >= state.get("quiet_windows", 0):
                     with self.lock:
                         state["original"].add(index)
         except Cancelled:
@@ -2449,7 +2626,10 @@ class TVService:
         path = str(self.config["ffmpeg"])
         if path not in self._encoder_listing:
             try:
-                self._encoder_listing[path] = b"h264_nvenc" in ProcessOwner().run([path, "-hide_banner", "-encoders"], timeout=30)
+                listing = ProcessOwner().run([path, "-hide_banner", "-encoders"], timeout=30)
+                self._encoder_listing[path] = b"h264_nvenc" in listing
+                self._av1_listing[path] = b"av1_nvenc" in listing
+                self._hevc_listing[path] = b"hevc_nvenc" in listing
             except Exception:
                 self._encoder_listing[path] = False
         return self._encoder_listing[path]
@@ -2486,22 +2666,28 @@ class TVService:
             requested = str(value.get("encoder") or "software")
             cfg, pins = self._tv_cfg(), self._picture_pins
             setting = "h264" if pins.get("codec") == "h264" else str(_producer._tv(cfg, "video_codec", "h264"))
-            hevc_setting = setting in ("auto", "hevc")
+            advanced = setting in ("auto", "hevc", "av1")
             minimum = int(_producer._tv(cfg, "nvenc_min_free_mib", 2048))
-            wanted = requested in ("auto", "nvenc") and (hevc_setting or not hdr_preserve)
+            wanted = requested in ("auto", "nvenc") and (advanced or not hdr_preserve)
             listed = self._ffmpeg_has_nvenc() if wanted else False
             free = self._free_vram_mib() if listed else None
             nvenc_ok = bool(listed and free is not None and free >= minimum)
             codec, codec_reason = "h264", "tv.video_codec is h264"
-            if hevc_setting:
-                device = self._device_video(value.get("device_id")) if setting == "auto" else {}
+            if advanced:
+                device = self._device_video(value.get("device_id")) if setting in ("auto", "av1") else {}
+                av1_ok = _producer.probe_passes_av1(
+                    device.get("probe"), int(value["quality"]), hdr_preserve)
                 codec, codec_reason = _producer.choose_codec(
                     setting, encoder="nvenc" if nvenc_ok else "software",
+                    av1_nvenc_listed=self._av1_listing.get(str(self.config["ffmpeg"]), False),
+                    av1_ok=av1_ok, av1_failed=device.get("av1_failed_picture") == PICTURE_VERSION,
                     hevc_nvenc_listed=self._ffmpeg_has_hevc_nvenc() if nvenc_ok else False,
                     device_ok=_producer.probe_passes_hevc(device.get("probe")),
                     device_failed=device.get("hevc_failed_picture") == PICTURE_VERSION,
                     pinned=value.get("codec_pinned"), short_segments=bool(value.get("yt_stream") or value.get("live")))
-            if codec == "hevc":
+            if codec == "av1":
+                used, reason = "nvenc", codec_reason
+            elif codec == "hevc":
                 used = "nvenc" if nvenc_ok and self._ffmpeg_has_hevc_nvenc() else "software"
                 reason = codec_reason
             else:
@@ -2512,7 +2698,7 @@ class TVService:
             tonemap = (pins.get("tonemap") or ("placebo" if filters == "cuda" else "opencl")) if gpu else "cpu"
             choice = {"generation": generation, "requested": requested, "used": used, "reason": reason,
                       "free_vram_mib": free, "checked_at": time.time(), "fallback": None,
-                      "codec": codec, "container": "fmp4" if codec == "hevc" else "ts", "codec_reason": codec_reason,
+                      "codec": codec, "container": "fmp4" if codec in ("av1", "hevc") else "ts", "codec_reason": codec_reason,
                       "filters": filters, "tonemap": tonemap, "init": None, "player_failures": 0}
             self._encoder_choice[ident] = choice
             logging.info("tv_encoder %s", json.dumps({"session": str(ident)[:8], "generation": generation, "requested": requested,
@@ -2548,8 +2734,8 @@ class TVService:
         if tone_step:
             self._restart_picture(value["id"], value["generation"], "GPU tone mapping failed, next is %s: %s" % (tone_step, detail))
             raise Cancelled("picture plan changed")
-        if choice.get("codec") == "hevc":
-            self._restart_picture(value["id"], value["generation"], "HEVC encode failed: " + detail, codec_pin="encode-failed")
+        if choice.get("codec") in ("hevc", "av1"):
+            self._restart_picture(value["id"], value["generation"], choice["codec"] + " encode failed: " + detail, codec_pin="encode-failed")
             raise Cancelled("picture plan changed")
         if encoder != "nvenc":
             return False
@@ -2561,6 +2747,7 @@ class TVService:
         With the defaults (H.264, gpu_filters off) the chain and pixel format are exactly the v4 ones."""
         height, width = value["quality"], value["quality"] * 16 // 9
         hevc, tone = choice.get("codec") == "hevc", hdr and not preserve_hdr
+        ten_bit = (hevc or choice.get("codec") == "av1") and preserve_hdr
         size = ("w=%s:h=%s" % (width, height) if value["upscale"] else "w='min(%s,iw)':h='min(%s,ih)'" % (width, height))
         if choice.get("filters") == "cuda" and (not tone or choice.get("tonemap") == "placebo"):
             fit = size + ":force_original_aspect_ratio=decrease:force_divisible_by=2:reset_sar=1"
@@ -2571,7 +2758,7 @@ class TVService:
                         ":gamut_mode=perceptual:colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv:format=nv12,"
                         "hwupload=derive_device=cuda", [])
             return (["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
-                    "scale_cuda=" + fit + ":interp_algo=lanczos:format=" + ("p010le" if hevc and preserve_hdr else "nv12"), [])
+                    "scale_cuda=" + fit + ":interp_algo=lanczos:format=" + ("p010le" if ten_bit else "nv12"), [])
         chain = "scale=" + size + ":force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,setsar=1"
         options = []
         if tone and choice.get("tonemap") == "opencl":
@@ -2580,9 +2767,9 @@ class TVService:
                      "hwdownload,format=nv12," + chain)
         elif tone:
             chain = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv," + chain
-        if hevc and preserve_hdr:
+        if ten_bit:
             chain += ",setparams=color_primaries=bt2020:color_trc=%s:colorspace=bt2020nc" % transfer
-        if hevc and encoder == "nvenc":
+        if (hevc or choice.get("codec") == "av1") and encoder == "nvenc":
             pixel = "p010le" if preserve_hdr else "yuv420p"          # 8-bit input is encoded as Main10 by -highbitdepth 1
         elif hevc:
             pixel = "yuv420p10le"                                     # libx265 takes its Main10 profile from the pixel format
@@ -2643,7 +2830,8 @@ class TVService:
         tail = ["-an", "-sn", "-frames:v", "1", "-f", "rawvideo", "-"]
         psnr, problem = -1.0, None
         try:
-            reference = owner.run(head + ["-ss", str(start), "-i", value["source"], "-vf", reference_chain + "," + small] + tail,
+            reference_path = _ystream.range_session(value["source"]).video if value.get("yt_range") else value["source"]
+            reference = owner.run(head + ["-ss", str(start), "-i", reference_path, "-vf", reference_chain + "," + small] + tail,
                                   timeout=120) or b""
             produced = owner.run(head + ["-i", made, "-vf", small] + tail, timeout=120) or b""
             psnr = gray_psnr(reference[:width * height], produced[:width * height])
@@ -2671,15 +2859,20 @@ class TVService:
                 return True
         if not fresh:
             return False
-        self._restart_picture(value["id"], value["generation"], "the HEVC init segment changed between segments",
+        self._restart_picture(value["id"], value["generation"], "the fMP4 init segment changed between segments",
                               codec_pin="init-mismatch")
         raise Cancelled("picture plan changed")
 
     @staticmethod
-    def _video_codec(encoder, preserve_hdr, threads, codec="h264"):
+    def _video_codec(encoder, preserve_hdr, threads, codec="h264", height=1080):
         """(codec, options). Software options are exactly the v4 ones; NVENC is a quality-equivalent constant-quality VBR.
         codec 'hevc' (F19): HEVC Main10 without B-frames (their reorder delay would shift an independently made fMP4
         segment), hvc1 sample entry."""
+        if codec == "av1":
+            if encoder != "nvenc":
+                raise ValueError("AV1 playback requires NVENC")
+            return "av1_nvenc", ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "24", "-b:v", "0",
+                                 "-level", "5.1" if height > 1080 else "4.1", "-bf", "0", "-forced-idr", "1", "-tag:v", "av01"]
         if codec == "hevc":
             if encoder == "nvenc":
                 return "hevc_nvenc", ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "24", "-b:v", "0",
@@ -2708,10 +2901,15 @@ class TVService:
                 snapshot = list(self.sessions.items())
             worked = False
             for ident, value in snapshot:
-                if time.time() - value["touched"] > self.config["tv"]["idle_seconds"]:
+                idle = self.config["tv"]["idle_seconds"]
+                if value.get("yt_range"):
+                    idle = min(idle, 30)  # TV disappeared without sending Back or pagehide
+                if time.time() - value["touched"] > idle:
                     self.stop(ident)
                     continue
                 if value["error"]:
+                    continue
+                if value.get("yt_wait_dub"):
                     continue
                 if value.get("yt_stream") or value.get("live"):
                     try:
@@ -2738,9 +2936,10 @@ class TVService:
                     continue
                 current = max(value["start_index"], int(value["position"] // value["segment_seconds"]))
                 limit = min(math.ceil(value["duration"] / value["segment_seconds"]),
-                            current + max(2, int(self.config["tv"]["buffer_segments"])))
+                            current + max(2, _producer.pieces_per_window(value), int(self.config["tv"]["buffer_segments"])))
                 if _playback_buffering_on(self.config):
                     limit = self._lead_limit(value, _producer.mux_limit(value, limit, self.config["tv"]))
+                limit = _producer.production_limit(value, limit)
                 missing = next((i for i in range(current, limit) if i not in value["segments"]), None)
                 beta_priority = None
                 if _playback_buffering_on(self.config) and value["job_id"]:
@@ -2818,7 +3017,7 @@ class TVService:
         if not job:
             return movie
         try:
-            chunk = self.store.chunk(job["id"], index - 1)
+            chunk = self.store.chunk(job["id"], _producer.audio_window(value, index - 1))
             if not chunk or chunk["state"] not in READY_CHUNK_STATES:
                 return movie
             payload = chunk["payload"]
@@ -2852,25 +3051,27 @@ class TVService:
             raise ValueError("The source movie changed; reopen it")
         start = index * value["segment_seconds"]
         duration = min(value["segment_seconds"], value["duration"] - start)
-        if youtube:
+        if youtube and not value.get("yt_range"):
             progress = self._yt_progress(value)
             if not progress["complete"] and start + duration + _ystream.READABLE_MARGIN > progress["readable"]:
                 raise TimeoutError("The downloaded part of the video is not ready yet")
         audio, audio_hash, job = None, "original", None
+        window = _producer.audio_window(value, index)
+        audio_offset = start - window * _producer.audio_seconds(value)
         if value["job_id"] and original:
             job = self.store.job(value["job_id"])       # only for the job's loudness gain below
         elif value["job_id"]:
             job = self.store.job(value["job_id"])
             if job and job["state"] in KEEP_READY_STATES:
-                audio = self._ready_audio(job, index)
+                audio = self._ready_audio(job, window)
             else:
                 try:
-                    audio = self.jobs.audio_chunk(job["id"], index, job["payload"].get("revision", 1), wait=False)
+                    audio = self.jobs.audio_chunk(job["id"], window, job["payload"].get("revision", 1), wait=False)
                 except ValueError:
                     job = self.store.job(value["job_id"])   # the job became blocked meanwhile
                     if not job or job["state"] not in KEEP_READY_STATES:
                         raise
-                    audio = self._ready_audio(job, index)
+                    audio = self._ready_audio(job, window)
             audio_hash = file_hash(audio)
         value["_prepared_media_evidence"] = self._prepared_media_evidence(value, index, audio_hash, start, duration)
         # Playback loudness: only dub audio (a job's chunk) is levelled, with the job's ONE constant gain. Off (the
@@ -2898,8 +3099,10 @@ class TVService:
                           encoder, value["encoder_threads"],
                           _join.MUX_VERSION["software" if encoder == "software" else "nvenc"] if seamless
                           else "tv-mux-cpu-v4" if encoder == "software" else "tv-mux-nvenc-v1"]
+        if value.get("plex_window_seconds"):
+            identity_parts.append(["plex-pieces-v1", start, duration, window, audio_offset])
         gpu_tone = value["_tone_mapped"] and choice.get("tonemap") in ("placebo", "opencl")
-        if codec_name == "hevc" or choice.get("filters") == "cuda" or gpu_tone:
+        if container == "fmp4" or choice.get("filters") == "cuda" or gpu_tone:
             # F19: another codec, container, scaler or tone-map chain is another cached segment (the default path adds nothing)
             identity_parts.append([PICTURE_VERSION, codec_name, container, choice.get("filters"),
                                    choice.get("tonemap") if value["_tone_mapped"] else None])
@@ -2922,7 +3125,7 @@ class TVService:
         if surround is not None:
             channel_args, audio_rate = [], "384k"
             bound = self._surround_mix(audio, audio_hash) if audio else None
-            mode = ((self.store.chunk(job["id"], index) or {}).get("payload") or {}).get("mode") if audio and job else None
+            mode = ((self.store.chunk(job["id"], window) or {}).get("payload") or {}).get("mode") if audio and job else None
             if bound is not None:
                 audio_input = bound
                 identity_parts.append(["surround", "mix", file_hash(bound)])
@@ -2942,6 +3145,10 @@ class TVService:
             plan = _join.audio_join_plan(index, math.ceil(value["duration"] / value["segment_seconds"]),
                                          value["segment_seconds"], value["duration"])
             pre, pre_identity = (None, ["none"]) if plan["first"] else self._previous_window_audio(value, job, index, surround)
+            if pre and pre["kind"] == "file" and value.get("plex_window_seconds"):
+                # Within a chunk the AAC pre-roll ends at this piece's offset.
+                # Across chunks it ends at the previous file's final sample.
+                pre["offset_samples"] = int((audio_offset or _producer.audio_seconds(value)) * plan["rate"])
             # What the bytes depend on beyond the old identity: the sample plan, the pre-roll audio, the PTS base, the early seek.
             identity_parts.append(["join", plan["pre"], plan["tail"], plan["keep"], _join.TS_BASE_SECONDS,
                                    bool(ts_source), pre_identity])
@@ -2971,21 +3178,33 @@ class TVService:
         input_options, scale, pixel = self._video_filters(value, choice, hdr, preserve_hdr, encoder,
                                                           video.get("color_transfer"))
         height = value["quality"]
-        codec, codec_options = self._video_codec(encoder, preserve_hdr, value["encoder_threads"], codec_name)
+        codec, codec_options = self._video_codec(encoder, preserve_hdr, value["encoder_threads"], codec_name, height)
         rate, buffer_size = ("30M" if height == 2160 else "8M"), ("60M" if height == 2160 else "16M")
-        if codec_name == "hevc":
+        if container == "fmp4":
             rate, buffer_size = ("20M" if height == 2160 else "6M"), ("40M" if height == 2160 else "12M")
         if youtube:
             # optional caps (youtube.stream_maxrate / stream_bufsize); unset: the same rate rule as a library film at this height
             rate, buffer_size = str(self._yt_opt("stream_maxrate") or rate), str(self._yt_opt("stream_bufsize") or buffer_size)
         color = (["-color_primaries", "bt2020", "-color_trc", video["color_transfer"],
                   "-colorspace", "bt2020nc"] if preserve_hdr else [])
+        if codec_name == "av1" and preserve_hdr:
+            # NVENC can omit the transfer and primaries from the AV1 sequence header despite the MP4 tags.
+            transfer = 16 if video["color_transfer"] == "smpte2084" else 18
+            color += ["-bsf:v", "av1_metadata=color_primaries=9:transfer_characteristics=%d:matrix_coefficients=9" % transfer]
+        route = _ystream.range_session(value["source"]) if value.get("yt_range") else None
+        video_path = route.video if route else value["source"]
         if seamless:
             prefix = audio_prefix.rstrip(",")
             main = ({"kind": "file", "path": str(audio_input), "prefix": prefix} if audio_input else
                     {"kind": "source", "path": value["source"], "stream": value["audio_index"], "prefix": prefix})
+            if audio_input and value.get("plex_window_seconds"):
+                main["offset_samples"] = int(audio_offset * plan["rate"])
+            if route:
+                for branch in (main, pre):
+                    if branch and branch["kind"] == "source":
+                        branch.update(path=route.audio, stream=route.audio_index)
             args = _join.mux_arguments(
-                ffmpeg=self.config["ffmpeg"], source=value["source"], video_stream=video["index"], start=start,
+                ffmpeg=self.config["ffmpeg"], source=video_path, video_stream=video["index"], start=start,
                 duration=duration, scale=scale, codec=codec, codec_options=codec_options, threads=value["encoder_threads"],
                 pix_fmt="yuv420p10le" if preserve_hdr else "yuv420p", maxrate=rate, bufsize=buffer_size, color=color,
                 audio_rate=audio_rate, channel_args=channel_args, plan=plan, pre=pre, main=main,
@@ -2994,10 +3213,14 @@ class TVService:
                 container_args=self._container_args(container, start + _join.TS_BASE_SECONDS, index, seamless=True))
         else:
             args = [self.config["ffmpeg"], "-hide_banner", "-loglevel", "error", "-nostdin", *input_options,
-                    "-ss", str(start), "-i", value["source"]]
+                    "-ss", str(start), "-i", video_path]
             if audio_input:
+                if audio_offset:
+                    args += ["-ss", str(audio_offset)]
                 args += ["-i", str(audio_input)]
-            args += ["-map", "0:" + str(video["index"]), "-map", "1:a:0" if audio_input else "0:" + str(value["audio_index"]),
+            elif route:
+                args += ["-ss", str(start), "-i", route.audio]
+            args += ["-map", "0:" + str(video["index"]), "-map", "1:a:0" if audio_input or route else "0:" + str(value["audio_index"]),
                      "-t", "%.6f" % duration, "-vf", scale, "-c:v", codec, *codec_options,
                      "-threads", str(value["encoder_threads"]), "-filter_threads", str(min(2, value["encoder_threads"])),
                      *pixel,
@@ -3033,7 +3256,7 @@ class TVService:
                 self._adopt_init(value, choice, init_name, fresh=True)
             else:
                 os.replace(temporary, output)
-            if codec_name == "hevc" or choice.get("filters") == "cuda" or gpu_tone:
+            if fmp4 or choice.get("filters") == "cuda" or gpu_tone:
                 problem = self._picture_selfcheck(value, choice, encoder, owner, start, output, init_name, hdr, preserve_hdr,
                                                   video.get("color_transfer"))
                 if problem:
@@ -3115,7 +3338,7 @@ class TVService:
         # layout (it can be 7.1). open_movie applies the app's own default to the PROBED streams (select_audio:
         # 5.1, then stereo, then mono; never 7.1) and records dub_unsupported when none qualifies. The viewer's
         # explicit choice remains the TV 'audio' action. Nothing is written back to Plex.
-        opened = self.open_movie(device, node["id"], None)
+        opened = self.open_movie(device, node["id"], None, _plex=True)
         value = self.session(opened["id"], device)
         value["plex_key"], value["title"] = str(key), metadata.get("title", source.stem)
         from .plex_neighbors import fill_neighbours, plex_info
@@ -3168,9 +3391,8 @@ class TVService:
         status["prefs_applied"] = True
         return status
 
-    def plex_poster(self, key):
-        metadata = self.plex.metadata(key)
-        path = str(metadata.get("thumb", ""))
+    def plex_poster(self, key, *, grid=False):
+        path = self.catalog.poster_path(key)
         if not re.fullmatch(r"/library/metadata/[0-9]+/thumb(?:/[0-9]+)?", path):
             raise ValueError("Plex poster is not available")
         from urllib.request import Request
@@ -3180,4 +3402,20 @@ class TVService:
             kind = response.headers.get_content_type()
             if len(content) > 5 * 1024 * 1024 or kind not in ("image/jpeg", "image/png", "image/webp"):
                 raise ValueError("Unsupported poster response")
-            return content, kind
+        if grid and len(content) > 80000:
+            # Reduce transfer and TV decode work. Some minimal worker installs
+            # lack Pillow, so keep the original, already validated response.
+            try:
+                from io import BytesIO
+                from PIL import Image
+                with Image.open(BytesIO(content)) as image:
+                    if (image.width > 400 or image.height > 600) and image.width * image.height <= 16000000:
+                        image.draft("RGB", (400, 600))
+                        image.thumbnail((400, 600))
+                        output = BytesIO()
+                        image.convert("RGB").save(output, "JPEG", quality=85)
+                        if output.tell() < len(content):
+                            return output.getvalue(), "image/jpeg"
+            except (ImportError, OSError, ValueError):
+                pass
+        return content, kind

@@ -29,6 +29,20 @@ class ProcessOwner:
         if child.poll() is not None:
             return
         if os.name == "nt":
+            # These are our single-process media tools. Terminate by the open
+            # process handle and let pending SMB I/O unwind off the TV thread.
+            argv = getattr(child, "args", None)
+            if isinstance(argv, (tuple, list)) and argv and os.path.basename(str(argv[0])).lower() in ("ffmpeg.exe", "ffprobe.exe"):
+                try:
+                    child.kill()
+                    child.wait(timeout=0.5)
+                    return
+                except subprocess.TimeoutExpired:
+                    threading.Thread(target=child.wait, daemon=True, name="media-process-reaper").start()
+                    return
+                except OSError:
+                    if child.poll() is not None:
+                        return
             subprocess.run(["taskkill.exe", "/PID", str(child.pid), "/T", "/F"],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            creationflags=subprocess.CREATE_NO_WINDOW, timeout=20, check=False)
@@ -88,6 +102,7 @@ class ProcessOwner:
             self.check()
             if child.returncode:
                 detail = err.decode("utf-8", "replace")[-4000:]
+                detail = re.sub(r"http://127\.0\.0\.1:\d+/[\w-]+/(video|audio|muxed)\b", "[local stream]", detail)
                 detail = re.sub(r"(?i)([?&](?:token|x-plex-token|signature|api_key)=)[^&\s]+",
                                 r"\1[redacted]", detail)
                 raise RuntimeError(f"{os.path.basename(str(argv[0]))} exited {child.returncode}: "

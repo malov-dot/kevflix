@@ -354,9 +354,10 @@ def translation_identity(settings, generic, qwen3, memo, file_identity, used, ct
     basis and quantization scheme) and an explicit 'quantization' key all differ from bf16, so int8 and bf16 translations
     can never share a namespace. 'none' (default) yields exactly the identity that existed before the key."""
     if qwen3:
-        from relay.language import qwen3_policy, translation_quantization_of
+        from relay.language import qwen3_policy, translation_quantization_of, qwen3_batch_size
         quantization = translation_quantization_of(settings)
-        identity = {'engine': 'qwen3', 'precision': 'torch.bfloat16', 'policy': qwen3_policy(quantization),
+        identity = {'engine': 'qwen3', 'precision': 'torch.bfloat16',
+                    'policy': qwen3_policy(quantization, batch=qwen3_batch_size(settings)),
                     'model': _tree_identity(settings['translation_llm_model'], memo, file_identity, used,
                                             skip_dirs=('.cache',))}
         if quantization != 'none':
@@ -418,7 +419,7 @@ class Worker:
         cache_root = Path(init['cache_root'])
         import torch
         from relay.language import (LanguageTools, ct2_compute_type, iso, qwen3_model_report, qwen3_policy_text,
-                                    translation_quantization_of)
+                                    translation_quantization_of, qwen3_batch_size)
         self.iso, self.file_identity = iso, file_identity
         # translation_engine 'qwen3' replaces M2M100 for the Whisper-transcribe path only; generic mode translates in
         # Whisper itself and never reaches the translator. Absent key = 'm2m100' (every existing settings file).
@@ -447,7 +448,8 @@ class Worker:
             torch.cuda.set_per_process_memory_fraction(fraction, index)
             self.memory.update(allowed_mib=allowed, torch_memory_fraction=round(fraction, 4))
         if self.qwen3:
-            qwen3_admission(qwen3_model_report(self.config.data['translation_llm_model'], self.quantization),
+            batch = qwen3_batch_size(self.config)
+            qwen3_admission(qwen3_model_report(self.config.data['translation_llm_model'], self.quantization, batch=batch),
                             self.config.data['translation_llm_model'], self.quantization, self.memory, budget_mib, others)
         self.language = LanguageTools(self.config, device='cuda')
         self.audio_events = None
@@ -501,7 +503,7 @@ class Worker:
             'generic_vad': self.generic_vad_identity,
             'generic_voice': self.generic_speech.identity() if self.generic_speech else None,
             'policy': {'asr': 'faster-whisper task explicit; word_timestamps only for transcribe; condition_on_previous_text=False',
-                       'translation': qwen3_policy_text(self.quantization) if self.qwen3 else 'm2m100 beam 5 to English'}}
+                       'translation': qwen3_policy_text(self.quantization, batch=batch) if self.qwen3 else 'm2m100 beam 5 to English'}}
         self.language_cache = AnalysisCache(cache_root, self.language_namespace)
         self.torch = torch
 
@@ -614,6 +616,8 @@ class Worker:
         """One result per row, in order: {'english', 'basis'} or {'failure': <fault record>}. Cached rows are answered
         from the cache and only the rest are translated, together, by LanguageTools.english_batch. A failing row is
         reported alone (never cached); a whole-call failure (model cannot load) raises."""
+        from relay import russian
+        from relay.movie_faults import MovieContentFallback
         rows = args.get('rows')
         if not isinstance(rows, list) or len(rows) > MAX_BATCH_ROWS:
             raise ValueError('english_batch needs a list of at most %d rows' % MAX_BATCH_ROWS)
@@ -632,24 +636,34 @@ class Worker:
             fuller[index] = minimum if isinstance(minimum, int) and not isinstance(minimum, bool) and 1 <= minimum <= 60 else None
             keys[index] = {'text': row['text'], 'language': code, **({'max_words': budget} if budget else {}),
                            **({'min_words': fuller[index]} if fuller[index] else {})}
+            if code == 'ru' and isinstance(row.get('context'), str) and row['context']:
+                keys[index]['context'] = row['context'][:140]
             if code == 'en' or not code or code in ('und', 'unknown'):
                 misses.append(index)                  # passthrough / unresolved: decided without a model or the cache
                 continue
             hit = self._probe(operation, keys[index])
-            if hit is _MISS:
+            # A stale or invalid answer must never skip the same checks as a fresh take.
+            if hit is _MISS or (code == 'ru' and russian.problem(row['text'], str(hit[0]))):
                 misses.append(index)
             else:
                 results[index] = {'english': str(hit[0]), 'basis': str(hit[1])}
         if misses:
             outcomes = self.language.english_batch([
+                keys[i] if 'context' in keys[i] else
                 {'text': rows[i]['text'], 'language': rows[i].get('language'), 'min_words': fuller[i],
                  **({'max_words': words[i]} if words.get(i) else {})} if fuller.get(i) else
                 (rows[i]['text'], rows[i].get('language')) + ((words[i],) if words.get(i) else ()) for i in misses])
+            if len(outcomes) != len(misses):
+                raise ValueError('english_batch received the wrong number of translations')
             for index, outcome in zip(misses, outcomes):
                 if isinstance(outcome, BaseException):
                     results[index] = {'failure': _record(outcome)}
                     continue
                 english, basis = outcome
+                reason = russian.problem(keys[index]['text'], english) if keys[index]['language'] == 'ru' else None
+                if reason:
+                    results[index] = {'failure': _record(MovieContentFallback('translation_unfaithful', reason))}
+                    continue
                 results[index] = {'english': english, 'basis': basis}
                 if basis != 'already-English':
                     self._store(operation, keys[index], [english, basis])
@@ -663,10 +677,11 @@ class Worker:
             wav, language = args['wav'], args.get('language')
             vad, beam = bool(args.get('vad', True)), int(args.get('beam_size', 5))
             task = args.get('task', 'transcribe')
+            options = {'spoken_numbers': True} if args.get('spoken_numbers') is True else {}
             return self._cached('faster-whisper-speech-v2',
                                 {'audio': self.file_identity(wav), 'language': language, 'vad': vad,
-                                 'beam_size': beam, 'task': task},
-                                lambda: list(self.language.speech(wav, language, vad=vad, beam_size=beam, task=task)))
+                                 'beam_size': beam, 'task': task, **options},
+                                lambda: list(self.language.speech(wav, language, vad=vad, beam_size=beam, task=task, **options)))
         if op in {'generic_vad', 'generic_synthesize'} and not self.generic:
             from relay.movie_faults import MovieConfigurationError
             raise MovieConfigurationError('generic_mode_required', 'Generic requests require the configured generic child')

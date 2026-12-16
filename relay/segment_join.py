@@ -132,7 +132,11 @@ def audio_graph(plan, pre, main, *, start, first_input, layout, gain=""):
                 number, int(spec["stream"]), rate, margin, margin + samples)
         else:
             inputs.extend(["-i", str(spec["path"])])
-            if first_sample < 0:                                      # the end of the previous window's file
+            if "offset_samples" in spec:
+                offset = spec["offset_samples"] + first_sample
+                chain = "[%d:a:0]aresample=%d,apad,atrim=start_sample=%d:end_sample=%d,asetpts=PTS-STARTPTS" % (
+                    number, rate, offset, offset + samples)
+            elif first_sample < 0:                                    # the end of the previous window's file
                 chain = "[%d:a:0]aresample=%d,atrim=start_sample=%d" % (number, rate, plan["segment_samples"] + first_sample)
             else:
                 chain = "[%d:a:0]aresample=%d,apad,atrim=end_sample=%d" % (number, rate, samples)

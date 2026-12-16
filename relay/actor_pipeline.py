@@ -24,6 +24,7 @@ from . import actor_beta_hook as _beta
 from .beta_policy_validator import validate_policy_with_beta_fallback as _validate_policy
 from . import subtitle_runtime as _subs
 from . import dialogue_units as _units
+from . import russian
 from .cinematic import CinematicSeparator,replacement_envelope,replace_dialogue,actor_mix_levels,CHECKPOINT_SHA256,take_removal_intervals,merge_intervals
 from . import take_fit as _fit
 from . import take_deess as _deess
@@ -304,7 +305,7 @@ CONCISE_WORDS_PER_SECOND=3.4
 CONCISE_SEEDS=(42,7,1234)
 
 
-TRANSLATION_RETRY_CODES=frozenset({'translation_truncated','translation_empty'})
+TRANSLATION_RETRY_CODES=frozenset({'translation_truncated','translation_empty','translation_unfaithful'})
 
 # Language of each recognized segment (owner decision 2026-10-20: lines already in English are never dubbed, and Russian
 # speech must never be mistaken for English). A window is recognized in ONE language; a window with an English scene
@@ -615,7 +616,7 @@ def missing_tail_words(intended,heard):
     return missing[::-1]
 
 
-def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None):
+def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None):
     """(path,receipt) is a take already passed through fit_rendered_take. It is accepted when it fits `window` and, if a
     `check(path,receipt) -> {'critical': bool, 'error': float}` (readback) is given, reads back with no critical change, an
     ordinary word error <= READBACK_ORDINARY_ERROR and, when the verdict also carries the readback transcript
@@ -628,7 +629,8 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
     rendered the same way (render(seed,text)); its receipt records the change in receipt['concise']. When nothing is
     accepted the best attempt is kept: no critical readback change and not unintelligible, then fitting the slot, then
     clear speech, then its last word heard, then a natural pace (tempo fit <= PREFERRED_FIT_FACTOR), then the LOWEST tempo
-    factor, then the shorter one. A retry failing with an error `recoverable` accepts leaves the attempts so far; cancellation, resource
+    factor. For tied fallback takes with a known line span, prefer lower word error then the closest ending.
+    A retry failing with an error `recoverable` accepts leaves the attempts so far; cancellation, resource
     waits and every other error propagate. A changed result records every attempt in receipt['seed_retry'] (seed, seconds,
     overrun, critical, error, factor, fast, accepted, plus text / tail_ok / tail_missing when they apply)."""
     if window<=0:return path,receipt
@@ -670,9 +672,11 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
                 if attempt(seed,shorter.strip()):break
             usable=[item for item in attempts if item[1] is not None]
     accepted=[item for item in usable if item[0]['accepted']]
+    target=min(window,line_span) if line_span is not None and 0<line_span<math.inf else None
     best=accepted[0] if accepted else min(usable,key=lambda item:(item[0]['critical'] or item[0]['error']>=UNINTELLIGIBLE_ERROR,
         item[0]['overrun'],item[0]['error']>READBACK_ORDINARY_ERROR,item[0].get('tail_ok') is False,item[0]['fast'],
-        item[0]['factor'],item[0]['seconds']))
+        item[0]['factor'],item[0]['error'] if target else 0,
+        abs(item[0]['seconds']-target) if target else 0,item[0]['seconds']))
     if len(attempts)==1:return best[1]
     chosen=dict(best[1][1],seed_retry={'window':round(window,3),'chosen_seed':best[0]['seed'],'accepted':best[0]['accepted'],
                                      'attempts':[item[0] for item in attempts]})
@@ -1896,7 +1900,7 @@ class ActorPipeline:
         if not asked:return {}
         owner.check()
         second=self._language_client(owner).english_batch(
-            [{'text':sources[row['id']]['text'],'language':sources[row['id']]['language'],'min_words':low,'max_words':high}
+            [russian.request(sources[row['id']],min_words=low,max_words=high)
              for row,(low,high) in asked])
         if len(second)!=len(asked):
             raise MovieConfigurationError('translation_batch_mismatch','Translator answered %d rows for %d'%(len(second),len(asked)))
@@ -2304,6 +2308,32 @@ class ActorPipeline:
             segments,added=merge_rescue(segments,recovered,begin-origin,whisper_no_speech=whisper_rule,label=basis+'-no-vad')
             rescue_records.append({'start':begin,'end':stop,'added_segments':added,'seconds':time.perf_counter()-rescue_started,
                                    'transcript':recovered,'vad_filter':False,'basis':basis})
+        # Include speech-gap recovery in the agreement check. A recovered
+        # fragment can overlap a number in the primary reading.
+        russian_checks=[]
+        if line_voice_mode and language['language']=='ru':
+            def reread(start=None,stop=None,spoken_numbers=True):
+                owner.check()
+                if start is None:
+                    return self._speech(owner,analysis_wav,'ru',vad=False)[0]
+                path=folder/'spoken-numbers.wav'
+                sf.write(path,recognition[round(start*16000):round(stop*16000)],16000,subtype='PCM_16')
+                return self._language_client(owner).speech(path,'ru',vad=False,spoken_numbers=spoken_numbers)[0]
+            review_start=time.perf_counter()
+            segments,russian_checks=russian.review(segments,len(recognition)/16000.,reread)
+            for edge in (render_start,render_end):
+                pause = None
+                if edge == render_start:
+                    pause = min((t['end']-origin for t in turns
+                                 if t['start'] <= edge+.45 and t['end'] > edge+3.1), default=None)
+                segments,edge_checks=russian.edge_question(segments,edge-origin,len(recognition)/16000.,
+                                                            reread,next_pause=pause)
+                russian_checks.extend(edge_checks)
+            segments,turn_checks=russian.restore_turns(segments,turns,origin,render_start,render_end,reread)
+            russian_checks.extend(turn_checks)
+            elapsed=time.perf_counter()-review_start
+            timing['asr']+=elapsed
+            stamp+=elapsed
         second_readings=[]
         if overlap_policy(self.config)['second_reading']:
             segments,second_readings=self._second_readings(owner,recognition,segments,turns,origin,language,folder,whisper_rule)
@@ -2318,7 +2348,8 @@ class ActorPipeline:
         cues,issues,discarded=plan_dialogue(segments,refined,selected,origin=origin,speech_regions=turns,
             whisper_no_speech=whisper_rule,caption_edge_pause=edge_pause,minimum_probability=policy_knobs['min_probability'],
             overlap_fraction=policy_knobs['word_fraction'],word_floor=policy_knobs['word_floor'],
-            low_word_share=policy_knobs['low_word_share'],keep_untimed_text=policy_knobs['keep_untimed_words'])
+            low_word_share=policy_knobs['low_word_share'],keep_untimed_text=policy_knobs['keep_untimed_words'],
+            language=language['language'] if line_voice_mode else None)
         for cue in cues:
             # Owner rule (2026-10-19): laughter, sound tags, music marks and Whisper's invented credit lines are not speech.
             # They stay original audio: no translation, no voice, nothing removed (handled as an unclear line below).
@@ -2442,6 +2473,7 @@ class ActorPipeline:
         if fix_record is not None:report['beta5_asr_fix']={**fix_record,'asr_input':asr_input}
         if language_corrections:report['language_corrections']=language_corrections
         if second_readings:report['asr_second_readings']=second_readings
+        if russian_checks:report['russian_checks']=russian_checks
         if nonverbal_record:report['nonverbal_evidence']=nonverbal_record
         if unit_policy is not None:
             report['dialogue_unit_policy']=dict(unit_policy)
@@ -2691,6 +2723,11 @@ class ActorPipeline:
             else:
                 translation_rows.append({'id':cue['id'],'text':cue['text'],'language':cue.get('language') or language['language']})
         if translation_rows:
+            russian.add_context(translation_rows,active)
+            # Timing retries during render must see the same boundaries and
+            # topic as preparation, even after a prepared-plan reload.
+            hints={r['id']:russian.request(r) for r in translation_rows if r['language'] in ('ru','rus')}
+            if hints:report['russian_translation_inputs']=hints
             request=folder/'translation-input.json';response=folder/'translation-output.json'
             atomic_json(request,translation_rows)
             save('translating')
@@ -2699,7 +2736,7 @@ class ActorPipeline:
             # is still dubbed. Whole-call problems (model cannot load, lease ended, cancel) still raise as before.
             owner.check()
             answers=self._language_client(owner).english_batch(
-                [{'text':row['text'],'language':row['language']} for row in translation_rows])
+                [russian.request(row) for row in translation_rows])
             if len(answers)!=len(translation_rows):
                 raise MovieConfigurationError('translation_batch_mismatch','Translator answered %d rows for %d'%(len(answers),len(translation_rows)))
             # A model that rambles past its token budget or answers nothing for an ordinary short line is asked again with a
@@ -2711,8 +2748,11 @@ class ActorPipeline:
             if retry:
                 seconds={c['id']:float(c['end'])-float(c['start']) for c in active}
                 second=self._language_client(owner).english_batch(
-                    [{'text':translation_rows[i]['text'],'language':translation_rows[i]['language'],
-                      'max_words':translation_retry_budget(seconds[translation_rows[i]['id']])} for i in retry])
+                    [russian.request(translation_rows[i],max_words=translation_retry_budget(
+                        seconds[translation_rows[i]['id']])) for i in retry])
+                if len(second)!=len(retry):
+                    raise MovieConfigurationError('translation_batch_mismatch',
+                        'Translator answered %d retry rows for %d'%(len(second),len(retry)))
                 for i,answer in zip(retry,second):answers[i]=answer
             translated_rows=[]
             for row,answer in zip(translation_rows,answers):
@@ -3031,7 +3071,8 @@ class ActorPipeline:
             letters=sum(1 for ch in str(cue['text']) if ch.isalpha())
             if letters<=3 or (len(str(cue['text']).split())<=1 and float(cue.get('probability') or 0.)<.9):
                 return None       # a sliver or a doubtful single word: shortening what may be a misheard fragment invents speech
-            answer=self._language_client(owner).english_batch([{'text':cue['text'],'language':code,'max_words':budget}])[0]
+            source=report.get('russian_translation_inputs',{}).get(cue['id'],{'text':cue['text'],'language':code})
+            answer=self._language_client(owner).english_batch([russian.request(source,max_words=budget)])[0]
             if isinstance(answer,Exception):
                 if _beta.is_cue_unavailable(self.config,answer) or isinstance(answer,MovieContentFallback):return None
                 raise answer
@@ -3044,7 +3085,8 @@ class ActorPipeline:
             if not code or not cue.get('text'):return None
             letters=sum(1 for ch in str(cue['text']) if ch.isalpha())
             if letters<=3 or (len(str(cue['text']).split())<=1 and float(cue.get('probability') or 0.)<.9):return None
-            answer=self._language_client(owner).english_batch([{'text':cue['text'],'language':code,'min_words':minimum}])[0]
+            source=report.get('russian_translation_inputs',{}).get(cue['id'],{'text':cue['text'],'language':code})
+            answer=self._language_client(owner).english_batch([russian.request(source,min_words=minimum)])[0]
             if isinstance(answer,Exception):
                 if _beta.is_cue_unavailable(self.config,answer) or isinstance(answer,MovieContentFallback):return None
                 raise answer
@@ -3077,6 +3119,7 @@ class ActorPipeline:
                 return deess_rendered_take(*fitted) if policy['deess_takes'] else fitted
             first=fit(path,receipt)
             chosen=first if again is None else choose_take(*first,window,render=again,fit=fit,check=lambda p,r:take_check(cue,p,r),
+                               line_span=line_span,
                                recoverable=lambda error:_beta.is_cue_unavailable(self.config,error),
                                concise=lambda:concise_english(cue,window) if overlap_policy(self.config)['concise_retranslation'] else None)
             # Owner decision 2026-10-20 (relay/slot_fill.py): a take that ends well before the original speaker stopped is slowed

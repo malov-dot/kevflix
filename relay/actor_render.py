@@ -18,7 +18,10 @@ class ActorRenderer:
         self.request_capacity=0
         self.budget=ResourceBudget.for_actor(config)
         self.manifest=Path(config['actor_runtime_manifest'])
-        self.model=json.loads(self.manifest.read_text(encoding='utf-8-sig'))['modelSha256']
+        manifest = json.loads(self.manifest.read_text(encoding='utf-8-sig'))
+        if manifest.get('transport') == 'cadence-local-v1':
+            raise ValueError('Shared E1 requires the automatic Vox renderer')
+        self.model=manifest['modelSha256']
 
     def prepare_references(self,voices):
         import soundfile as sf

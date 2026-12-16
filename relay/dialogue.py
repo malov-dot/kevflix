@@ -53,7 +53,7 @@ def caption_text(text):
 
 def plan_dialogue(segments, turns, captions=(), *, origin=0.0, minimum_probability=.65, speech_regions=None,
                   whisper_no_speech=False, caption_edge_pause=None, overlap_fraction=.25, word_floor=.5, low_word_share=0.0,
-                  keep_untimed_text=False):
+                  keep_untimed_text=False, language=None):
     """Never use an entire caption list in place of uncovered recognized speech.
 
     Times in segments are relative; turns and captions use the movie timeline.
@@ -138,6 +138,9 @@ def plan_dialogue(segments, turns, captions=(), *, origin=0.0, minimum_probabili
             merged[-1]['end']=max(merged[-1]['end'],group['end'])
         else:merged.append(group)
     groups=merged
+    if language in ('ru','rus'):
+        from .russian import boundaries
+        groups=boundaries(groups)
     result=[]
     for group in groups:
         if not _positive_interval(group['start'],group['end']):

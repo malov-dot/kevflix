@@ -45,11 +45,57 @@
 #buffer-fill{display:block;height:100%;width:0;border-radius:5px;background:var(--accent);transition:width .6s ease}
 #buffering p{margin:0;max-width:900px;text-align:center;font-size:24px;line-height:1.4;color:#d3d5dc}
 
-/* YouTube (stage 1): home tile + fullscreen view of the PC-side YouTube TV page */
-#youtube-section{margin-bottom:38px}
-.youtube-tile .poster{background:linear-gradient(145deg,#a31818,#3a0b0b)}
-.youtube-tile .poster-symbol{color:#fff;font-size:72px}
+/* TV library. Keep the image box independent of button and title height.
+   The percentage spacer also works on TV engines without aspect-ratio. */
+#sidebar{width:14.5vw;padding:2vw 1vw;background:#15161b;border-right:1px solid #26282f}
+#sidebar .brand{font-size:2vw;padding:0 .8vw 2.2vw}
+#sidebar .nav{font-size:1.27vw;padding:.83vw .75vw;gap:.8vw;border-radius:.5vw}
+#sidebar .nav.active{background:#30291f;color:#ffc45c}
+#sidebar .nav:focus{background:#eeeef1;color:#15161b;outline:none}
+#sidebar .symbol{font-size:1.45vw;width:1.55vw}
+#library-nav .nav{font-size:1.1vw;padding:.66vw .85vw .66vw 3.1vw;color:#bec1cc;margin-bottom:.2vw}
+#sidebar .sidebar-bottom{font-size:1vw;padding:.7vw}
+#sidebar .sidebar-bottom small{font-size:.9vw}
+#main{left:14.5vw;padding:1.8vw 4.3vw 3vw 2.35vw;scroll-padding:1.4vw 0;background:linear-gradient(155deg,#1b1e26,#101115 54%);scrollbar-width:none}
+#main::-webkit-scrollbar,#alphabet::-webkit-scrollbar,#library-nav::-webkit-scrollbar{display:none}
+#header{margin:0 0 .8vw;gap:1.2vw}
+#eyebrow{display:none}
+#heading{font-size:2.35vw;letter-spacing:-.06vw;margin:0}
+#worker-mode{margin-left:auto;font-size:1vw}
+#youtube-tile{display:flex;align-items:center;gap:.6vw;background:#282b33;border:0;padding:.62vw .9vw;font-size:1.15vw;font-weight:700}
+#youtube-tile span{display:inline-block;background:#e82529;border-radius:.32vw;padding:.16vw .52vw;font-size:.77vw}
+.browse-tools{gap:.55vw;margin:0 0 1vw}
+.browse-tools button{color:#d7d9e2;background:#242730;padding:.57vw .82vw;font-size:1.07vw;border:0;border-radius:.42vw;max-width:20vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.browse-tools button:focus,#youtube-tile:focus,#more:focus{background:#fafafa;color:#16171c;outline:none}
+#reload{margin-left:auto}
+.shelf-title{display:flex;align-items:baseline;gap:.9vw;margin:0 0 .95vw}
+#library-panel h2{font-size:1.46vw;margin:0;letter-spacing:-.025vw}
+#browse-summary{margin:0;color:#a8afbf;font-size:1.04vw}
+#library{--columns:7;display:grid;grid-template-columns:repeat(var(--columns),minmax(0,1fr));gap:1.35vw 1.05vw}
+@media(max-width:1500px){#library{--columns:6}}
+@media(max-width:1050px){#library{--columns:5}}
+.movie,.movie:focus{display:block;width:100%;border:0;border-radius:0;overflow:visible;transform:none;background:transparent;scroll-margin:.5vw}
+.movie .poster{display:block;height:auto;padding:0;border-radius:.5vw;background:linear-gradient(145deg,#303542,#21242d);overflow:hidden}
+.movie .poster:before{content:"";display:block;padding-top:150%}
+.movie img:not([src]){visibility:hidden}
+.movie strong{padding:.57vw .1vw .05vw;color:#dcdee7;font-size:1.11vw;font-weight:500;line-height:1.3}
+.movie:focus .poster{box-shadow:0 0 0 .18vw #101115,0 0 0 .37vw #ffc052}
+.movie:focus strong{color:#ffc052;font-weight:700}
+.movie .watch-badge{font-size:1vw;padding:.25vw .45vw;min-width:1.65vw}
+.movie .resume-bar{height:.32vw;background:#ffb83c}
+#continue-section{margin:0 0 1.1vw}
+#continue-row{gap:1vw;margin-top:.6vw}
+#continue-row .movie{display:flex;align-items:center;background:#22252d;border-radius:.48vw}
+#continue-row .poster{width:3.3vw;flex:none;border-radius:.4vw 0 0 .4vw}
+#continue-row strong{padding:0 .74vw;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow-wrap:anywhere}
+#continue-row .movie:focus{box-shadow:0 0 0 .2vw #ffc052}
+#continue-row .movie:focus .poster{box-shadow:none}
+#alphabet{right:.65vw;top:5vh;bottom:5vh;width:2.9vw;padding:.25vw}
+#alphabet .letter{font-size:1vw;line-height:1.2;min-height:0;padding:.18vw 0;flex:1 0 auto}
+#more{margin:1.5vw auto;display:block;font-size:1.1vw}
+/* Fullscreen view of the PC-side YouTube TV page */
 #youtube-view{position:fixed;inset:0;z-index:50;background:#000}
 #youtube-screen,#youtube-canvas,#youtube-video{display:block;width:100%;height:100%;object-fit:contain;background:#000}
 #youtube-screen[hidden],#youtube-canvas[hidden],#youtube-video[hidden]{display:none}
 #youtube-status{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:1100px;padding:26px 38px;border-radius:12px;background:rgba(20,20,26,.94);font-size:30px;line-height:1.4;text-align:center}
+#youtube-status.menu-hint{top:auto;bottom:3%;transform:translateX(-50%);padding:10px 20px;font-size:23px;pointer-events:none}

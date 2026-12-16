@@ -101,9 +101,9 @@ DEFAULTS = {
            "local_only": True,
            "max_height": 2160, "encoder_threads": 2, "buffer_segments": 2,
            "video_encoder": "auto", "nvenc_min_free_mib": 2048, "upscale": False,
-           # F19 picture path. video_codec: "auto" (HEVC Main10 in fMP4 once this TV passed its own silent decode test and
-           # hevc_nvenc is usable; H.264 MPEG-TS until then and after any failure) | "h264" (always MPEG-TS, the off switch)
-           # | "hevc" (forced). gpu_filters: "auto" (decode, scale and tone-map on the graphics card whenever NVENC
+           # Auto prefers tested AV1, then tested HEVC with NVENC. "av1" allows tested AV1 with H.264 fallback.
+           # "h264" always uses MPEG-TS. "hevc" forces HEVC.
+           # gpu_filters: "auto" (decode, scale and tone-map on the graphics card whenever NVENC
            # encodes; steps down to the CPU chain by itself) | "off".
            "video_codec": "auto", "gpu_filters": "auto",
            "hdr_mode": "auto", "surround": "auto", "pc_process_all": True, "sync_plex_progress": False,
@@ -162,7 +162,7 @@ DEFAULTS = {
     "housekeeping": {"store_prune": "auto", "tv_media_cap_gib": 40, "tv_media_max_age_days": 30,
                      "keep_intermediates": False, "log_to_file": True, "keep_dubbed": False},
     # Movie GPU lease held by the app guard (relay/app_runtime). sem_mode is explicit: 'absent' when Sem is shut
-    # down for movies, 'running' (needs status_file) when Sem stays up and must be proved idle.
+    # down for movies, 'running' with the legacy status file, 'keystone' for the shared E1 worker.
     # budget_mib 'auto' (v2): fresh free VRAM - reserve_mib - admission_margin_mib at acquire, capped by an optional
     # integer budget_cap_mib (relay/app_runtime/movie_lease.py); an explicit integer budget_mib is honoured.
     "gpu_lease": {"sem_mode": "absent", "status_file": "", "reserve_mib": 3072, "budget_mib": "auto",
@@ -265,8 +265,8 @@ class Config:
         # interpreter (the installed .venv / bundled runtime running the server), never an empty executable.
         self.data["python"] = _interpreter(self.data.get("python"), self.data, "python")
         self.data["gpu_lease"] = {**DEFAULTS["gpu_lease"], **raw.get("gpu_lease", {})}
-        if self.data["gpu_lease"]["sem_mode"] not in ("running", "absent"):
-            raise ValueError('gpu_lease.sem_mode must be "running" or "absent"')
+        if self.data["gpu_lease"]["sem_mode"] not in ("running", "absent", "keystone"):
+            raise ValueError('gpu_lease.sem_mode must be "running", "absent" or "keystone"')
         if self.data["gpu_lease"]["sem_mode"] == "running" and not self.data["gpu_lease"]["status_file"]:
             raise ValueError('gpu_lease.sem_mode "running" needs gpu_lease.status_file')
         if int(self.data["gpu_lease"]["reserve_mib"]) < 3072:
@@ -396,8 +396,8 @@ class Config:
             raise ValueError("TV output height must be 480, 720, 1080 or 2160")
         if self.data["tv"]["video_encoder"] not in ("auto", "nvenc", "software"):
             raise ValueError("TV video_encoder must be auto, nvenc or software")
-        if self.data["tv"].get("video_codec", "h264") not in ("h264", "auto", "hevc"):
-            raise ValueError("TV video_codec must be h264, auto or hevc")
+        if self.data["tv"].get("video_codec", "h264") not in ("h264", "auto", "hevc", "av1"):
+            raise ValueError("TV video_codec must be h264, auto, av1 or hevc")
         if self.data["tv"].get("gpu_filters", "off") not in ("off", "auto"):
             raise ValueError("TV gpu_filters must be off or auto")
         if not isinstance(self.data["tv"]["seamless_joins"], bool):
@@ -658,7 +658,7 @@ class Config:
             # Staged code may change before a release version is assigned.
             # Do not reuse canonical speech/chunks from a different algorithm.
             names=('actor_pipeline','actor_voice','actor_render','actor_client','actor_child',
-                   'actor_reference','cinematic','dialogue','dialogue_units','dialogue_ledger','language',
+                   'actor_reference','cinematic','dialogue','dialogue_units','dialogue_ledger','language','russian',
                    'speakers','speaker_onnx','overlap','timing','dubbing_timing','prepared_actor',
                    'verified_speech','progressive_actor','live_mux','asr_rescue',
                    'original_audio_policy','short_utterance_policy','media','store',

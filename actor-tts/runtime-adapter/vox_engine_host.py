@@ -1433,7 +1433,12 @@ def shared_host(options):
             return host
         if host is not None:
             host.close()
-        _SHARED['host'], _SHARED['key'] = VoxEngineHost(**options), key
+        if options.get('expected_model_sha256') == approved.E1_SHA256:
+            from .cadence_client import CadenceClient
+            selected = CadenceClient(options)
+        else:
+            selected = VoxEngineHost(**options)
+        _SHARED['host'], _SHARED['key'] = selected, key
         return _SHARED['host']
 
 

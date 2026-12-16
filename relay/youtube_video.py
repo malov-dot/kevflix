@@ -1,4 +1,7 @@
-"""YouTube menu as low-latency video (F20). The screen of the background YouTube page (relay/youtube_host.py) is encoded as
+"""YouTube menu transport. In jpeg mode the newest Chrome picture goes straight to the TV, with
+one outstanding frame per connection. No video encoder or playback buffer is needed.
+
+Optional video (F20). The screen of the background YouTube page (relay/youtube_host.py) is encoded as
 H.264 on the PC and pushed to the TV over ONE WebSocket, which also carries the remote keys back: a key press and the
 picture it causes travel on a connection that is already open.
 
@@ -31,7 +34,7 @@ OP_CONT, OP_TEXT, OP_BINARY, OP_CLOSE, OP_PING, OP_PONG = 0, 1, 2, 8, 9, 10
 MAX_CLIENT_MESSAGE = 64 * 1024        # a TV sends keys and heartbeats: a few dozen bytes each
 SOCKET_TIMEOUT = 20.0                 # the TV sends a heartbeat every 5 s; a silent or stuck TV is dropped after this
 SEND_BUFFER = 256 * 1024              # what may wait in the PC's socket for a slow link (the encoder is held back beyond it)
-FORMATS = ("avc", "fmp4")
+FORMATS = ("avc", "fmp4", "jpeg")
 KIND_INIT, KIND_FRAME, FLAG_KEY = 1, 2, 1
 HEADER = struct.Struct(">BBHI")       # kind, flags, stream epoch, frame number: in front of every binary message
 START_LIMIT = 3                       # encoder processes in a row that died without one coded frame: give up, the TV falls back
@@ -281,6 +284,7 @@ class VideoSession:
         self.host, self._send, self.fmt, self.settings, self.ffmpeg, self.on_play = host, send, fmt, settings, ffmpeg, on_play
         self._lock = threading.Lock()                             # the socket has one writer at a time
         self._stop, self._restart = threading.Event(), threading.Event()
+        self._displayed = threading.Event()
         self.epoch, self.encoder, self.starts, self.error = 0, None, 0, ""
         self._number, self._key_at = 0, None
         self._began = self._window = time.monotonic()
@@ -353,9 +357,33 @@ class VideoSession:
                                      lambda encoder, avcc: self._config(epoch, encoder, avcc),
                                      lambda key, sample, ms: self._frame(epoch, key, sample, ms))
 
+    def _menu_frames(self):
+        """Wait for display before sampling again. Never queue old focus positions."""
+        interval = 1.0 / max(1, min(60, int(self.settings.get("max_fps", 20))))
+        last, elapsed = 0, None
+        while not self._stop.is_set() and self.host.state == "running":
+            found = self.host.pull_frame(last, 0.5, elapsed)
+            elapsed = None
+            if not found:
+                continue
+            last, jpeg = found
+            self._number = (self._number + 1) & 0xffffffff
+            self._displayed.clear()
+            sent = time.monotonic()
+            self._binary(0, KIND_FRAME, FLAG_KEY, self._number, jpeg)
+            self.total["frames"] += 1
+            self.total["bytes"] += len(jpeg)
+            if not self._displayed.wait(2):
+                raise RuntimeError("menu picture acknowledgement timed out")
+            elapsed = time.monotonic() - sent
+            self._stop.wait(max(0, interval - elapsed))
+            elapsed *= 1000  # feed transfer + decode + reply time to the existing picture governor
+
     def _pump(self):
         last, barren = 0, 0
         try:
+            if self.fmt == "jpeg":
+                return self._menu_frames()
             while not self._stop.is_set() and self.host.state == "running":
                 encoder = self.encoder
                 if encoder is None or self._restart.is_set() or not encoder.alive():
@@ -405,6 +433,8 @@ class VideoSession:
                 self.text({"t": "play", "play": play})
                 if self.on_play:
                     self.on_play(play["video_id"])
+        elif kind == "shown" and self.fmt == "jpeg" and message.get("n") == self._number:
+            self._displayed.set()
         elif kind == "reset":
             logging.info("YouTube video: the TV asked for a new stream (%s)", str(message.get("why", ""))[:60])
             self._restart.set()
@@ -413,7 +443,10 @@ class VideoSession:
 
     def run(self, read):
         """Serve until the TV closes the socket, the page's host stops, or the encoder cannot be started."""
-        self.host.video_enter()
+        if self.fmt == "jpeg":
+            self.host.client_enter()
+        else:
+            self.host.video_enter()
         pump = threading.Thread(target=self._pump, daemon=True, name="youtube-video-in")
         pump.start()
         reason, messages = "the TV closed it", MessageReader(read)
@@ -432,6 +465,7 @@ class VideoSession:
             reason = str(error) or error.__class__.__name__
         finally:
             self._stop.set()
+            self._displayed.set()
             try:
                 self._write(ws_frame(OP_CLOSE, struct.pack(">H", 1000)))
             except OSError:
@@ -439,7 +473,10 @@ class VideoSession:
             pump.join(3)
             if self.encoder is not None:
                 self.encoder.close()
-            self.host.video_leave()
+            if self.fmt == "jpeg":
+                self.host.client_leave()
+            else:
+                self.host.video_leave()
             logging.info("YouTube video (%s): closed after %.0f s (%s): %d frames, %.0f KB, %d keys, %d encoder starts",
                          self.fmt, time.monotonic() - self._began, self.error or reason, self.total["frames"],
                          self.total["bytes"] / 1024, self.total["keys"], self.starts)
@@ -454,5 +491,5 @@ def serve(host, connection, read, fmt, settings, ffmpeg, on_play=None):
         connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, SEND_BUFFER)
     except OSError:
         pass
-    logging.info("YouTube video (%s): a TV connected, encoder %s", fmt, settings.get("video_encoder", "cpu"))
+    logging.info("YouTube video (%s): a TV connected, encoder %s", fmt, "none" if fmt == "jpeg" else settings.get("video_encoder", "cpu"))
     VideoSession(host, connection.sendall, fmt, settings, ffmpeg, on_play).run(read)

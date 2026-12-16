@@ -1,9 +1,9 @@
-/* KevFLIX YouTube view (stage 1). The real youtube.com/tv page runs in a background browser on the PC; this file shows its
-   screen (multipart MJPEG in an <img>) fullscreen and sends the TV remote keys back to the PC. A LONG Back press (>= 700 ms)
+/* The real youtube.com/tv page runs in a background browser on the PC. In auto mode the TV draws each
+   menu picture directly and sends remote keys on the same socket. A LONG Back press (>= 700 ms)
    always returns to the KevFLIX home; a short Back goes to YouTube. Loaded BEFORE player.js so its key listener runs first. */
 (function () {
   'use strict';
-  var LONG_BACK_MS = 700, DOUBLE_BACK_MS = 900, HINT_MS = 6000, REPEAT_DELAY_MS = 380, REPEAT_MS = 90, FIRST_FRAME_MS = 25000, STATUS_MS = 1000, PLAY_MAX_AGE_S = 20;
+  var LONG_BACK_MS = 700, DOUBLE_BACK_MS = 900, HINT_MS = 3000, REPEAT_DELAY_MS = 380, REPEAT_MS = 90, FIRST_FRAME_MS = 6000, STATUS_MS = 1000, PLAY_MAX_AGE_S = 20;
   // Samsung remote key codes -> names the PC understands (relay/youtube_host.py KEYS).
   var NAMES = {37: 'Left', 38: 'Up', 39: 'Right', 40: 'Down', 13: 'Enter', 415: 'Play', 19: 'Pause',
     10252: 'PlayPause', 417: 'FastForward', 412: 'Rewind'};
@@ -78,15 +78,16 @@
   }
 
   // ---- F20: the picture as low-latency video ------------------------------------------------------------------------------
-  // The PC encodes the page as H.264 and pushes it over ONE WebSocket (/tv-api/youtube/ws) that also carries the remote keys, so a key and
-  // the picture it causes share a connection that is already open. Three ways to show the page, tried in this order, chosen by the TV:
+  // WebSocket (/tv-api/youtube/ws) carries pictures and remote keys on one connection.
+  //   'direct'     draw the latest independent JPEG on the canvas and acknowledge it;
   //   'webcodecs'  the TV's own decoder through VideoDecoder, drawn on a canvas: a frame is on screen the moment it is decoded;
-  //   'mse'        the same stream as fragmented MP4 in a <video> through Media Source, kept at its newest frame;
+  //   'mse'        explicitly forced video only, fragmented MP4 through Media Source;
   //   'jpeg'       the pictures (pull, or the push stream): what the TV did before, always available.
   // A way that shows no picture in time, loses its decoder twice or stays slow (key to picture above KEY_SLOW_MS in two reports running) is
   // left at once, for this visit; after two such visits (or one slow one) this TV remembers it (localStorage) and starts with the next way.
   // VIDEO_VERSION: raise it when this code changes, the memory is then forgotten and every way is tried again.
-  var VIDEO_VERSION = 1, PATHS = ['webcodecs', 'mse', 'jpeg'], MEMORY_KEY = 'kevflix-youtube-path';
+  var VIDEO_VERSION = 2, PATHS = ['direct', 'webcodecs', 'mse', 'jpeg'], MEMORY_KEY = 'kevflix-youtube-path';
+  var menuSocket = false, drawTimer = 0;
   var VIDEO_FIRST_MS = 4000, VIDEO_SILENT_MS = 15000, HEARTBEAT_MS = 5000, KEY_SLOW_MS = 400, DECODE_QUEUE_MAX = 6, APPEND_QUEUE_MAX = 60;
   var path = 'jpeg', videoOffered = false, videoForced = false, sessionFailed = {}, retried = {}, sock = null, sockOpen = false, epoch = -1, needKey = true;
   var decoder = null, mediaSource = null, sourceBuffer = null, appendQueue = [], pending = [], videoFps = 30, shownOnSocket = 0;
@@ -101,6 +102,10 @@
   function capable(name) {
     if (name === 'jpeg') return true;
     if (!videoOffered || typeof WebSocket !== 'function') return false;
+    if (name === 'direct') return menuSocket && typeof createImageBitmap === 'function';
+    // Tizen advertises MediaSource but can stall indefinitely after displaying one
+    // frame of a sparse stream. Use individual images even on fallback.
+    if (name === 'mse' && !videoForced) return false;
     try {
       if (name === 'webcodecs') return typeof VideoDecoder === 'function' && typeof EncodedVideoChunk === 'function';
       return typeof MediaSource === 'function' && MediaSource.isTypeSupported('video/mp4; codecs="avc1.42c028"');
@@ -138,7 +143,7 @@
     epoch = -1; needKey = true; pending = []; shownOnSocket = 0; lastMessageAt = Date.now();
     try {
       socket = new WebSocket((place.protocol === 'https:' ? 'wss://' : 'ws://') + place.host + '/tv-api/youtube/ws?ticket=' +
-        encodeURIComponent(ticket) + '&format=' + (path === 'webcodecs' ? 'avc' : 'fmp4'));
+        encodeURIComponent(ticket) + '&format=' + (path === 'direct' ? 'jpeg' : path === 'webcodecs' ? 'avc' : 'fmp4'));
       socket.binaryType = 'arraybuffer';
     } catch (error) { failPath('socket'); return; }
     sock = socket;
@@ -146,14 +151,18 @@
     socket.onmessage = function (event) {
       if (sock !== socket || mine !== serial) return;
       lastMessageAt = Date.now();
-      try { if (typeof event.data === 'string') onText(mine, event.data); else onBinary(mine, event.data); }
+      try {
+        if (typeof event.data === 'string') onText(mine, event.data);
+        else if (path === 'direct') drawMenu(socket, mine, event.data);
+        else onBinary(mine, event.data);
+      }
       catch (error) { decoderFailed(mine, (error && error.name) || 'error'); }
     };
     socket.onclose = socket.onerror = function () {
       if (sock !== socket) return;
       sock = null; sockOpen = false;
       if (mine !== serial || !active) return;
-      if (state === 'live' && !retried[path]) { retried[path] = 1; closeDecoder(); closeMedia(); openSocket(mine); return; }   // once per visit: the PC may have restarted
+      if (state === 'live' && !retried[path]) { retried[path] = 1; clearTimeout(drawTimer); closeDecoder(); closeMedia(); openSocket(mine); return; }   // once per visit: the PC may have restarted
       failPath('socket');
     };
     clearTimeout(videoFirstTimer);
@@ -161,9 +170,31 @@
     clearInterval(heartbeatTimer);
     heartbeatTimer = setInterval(function () {
       if (sock !== socket) return;
-      if (Date.now() - lastMessageAt > VIDEO_SILENT_MS) { failPath('silent'); return; }
+      if (Date.now() - lastMessageAt > (path === 'direct' ? 3200 : VIDEO_SILENT_MS)) { failPath('silent'); return; }
       if (sockOpen) wsSend({ t: 'hb', n: Date.now() % 1000000 });
-    }, HEARTBEAT_MS);
+    }, path === 'direct' ? 1000 : HEARTBEAT_MS);
+  }
+  function drawMenu(socket, mine, buffer) {
+    var at = Date.now(), view = new DataView(buffer);
+    if (buffer.byteLength <= 8 || view.getUint8(0) !== 2) { failPath('menu frame', 1); return; }
+    var n = view.getUint32(4);
+    function failed() { if (socket === sock && mine === serial) failPath('menu decode', 1); }
+    clearTimeout(drawTimer);
+    drawTimer = setTimeout(failed, 1200);
+    createImageBitmap(new Blob([new Uint8Array(buffer, 8)], { type: 'image/jpeg' })).then(function (bitmap) {
+      try {
+        if (socket !== sock || mine !== serial) return;
+        var canvas = $('youtube-canvas');
+        if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
+        if (canvas.height !== bitmap.height) canvas.height = bitmap.height;
+        canvas.getContext('2d').drawImage(bitmap, 0, 0);
+        $('youtube-screen').hidden = true;
+        canvas.hidden = false;
+        clearTimeout(drawTimer);
+        pictureShown(mine, { n: n, bytes: buffer.byteLength - 8, at: at });
+        if (socket === sock && !wsSend({ t: 'shown', n: n })) failPath('socket');
+      } finally { bitmap.close(); }
+    }).catch(failed);
   }
   function onText(mine, text) {
     var message = JSON.parse(text);
@@ -295,6 +326,7 @@
   }
   function decoderFailed(mine, what) {
     if (mine !== serial || path === 'jpeg' || !active) return;
+    if (path === 'direct') { failPath('menu decode', 1); return; }
     decodeErrors += 1;
     closeDecoder(); closeMedia();
     if (decodeErrors >= 2) failPath('decoder: ' + what, 1); else requestReset(what);
@@ -317,6 +349,7 @@
   }
   function stopVideo() {
     var socket = sock;
+    clearTimeout(drawTimer);
     clearTimeout(videoFirstTimer); clearInterval(heartbeatTimer);
     sock = null; sockOpen = false; epoch = -1; pending = [];
     if (socket) { try { socket.close(); } catch (ignore) {} }
@@ -361,6 +394,7 @@
 
   function setState(next, text) {
     state = next;
+    $('youtube-status').classList.toggle('menu-hint', next === 'live' && !notice);
     $('youtube-status').textContent = text || '';
     $('youtube-status').hidden = !text;
   }
@@ -400,12 +434,13 @@
     ticket = '';
     stopPicture();
     setState('connecting', 'Starting YouTube on your PC…');
-    call('youtube/open', {}, 70000).then(function (result) {
+    call('youtube/open', {}, 15000).then(function (result) {
       if (mine !== serial || !active) return;
       ticket = result.screen_ticket || '';
       pullOk = result.frame_pull === true && typeof fetch === 'function' && typeof URL === 'function' && typeof URL.createObjectURL === 'function';
       seenSeq = Math.max(seenSeq, result.play_seq || 0);         // a selection made before this view opened is not a new pick
       videoOffered = result.video === true; videoForced = result.video_forced === true;
+      menuSocket = result.menu_socket === true;
       path = choosePath();                                       // F20: video through the TV's decoder when it can, else the pictures
       startPath(mine, '');
     }).catch(function (error) {
@@ -437,6 +472,7 @@
   function pullPicture(mine) {
     if (mine !== serial || !active) return;
     var controller = typeof AbortController === 'function' ? new AbortController() : null, headersAt = 0, requestAt = Date.now();
+    var timeout = setTimeout(function () { if (controller) controller.abort(); }, 4000);
     pullAbort = controller;
     var path = '/tv-api/youtube/frame?ticket=' + encodeURIComponent(ticket) + '&after=' + lastCounter + (lastMs > 0 ? '&ms=' + Math.round(lastMs) : '');
     lastMs = 0;
@@ -448,11 +484,13 @@
       if (!response.ok) throw new Error('picture ' + response.status);
       return response.blob();
     }).then(function (blob) {
+      clearTimeout(timeout);
       if (mine !== serial || !active) return;
       pullFailures = 0;
       if (blob && blob.size) showPulled(mine, blob, requestAt, headersAt, Date.now());
-      pullPicture(mine);                                           // the next picture is asked for as soon as this one has arrived
+      else pullPicture(mine);                                     // don't replace the image until it finishes decoding
     }).catch(function () {
+      clearTimeout(timeout);
       if (mine !== serial || !active) return;
       pullFailures += 1;
       if (pullFailures >= 4) { clearTimeout(firstFrameTimer); setState('error', 'The YouTube picture stopped. Press OK to retry, or Back to return.'); return; }
@@ -462,14 +500,22 @@
   function showPulled(mine, blob, requestAt, headersAt, blobAt) {
     var image = $('youtube-screen'), url = URL.createObjectURL(blob), previous = pullUrl;
     pullUrl = url;
+    clearTimeout(drawTimer);
+    drawTimer = setTimeout(function () {
+      if (mine !== serial || !active || pullUrl !== url) return;
+      image.onload = image.onerror = null;
+      setState('error', 'YouTube picture stalled. Press OK to retry, or Back to return.');
+    }, 2000);
     image.onload = function () {
       if (mine !== serial) return;
+      clearTimeout(drawTimer);
       var shownAt = Date.now();
       lastMs = shownAt - headersAt;                                // download + decode of this picture, reported with the next request
       firstPicture(mine);
       notePicture(blob.size, requestAt, headersAt, blobAt, shownAt);
+      pullPicture(mine);
     };
-    image.onerror = function () { lastMs = 0; };
+    image.onerror = function () { clearTimeout(drawTimer); lastMs = 0; if (mine === serial && active) pullPicture(mine); };
     image.src = url;
     if (previous) setTimeout(function () { try { URL.revokeObjectURL(previous); } catch (ignore) {} }, 1000);
   }

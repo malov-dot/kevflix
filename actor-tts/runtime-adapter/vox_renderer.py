@@ -192,14 +192,15 @@ class VoxActorRenderer:
         # Approved first-dub engine only, by CONTENT (the manifest's paths are machine-specific): the model hash and the
         # exact native artifact set. ActorVoice re-hashes every file at load.
         artifacts = {a.get('file'): a.get('sha256') for a in data.get('artifacts') or [] if isinstance(a, dict)}
-        if model != approved.MODEL_SHA256 or artifacts != approved.RUNTIME_ARTIFACTS_SHA256:
+        if model not in approved.MODEL_DIGESTS or artifacts != approved.RUNTIME_ARTIFACTS_SHA256:
             raise ActorUnavailable('model_unverified', 'actor runtime manifest is not the approved Q4_K first-dub runtime')
         if data.get('quantization') != approved.QUANTIZATION:
             raise ActorUnavailable('model_unverified', 'actor runtime quantization is not %s' % approved.QUANTIZATION)
         return data, model, manifest_sha
 
     def _verify_model(self, transport, manifest):
-        if self._verified:
+        model = manifest['modelSha256']
+        if self._verified == model:
             return
         try:
             health = transport.health()
@@ -217,15 +218,18 @@ class VoxActorRenderer:
             raise wrap_fault(error, fault_code='vox_health_failed', detail='engine health failed: %s' % error) from error
         if not isinstance(health, dict) or health.get('engine') != ENGINE:
             raise ActorUnavailable('server_unavailable', 'engine health not available')
-        if health.get('expected_model_sha256') != approved.MODEL_SHA256:
+        if model == approved.E1_SHA256 and (health.get('shared_sem_worker_used') is not True
+                                             or health.get('model_sha256') != model):
+            raise ActorUnavailable('model_unverified', 'E1 requires the resident Cadence worker')
+        if model not in approved.MODEL_DIGESTS or health.get('expected_model_sha256') != model:
             raise ActorUnavailable('model_unverified', 'engine host is not configured for the approved actor model')
         if Path(str(health.get('manifest', ''))).resolve() != self.manifest_path.resolve():
             raise ActorUnavailable('model_unverified', 'engine host manifest does not match actor_runtime_manifest')
-        if health.get('model_sha256') not in (None, approved.MODEL_SHA256):
+        if health.get('model_sha256') not in (None, model):
             raise ActorUnavailable('model_unverified', 'engine reports a different model')
         if float(health.get('capacity_seconds', -1)) != self.capacity_seconds:
             raise ActorUnavailable('model_unverified', 'engine reference capacity differs from actor_reference_seconds')
-        self._verified = True
+        self._verified = model
 
     # -- references -----------------------------------------------------------
     def _load_reference(self, voice, reference_only):
@@ -350,6 +354,8 @@ class VoxActorRenderer:
         manifest, model, manifest_sha = self._manifest()
         identity = [text, voice, model, manifest_sha, CACHE_TAG, seed, reference_only, context_key,
                     approved.SETTINGS, self.capacity_seconds]
+        if model == approved.E1_SHA256:
+            identity.append('cadence-local-v1')
         key = hashlib.sha256(json.dumps(identity, sort_keys=True, default=str).encode()).hexdigest()
         folder = Path(directory)
         folder.mkdir(parents=True, exist_ok=True)
@@ -380,9 +386,15 @@ class VoxActorRenderer:
         admitted_sha = voice['reference_sha256'].lower()
         request = {'text': spoken, 'reference': str(Path(voice['reference']).resolve()), 'reference_text': ref_text,
                    'reference_sha256': admitted_sha, 'seed': int(seed), 'output': str(part)}
+        shared = model == approved.E1_SHA256
+        if shared:
+            request['reference_bytes'] = _ref_bytes
         started = time.perf_counter()
         try:
             response = self._synthesize(transport, request, stop, meta)
+            if shared and (response.get('shared_sem_worker_used') is not True
+                           or (response.get('receipt') or {}).get('model_sha256') != model):
+                raise ActorUnavailable('model_unverified', 'Shared Cadence did not attest this take')
             if stop():
                 raise ActorCancelled('render cancelled; late PCM dropped')
             seconds = self._validate_take(part, response)
@@ -418,11 +430,13 @@ class VoxActorRenderer:
             'wall_seconds': round(time.perf_counter() - started, 6),
             'quantization': child.get('quantization'), 'cloning_mode': child.get('cloning_mode'),
             'real_time_factor': child.get('real_time_factor'), 'speed': 1.0,
-            'settings': dict(approved.SETTINGS), 'native_fixed': dict(approved.NATIVE_FIXED),
-            'encoder_capacity_seconds': self.capacity_seconds,
-            'engine_process': {'kind': 'movie-vox-child', 'instance': response.get('instance'),
+            'settings': dict(approved.SETTINGS, threads=child['threads']) if shared else dict(approved.SETTINGS),
+            'native_fixed': dict(approved.NATIVE_FIXED, prompt_cache_slots=child['prompt_cache_slots'])
+                            if shared else dict(approved.NATIVE_FIXED),
+            'encoder_capacity_seconds': child['encoder_samples'] / 16000 if shared else self.capacity_seconds,
+            'engine_process': {'kind': 'shared-cadence' if shared else 'movie-vox-child', 'instance': response.get('instance'),
                                'pid': response.get('pid'), 'generation': response.get('generation'),
-                               'shared_sem_worker_used': False, 'backend': approved.SETTINGS['backend'],
+                               'shared_sem_worker_used': shared, 'backend': approved.SETTINGS['backend'],
                                'device': approved.SETTINGS['device']},
             'scheduling': {**meta, 'engine_job': True, **dict(response.get('scheduling') or {})},
             'approved_reference': approved.reference_label(voice['reference_sha256']),

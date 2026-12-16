@@ -115,6 +115,12 @@ def _host_options(config):
                                'actor_runtime_manifest (the Vox runtime manifest on this machine) is not configured',
                                fault_code='vox_manifest_missing')
     manifest = Path(cfg['actor_runtime_manifest']).resolve()
+    runtime = json.loads(manifest.read_text(encoding='utf-8-sig'))
+    digest = runtime.get('modelSha256')
+    if digest not in approved.MODEL_DIGESTS:
+        raise ActorUnavailable('model_unverified', 'unrecognized Vox checkpoint')
+    if (digest == approved.E1_SHA256) != (runtime.get('transport') == 'cadence-local-v1'):
+        raise ActorUnavailable('model_unverified', 'E1 must use the shared Cadence transport')
     configure_roots(cfg, vox)
     cache = cfg.get('cache_dir')
     log_dir = vox.get('log_dir') or (str(Path(cache) / 'vox-movie-engine') if cache else None)
@@ -127,8 +133,11 @@ def _host_options(config):
               'hold_file': cfg.get('resource_hold_file') or None,
               'process_names': sorted(cfg.get('resource_process_names') or []),
               'require_process_absence': bool(cfg.get('resource_require_process_absence', False))}
+    if digest == approved.E1_SHA256:
+        # A single E1 channel can never admit a second engine.
+        vox['max_instances'] = 1
     # Machine locations from config: the Vox engine interpreter (actor_beta.vox.python, else the relay 'python').
-    return {'manifest': str(manifest), 'relay_root': _relay_root(cfg),
+    return {'manifest': str(manifest), 'expected_model_sha256': digest, 'relay_root': _relay_root(cfg),
             'python': vox.get('python') or cfg.get('python') or sys.executable,
             'budget': budget, 'capacity_seconds': float(cfg['actor_reference_seconds']),
             'reserve_mib': int(cfg['actor_reserve_gpu_mib']), 'required_mib': int(cfg['actor_required_gpu_mib']),

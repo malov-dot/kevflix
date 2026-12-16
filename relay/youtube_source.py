@@ -1,20 +1,8 @@
-"""YouTube hand-off source (stage 3): resolve and download ONE picked YouTube video with yt-dlp so KevFLIX's own player (and its dubbing /
-upscaling pipeline) can play it like any film. Stdlib only; the heavy work runs in a yt-dlp subprocess of the project interpreter.
+"""Resolve one public YouTube selection with yt-dlp. Only the 11-character video ID
+comes from the TV. Existing complete cached videos remain playable.
 
-Rules enforced here and asserted by tests/engine/test_youtube_source.py:
-  * only the 11-character video id is ever used; the TV never supplies a URL, and the id is never passed through a shell;
-  * metadata first (title, length, language, live flag); live streams and videos longer than youtube.max_minutes are refused with a
-    message the TV shows; public videos only (no cookies, no sign-in: a sign-in wall is reported as such);
-  * ONE download at a time, cancellable (the whole process tree is stopped), progress parsed from yt-dlp's own output;
-  * a stable folder per video id (media_dir/<id>/<id>.mkv + meta.json) so a repeat play is instant and the dubbing cache (keyed by the
-    source file) is reused; a size-capped cache (youtube.max_cache_gb) deletes the least recently used folders first.
-
-Fast start (relay/youtube_stream.py does the work): an ordinary video is NOT downloaded before it plays. yt-dlp only resolves the direct
-stream addresses; one hidden `ffmpeg -c copy` then remuxes them into the same media_dir/<id>/<id>.mkv while the playback session already
-reads from it (job state "streaming", `readable` seconds growing). When ffmpeg finishes the file is the normal cached one (meta.json
-complete) and the job is "ready". A live stream is not downloaded at all: the job only resolves it (state "live") and relay/tv.py
-starts a per-session live relay. A video that will be dubbed (foreign or unknown language) is still downloaded completely first, because
-dubbing needs the whole file; so is any video the progressive path cannot read (then the original yt-dlp download runs).
+YouTube VOD is resolved to seekable range inputs. No whole-file download or remux is
+started by a pick. A TV session owns the range proxy and stops it on exit.
 """
 from __future__ import annotations
 
@@ -46,8 +34,8 @@ SIGN_IN = ("YouTube needs a sign-in to play this video. KevFLIX does not sign in
 # a youtube.<key> in relay-config.json overrides them; relay/config.py validates the ranges of the ones that are present.
 CAPTION_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,15}")
 STREAM_DEFAULTS = {
-    "stream": True,                  # an ordinary (not-to-be-dubbed) video plays while it downloads
-    "stream_foreign": False,         # True: videos that default to dubbing (foreign or unknown language) stream too (dubbing then waits for the file)
+    "stream": True,                  # legacy cached-file profile only
+    "stream_foreign": False,         # new selections always use ranges, regardless of language
     "stream_segment_seconds": 4,     # playback segment length of a streaming YouTube session (library films keep segment_seconds)
     "stream_start_seconds": 6.0,     # lead the TV is asked to buffer before it starts
     "stream_ahead_seconds": 48.0,    # how far past the playhead segments are prepared
@@ -102,7 +90,7 @@ def explain(text):
         return "Node.js was not found; yt-dlp needs it to read YouTube (install Node.js or set youtube.node_path)."
     if any(word in blob for word in ("video unavailable", "is unavailable", "not available", "has been removed", "does not exist")):
         return "YouTube says this video is not available."
-    last = lines[-1] if lines else "no details"
+    last = re.sub(r'https?://\S+', '[media URL]', lines[-1]) if lines else "no details"
     return "YouTube could not provide this video: " + last[:160]
 
 
@@ -200,6 +188,8 @@ def stream_inputs(info):
         except (TypeError, ValueError):
             pass
         inputs.append({"url": url, "headers": _clean_headers(fmt.get("http_headers") or info.get("http_headers")),
+                       "format": (fmt.get("format_id"), fmt.get("language"), fmt.get("vcodec"), fmt.get("acodec"),
+                                  parse_qs(parts.query).get("lmt", [""])[0]),
                        "length": length or None, "kind": "muxed" if video and audio else "video" if video else "audio"})
         kinds.append((video, audio))
     if len(inputs) == 1 and kinds[0] == (True, True):
@@ -248,8 +238,73 @@ class _Job:
                 "live": self.state == "live", "formats": list(meta.get("formats") or []), "timing": dict(self.timing)}
 
 
+class _RangeRenewal:
+    """One short metadata lookup shared by simultaneous audio and video failures."""
+
+    def __init__(self, source, job):
+        self.source, self.video_id, self.selection = source, job.id, job
+        self.current = {item["kind"]: item for item in job.inputs}
+        self.lock = threading.Lock()
+        self.closed = False
+        self.pending = None
+        self.retry_at = 0.0
+        self.last_success = None
+
+    def close(self):
+        with self.source._lock:
+            self.closed = True
+            pending = self.pending
+            if pending:
+                pending.cancelled = True
+        if pending and pending.proc is not None and pending.proc.poll() is None:
+            _kill_tree(pending.proc)
+
+    def refresh(self, kind, previous):
+        with self.lock:
+            if self.closed:
+                raise OSError("Playback stopped")
+            if previous is not self.current[kind]:
+                return self.current[kind]
+            if time.monotonic() < self.retry_at:
+                raise OSError("YouTube stream address unavailable")
+            with self.source._lock:
+                if self.closed:
+                    raise OSError("Playback stopped")
+                self.pending = job = _Job(self.video_id)
+            try:
+                self.source._metadata(job, timeout=10)
+                fresh = {item["kind"]: item for item in job.inputs or []}
+                # A byte offset is only meaningful within the exact same representation.
+                if fresh.keys() != self.current.keys() or any(
+                        not old.get("length") or old["length"] != fresh[key]["length"]
+                        or old.get("format") != fresh[key].get("format")
+                        for key, old in self.current.items()):
+                    raise SourceError("The selected tracks changed")
+                with self.source._lock:
+                    if self.closed:
+                        raise SourceError("Playback stopped")
+                    self.current = fresh
+                    cached = self.source._job
+                    if cached is self.selection and cached.state == "range":
+                        cached.inputs = job.inputs
+                        cached.live_at = time.monotonic()
+                now = time.monotonic()
+                # Allow one more lookup if a newly resolved address also fails.
+                # All simultaneous readers share this budget.
+                if self.last_success is not None and now - self.last_success < 12:
+                    self.retry_at = now + 12
+                self.last_success = now
+                return fresh[kind]
+            except Exception:
+                self.retry_at = time.monotonic() + 12
+                raise OSError("YouTube could not renew the selected streams") from None
+            finally:
+                with self.source._lock:
+                    self.pending = None
+
+
 class YouTubeSource:
-    """Downloads picked videos. `prefix` replaces the yt-dlp command (tests use a fake script); `in_use()` returns the ids whose files a
+    """Resolves picked videos. `prefix` replaces the yt-dlp command (tests use a fake script); `in_use()` returns the ids whose files a
     playback session still reads (never evicted)."""
 
     def __init__(self, settings, python="", ffmpeg="", prefix=None, in_use=None, env=None, notify=None, streamer=None):
@@ -271,9 +326,8 @@ class YouTubeSource:
 
     # ---- public API --------------------------------------------------------------------------------------------
     def ensure(self, video_id):
-        """Idempotent and non-blocking. Returns the view dict: state ready (path set, complete file) | streaming (path set, `readable`
-        seconds of the growing file) | live (a live stream was resolved; nothing is downloaded) | checking | downloading | error (error
-        set). An error is reported once; asking again for the same video starts a new attempt."""
+        """Return checking, range, cached ready, live or error without waiting.
+        Report an error once and retry on a subsequent selection."""
         video_id = clean_id(video_id)
         busy = set(self.in_use())                            # asked before the lock: the player's lock is never taken inside this one
         with self._lock:
@@ -285,8 +339,10 @@ class YouTubeSource:
                 if job.id == video_id:
                     return job.view()
                 if job.id in busy:
-                    raise SourceError("Another YouTube video is still downloading")
+                    raise SourceError("Another YouTube selection is still opening")
                 self.cancel()                                # nobody plays that video any more: the new pick wins
+            if job and job.id == video_id and job.state == "range" and time.monotonic() - job.live_at < 120:
+                return job.view()
             if job and job.id == video_id and job.state == "live" and time.time() - job.live_at < 120:
                 return job.view()                            # just resolved: the caller opens the live relay from it
             if job and job.id == video_id and job.state == "error" and not job.reported:
@@ -296,11 +352,19 @@ class YouTubeSource:
             threading.Thread(target=self._run, args=(job,), daemon=True, name="youtube-source").start()
             return job.view()
 
-    def cancel(self):
-        """Stop the running download (its whole process tree). True when one was running."""
+    def range_inputs(self, video_id):
         with self._lock:
             job = self._job
-            if not job or not job.running:
+            if job and job.id == video_id and job.state == "range" and not job.cancelled:
+                renewal = _RangeRenewal(self, job)
+                return [dict(item, renewal=renewal) for item in job.inputs]
+        raise SourceError("The YouTube selection expired. Please open the video again.")
+
+    def cancel(self, video_id=None):
+        """Take a snapshot of the matching resolver under the lock before killing it."""
+        with self._lock:
+            job = self._job
+            if not job or not job.running or (video_id is not None and job.id != video_id):
                 return False
             job.cancelled = True
             proc, streamer = job.proc, job.streamer
@@ -312,11 +376,7 @@ class YouTubeSource:
 
     def cancel_video(self, video_id):
         """cancel(), but only when the running job is for `video_id` (a playback session of that video ended)."""
-        with self._lock:
-            job = self._job
-            if not job or not job.running or job.id != video_id:
-                return False
-        return self.cancel()
+        return self.cancel(video_id)
 
     def progress(self, video_id):
         """{readable, complete, error, running} for the file a playback session of `video_id` reads while it is being written.
@@ -447,7 +507,8 @@ class YouTubeSource:
         return args
 
     def _spawn(self, job, command, stderr):
-        kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE, "stderr": stderr, "text": True, "encoding": "utf-8",
+        kwargs = {"stdin": subprocess.PIPE if "--load-info-json" in command else subprocess.DEVNULL,
+                  "stdout": subprocess.PIPE, "stderr": stderr, "text": True, "encoding": "utf-8",
                   "errors": "replace", "env": {**os.environ, "PYTHONIOENCODING": "utf-8", "PYTHONUTF8": "1", **(self.env or {})}}
         if os.name == "nt":
             kwargs["creationflags"] = CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
@@ -461,81 +522,37 @@ class YouTubeSource:
         try:
             job.meta, info = self._metadata(job)
             job.timing["resolve_s"] = round(time.monotonic() - job.t0, 2)
-            if job.state == "live":                                  # resolved only: relay/tv.py starts the live relay; nothing to download
+            if job.cancelled:
+                raise SourceError("Selection cancelled")
+            if job.state == "live":
                 return
-            path = self._stream(job) if job.mode == "stream" else None
-            if path is None:                                         # not streamable (dubbing, HLS-only, remux failed to start): download it all first
-                job.mode, job.readable = "full", 0.0
-                job.state, job.percent, job.text = "downloading", 0, "Downloading from YouTube… 0%"
-                path = self._download(job)
-            meta = dict(job.meta, complete=True, file=path.name, bytes=path.stat().st_size, at=time.time(), mode=job.mode)
-            (path.parent / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
-            job.meta, job.path = meta, str(path)
-            self.evict(keep={job.id})
-            job.state, job.percent, job.text = "ready", 100, "Ready"
-            job.timing["complete_s"] = round(time.monotonic() - job.t0, 2)
-            logging.info("YouTube %s %s: %s", job.mode, job.id, json.dumps(job.timing))
+            if not job.inputs:
+                raise SourceError("YouTube did not offer a seekable stream. No download was started.")
+            with self._lock:
+                if job.cancelled:
+                    raise SourceError("Selection cancelled")
+                job.mode, job.live_at = "range", time.monotonic()
+                job.state, job.text = "range", "Opening YouTube stream…"
             self.notify()
         except SourceError as error:
             self._fail(job, str(error))
         except Exception as error:                                # never leave the job running: the TV would wait forever
             logging.exception("YouTube source failed")
-            self._fail(job, "The YouTube download failed: " + (str(error) or error.__class__.__name__)[:160])
+            self._fail(job, "The YouTube stream could not open.")
 
     def _fail(self, job, message):
         with self._lock:
-            job.error = "Download cancelled" if job.cancelled else message
+            job.error = "Selection cancelled" if job.cancelled else message
             job.state, job.text = "error", job.error
-        if job.mode == "stream" and job.state == "error":
-            shutil.rmtree(self.media_dir / job.id, ignore_errors=True)      # an unfinished growing file is never reused
         self.notify()
 
-    def _stream(self, job):
-        """Remux the resolved streams into media_dir/<id>/<id>.mkv while the session plays from it. Returns the finished file's path;
-        None when ffmpeg could not start reading at all (the caller falls back to the full download)."""
-        folder = self.media_dir / job.id
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / "meta.json").unlink(missing_ok=True)
-        self._done.pop(job.id, None)
-        out = folder / (job.id + ".mkv")
-        streamer = self.streamer(self.ffmpeg or "ffmpeg", job.inputs, out, notify=self.notify)
-        with self._lock:
-            if job.cancelled:
-                raise SourceError("Download cancelled")
-            job.streamer = streamer
-            job.path = str(out)
-            streamer.start()
-        job.state, job.text = "streaming", "Starting the video…"
-        duration = float(job.meta.get("duration") or 0)
-        while not streamer.done.wait(0.1):
-            job.readable = streamer.readable
-            if job.readable >= 4.5 and "first_readable_s" not in job.timing:
-                job.timing["first_readable_s"] = round(time.monotonic() - job.t0, 2)
-            job.percent = max(job.percent, min(99, int(100 * streamer.readable / duration))) if duration else job.percent
-            if job.cancelled:
-                streamer.stop()
-                break
-        job.readable = streamer.readable
-        if job.cancelled:
-            raise SourceError("Download cancelled")
-        if streamer.complete:
-            if not out.is_file() or out.stat().st_size <= 0:
-                raise SourceError("The download finished but no video file was found")
-            return out
-        if streamer.readable < 1.0:
-            logging.warning("YouTube progressive remux did not start (%s); downloading the video completely instead", streamer.failed)
-            job.streamer, job.path = None, ""
-            shutil.rmtree(folder, ignore_errors=True)
-            return None
-        raise SourceError("The YouTube download stopped: " + (streamer.failed or "connection lost"))
-
-    def _metadata(self, job):
+    def _metadata(self, job, timeout=180):
         url = "https://www.youtube.com/watch?v=" + job.id
-        # fast start off: the original selector, byte for byte (it resolves a live stream's HLS formats too)
+        # Resolve only. The selector can also return live HLS inputs.
         proc = self._spawn(job, self.prefix + self._common() + [
-            "--dump-json", "-f", self._format_stream() if self.opt("stream") else self._format(), "--", url], subprocess.PIPE)
+            "--skip-download", "--dump-json", "-f", self._format_stream(), "--", url], subprocess.PIPE)
         try:
-            out, err = proc.communicate(timeout=180)
+            out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             _kill_tree(proc)
             raise SourceError("YouTube did not answer in time")
@@ -582,9 +599,9 @@ class YouTubeSource:
         meta = {"id": job.id, "title": title, "duration": duration, "language": str(language or "")[:16], "uploader": uploader,
                 "channel": channel, "captions": caption_list(info),
                 "streams": max(1, len(info.get("requested_formats") or [])), "formats": stream_formats(info)}
-        inputs = stream_inputs(info) if self.opt("stream") else None
-        if inputs and (self.opt("stream_foreign") or not dub_default(meta["language"])):
-            job.mode, job.inputs = "stream", inputs
+        inputs = stream_inputs(info)
+        if inputs:
+            job.inputs = inputs
         return meta, info
 
     def _live_inputs(self, info):
@@ -599,13 +616,31 @@ class YouTubeSource:
                            "kind": "video" if str(fmt.get("vcodec") or "none") != "none" else "audio"})
         return inputs or None
 
-    def _download(self, job):
+    def _download(self, job, info=None):
         folder = self.media_dir / job.id
         folder.mkdir(parents=True, exist_ok=True)
+        # Reuse yt-dlp's own extraction, including available formats. It can resolve
+        # the canonical watch URL again if a media URL expires. Never write signed
+        # format URLs to the job metadata, a temporary file or the command line.
+        url = "https://www.youtube.com/watch?v=" + job.id
+        reuse = (isinstance(info, dict) and info.get("id") == job.id
+                 and info.get("extractor_key") == "Youtube" and info.get("formats")
+                 and info.get("_type", "video") == "video" and not info.get("is_live"))
+        payload = json.dumps(dict(info, webpage_url=url), ensure_ascii=True) if reuse else None
         command = self.prefix + self._common() + [
             "-f", self._format(), "--merge-output-format", "mkv", "--newline", "--no-mtime", "--progress-template", PROGRESS_TEMPLATE,
-            "-o", str(folder / (job.id + ".%(ext)s")), "--", "https://www.youtube.com/watch?v=" + job.id]
+            "-o", str(folder / (job.id + ".%(ext)s"))]
+        command += ["--load-info-json", "-"] if payload else ["--", url]
         proc = self._spawn(job, command, subprocess.STDOUT)
+        if payload:
+            try:
+                with proc.stdin:
+                    proc.stdin.write(payload)
+            except OSError:
+                # A cancelled or failed child may close stdin early. Drain the
+                # existing progress channel and use its exit status below.
+                pass
+            job.timing["reused_resolve"] = True
         finished, streams, tail = 0, max(1, int(job.meta.get("streams", 1))), []
         for line in iter(proc.stdout.readline, ""):
             parsed = parse_progress(line)

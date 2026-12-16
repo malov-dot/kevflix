@@ -26,7 +26,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument('--model-source')
     parser.add_argument('--runtime-source')
-    parser.add_argument('--reference-in-place', action='store_true')
+    parser.add_argument('--reference-in-place', action='store_true',
+                        help='Verify files in place. E1 uses only the resident shared Cadence worker.')
     args = parser.parse_args(argv)
     try:
         from relay.settings import preserve_private_acl
