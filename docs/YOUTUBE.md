@@ -66,8 +66,15 @@ plus the scheduler interval. Range sessions cannot be queued for background comp
 
 ## Startup and language
 
-* English audio starts in original mode. Foreign or unidentified audio defaults to English
-  dubbing. A viewer can switch audio during playback. Captions are separate from translation.
+* On-demand video starts with **English dub · Auto**. KevFLIX checks spoken dialogue
+  even when YouTube labels the video English. English lines keep the original voice.
+  Captions are separate. This check can add startup time for English videos.
+* The playback bar appears at the start. Press Up or OK to bring it back. Move right
+  once from Play to change dubbing with OK. Press Down for the timeline.
+  Back closes a submenu first, then returns directly to YouTube from playback.
+* If a resource hold prevents dubbing, playback shows the reason. Leave
+  automatic retry on, select **Retry dub** to check again, or choose **Original audio**
+  for this video. With the shared E1 service installed, dubbing also works with Sem closed.
 * Original mode prepares short segments. The defaults require six seconds of contiguous
   playable media, normally two four-second segments.
 * The actor pipeline prepares the current window and up to two more. At the beginning
@@ -78,8 +85,8 @@ plus the scheduler interval. Range sessions cannot be queued for background comp
   while the dub is being prepared. All channels of mono, stereo and 5.1 must pass.
   If a window is clear, its original soundtrack can play. Partial audio, uncertain
   speech or an unavailable detector disables this shortcut. The first potential speech
-  window waits for the dub when processing is running. The existing resource-hold fallback
-  can still use original audio when dubbing cannot run.
+  window waits for the dub even during a resource hold. Later windows can temporarily
+  use original audio if processing falls behind.
 * Actual live broadcasts use a sliding HLS playlist with original audio. Live broadcasts
   cannot be dubbed or sought. Upcoming and still-processing broadcasts report their state.
   Sign-in-only content is unsupported.

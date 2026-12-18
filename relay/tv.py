@@ -878,6 +878,13 @@ class TVService:
         if action == "stop":
             self.stop(ident)
             return {"stopped": True}
+        if action == "retry_dub":
+            # Requeue this session's deferred work only. The worker still has
+            # to pass normal admission and obtain the same voice and GPU leases.
+            job_id = value.get("job_id")
+            if not value.get("yt_range") or not value.get("dub") or not job_id:
+                raise ValueError("No on-demand YouTube dub is active")
+            return {"retried": bool(self.store.retry_resources(delay=3, job_id=job_id))}
         if action == "watch":
             value["watch"] = bool(enabled)
         elif action == "watch_mode":
@@ -989,6 +996,8 @@ class TVService:
                     value["compatibility"] = bool(enabled)
                 if action in ("dub", "audio"):
                     value["dub"] = bool(enabled) if action == "dub" else value["dub"]
+                    if value.get("yt_range"):
+                        value["dub_blocked"] = None
                     value["job_id"] = job["id"] if job else None
                     value["job_revision"] = job["payload"].get("revision", 1) if job else None
                     # Production-rate samples (producer_policy.production_samples) ignore completions older than this.
@@ -1528,7 +1537,12 @@ class TVService:
                 ahead = value.get("_mux_ahead")
                 played_original = sorted(ahead["original"]) if ahead and ahead["generation"] == value["generation"] else []
                 blocked = value.get("dub_blocked") if value["job_id"] else None
-                result.update(original_fallback=_producer._flag(self._tv_cfg(), "original_when_dub_late", True),
+                # A held opening cannot fall back to untranslated speech. Report
+                # the actual wait, and clear it when the worker starts producing.
+                waiting_open = value.get("yt_range") and value["dub"] and not ready
+                if waiting_open and blocked and (not job or job["state"] != "waiting_resources"):
+                    blocked = None
+                result.update(original_fallback=not waiting_open and _producer._flag(self._tv_cfg(), "original_when_dub_late", True),
                               original_fallback_segments=played_original,
                               original_audio_now=current in played_original,
                               dub_blocked={"code": blocked["code"], "since": blocked["since"]} if blocked else None,
@@ -2367,7 +2381,7 @@ class TVService:
             inflight = set(state["inflight"])
         quiet = first < state.get("quiet_windows", 0) and first not in ready and job["state"] not in KEEP_READY_STATES
         reason = "intro" if quiet else self._original_due(value, cfg, job, first, ready, position)
-        if (value.get("plex_window_seconds") and not quiet
+        if ((value.get("plex_window_seconds") or value.get("yt_range")) and not quiet
                 and first < max(value["start_index"], state.get("quiet_windows", 0)) + _producer.pieces_per_window(value)):
             # Resource pressure must not substitute untranslated speech for the
             # first dialogue. Only a checked quiet opening can use source audio.
@@ -2423,17 +2437,20 @@ class TVService:
         job does not make the TV's notice blink."""
         current = value.get("dub_blocked")
         if job["state"] != "waiting_resources":
-            if current is not None and now - current["seen"] > self.DUB_BLOCKED_GRACE:
+            if current is not None and ((value.get("yt_range") and "ready" in states.values())
+                                        or now - current["seen"] > self.DUB_BLOCKED_GRACE):
                 value["dub_blocked"] = None
             return
         if current is None:
             current = value["dub_blocked"] = {"code": "resource_wait", "since": now, "seen": now}
         current["seen"] = now
-        if current["code"] != "resource_wait":
+        if current["code"] != "resource_wait" and (
+                not value.get("yt_range") or now - current.get("checked", 0) < 3):
             return
         held = min((i for i, s in states.items() if s == "waiting_resources"), default=None)
         if held is None:
             return
+        current["checked"] = now
         chunk = self.store.chunk(value["job_id"], held) or {}
         found = _RESOURCE_CODE.search(str((chunk.get("payload") or {}).get("resource_wait") or ""))
         if found:

@@ -127,3 +127,32 @@
 #skin.sk-lite.sk-plex .sk-menu{border-left:2px solid #333}
 #skin.sk-lite.sk-youtube .sk-menu,#skin.sk-lite.sk-youtube .sk-upnext{border:2px solid #3d3d3d}
 #skin.sk-lite .sk-name{text-shadow:none}
+
+/* Keep the foreground above the native video and buffering card. Some Tizen players
+   stop advancing CSS fades during native playback, even though keys still arrive. */
+#player.skin-youtube #skin{z-index:20;top:0;right:0;bottom:0;left:0}
+#skin.sk-youtube .sk-ui{transition:none;display:none}
+#skin.sk-youtube.sk-on .sk-ui{display:block;visibility:visible;opacity:1}
+#skin.sk-youtube .sk-hint{margin-top:14px;font-size:26px;white-space:pre-wrap;color:#eee}
+#skin.sk-youtube .sk-btn[aria-disabled]{width:auto;padding:0 28px;border-radius:44px;font-size:28px;font-weight:600;white-space:nowrap}
+#skin.sk-youtube .sk-btn[aria-disabled].focus{transform:none;outline:4px solid #fff;outline-offset:5px}
+#skin.sk-youtube .sk-btn[aria-pressed=true]:not(.focus){background:#064f46;color:#e0fff4}
+#skin.sk-youtube .sk-btn[aria-disabled=true]{opacity:.85}
+@media(max-width:1500px){
+ #skin.sk-youtube .sk-bottom{padding:140px 36px 20px}
+ #skin.sk-youtube .sk-row{gap:14px;margin:18px 0 46px}
+ #skin.sk-youtube .sk-btn{width:60px;height:60px}
+ #skin.sk-youtube .sk-btn[aria-disabled]{font-size:20px;padding:0 18px}
+ #skin.sk-youtube .sk-name{font-size:32px}
+ #skin.sk-youtube .sk-hint,#skin.sk-youtube .sk-channel{font-size:20px}
+}
+
+/* Replace the warm-up spinner only while the first dub is held. */
+#player.skin-youtube.sk-wait-dub #buffering{display:none}
+#player.sk-wait-dub #skin .sk-bottom{top:0;padding-top:0;display:flex;flex-direction:column;justify-content:center;background:#10141b}
+#player.sk-wait-dub #skin .sk-info{max-width:100%}
+#player.sk-wait-dub #skin .sk-hold-title{font-size:2.8vw;font-weight:700;margin-bottom:1vw}
+#player.sk-wait-dub #skin .sk-name{font-size:1.65vw;white-space:nowrap;display:block;text-overflow:ellipsis;color:#bac4d1}
+#player.sk-wait-dub #skin .sk-channel{display:none}
+#player.sk-wait-dub #skin .sk-hint{font-size:1.65vw;line-height:1.45;max-width:78vw;margin-top:1.5vw}
+#player.sk-wait-dub #skin .sk-notice{top:5vh;bottom:auto}

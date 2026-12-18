@@ -2,7 +2,7 @@
 
 A separate TV player for local movies, with PC-assisted English dubbing and optional upscaling.
 
-**Development version 0.4.85** · [Windows and TV installation](docs/INSTALL.md)
+**Development version 0.4.88** · [Windows and TV installation](docs/INSTALL.md)
 
 ### Playback changes
 
@@ -10,7 +10,7 @@ A separate TV player for local movies, with PC-assisted English dubbing and opti
 - [YouTube](docs/YOUTUBE.md) reads supported videos in bounded ranges so playback can begin before the whole video arrives.
 - The TV library loads posters as you browse. This release also improves Russian-to-English dialogue handling and adds [AV1 capability checks and optional shared E1 voice rendering](docs/AV1-AND-VOX.md).
 
-The Windows installation and CPU playback were checked locally. The timing checks used simulated dubbed audio. Live E1 dubbing and playback on a physical Samsung TV still need verification.
+Previous timing checks used simulated dubbed audio. The new E1 service and playback on a physical Samsung TV still need verification.
 
 KevFLIX keeps the original files intact and uses the PC for source decoding, audio processing, scaling and encoding. A NAS can supply the source files. The TV receives a local-network HLS stream and decodes that final stream for display. The standard Plex installation is not modified.
 
@@ -32,7 +32,7 @@ KevFLIX keeps the original files intact and uses the PC for source decoding, aud
 
 ### Windows PC
 
-Download **KevFLIX-Setup-0.4.85.exe** from [Releases](https://github.com/malov-dot/kevflix/releases). This unsigned development installer supplies the control panel and a private Python runtime. It starts in setup-only mode. Use PC settings to connect Plex, add folders, install video/dubbing components and generate the TV pairing code. Tools and models download separately; setup does not play media or run inference. See [installation](docs/INSTALL.md).
+Download **KevFLIX-Setup-0.4.88.exe** from [Releases](https://github.com/malov-dot/kevflix/releases). This unsigned development installer supplies the control panel and a private Python runtime. It starts in setup-only mode. Use PC settings to connect Plex, add folders, install video/dubbing components and generate the TV pairing code. Tools and models download separately; setup does not play media or run inference. See [installation](docs/INSTALL.md).
 
 ### TizenBrew GitHub module
 

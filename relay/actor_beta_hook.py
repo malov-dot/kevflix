@@ -273,6 +273,8 @@ def release_vox_engines(config, reason):
     keepers = list(getattr(module, '_KEEPERS', {}).values()) if module is not None else []
     for keeper in keepers:
         keeper.release(reason)
+    from .app_runtime import resident
+    resident.release()
     return len(keepers)
 
 
@@ -313,9 +315,12 @@ def movie_lease_guard_factory(config, module):
     if path and Path(path).is_file():
         data = json.loads(Path(path).read_text(encoding='utf-8-sig'))
         if data.get('transport') == 'cadence-local-v1':
-            options = module.adapter_module('factory').host_options(ConfigView(config))
-            # Only the IPC client can use this guard. Local GPU engines still need the v2 lease.
-            return functools.partial(CadenceRequestGuard, module, options)
+            from .app_runtime.keystone_lease import shared_required
+            lease = _lookup(config, 'gpu_lease') or {}
+            if lease.get('sem_mode') != 'keystone' or shared_required(lease.get('keystone_port', 8094)):
+                options = module.adapter_module('factory').host_options(ConfigView(config))
+                return functools.partial(CadenceRequestGuard, module, options)
+            # With Sem absent retain GPU admission for the movie. E1 still runs via IPC.
     source = movie_lease_source(config)
     if source is None:
         return functools.partial(module.MovieLeaseGuard, lease_source=None)

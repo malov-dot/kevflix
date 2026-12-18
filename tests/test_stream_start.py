@@ -63,9 +63,18 @@ class RangeSelection(unittest.TestCase):
             for lang in ("ru", "", "en"):
                 source, job = self.resolve(folder, lang)
                 self.assertEqual(job.state, "range")
-                self.assertEqual(job.view()["dub_default"], lang != "en")
+                self.assertTrue(job.view()["dub_default"])
                 self.assertEqual(len(source.range_inputs(job.id)), 2)
                 self.assertEqual(source.ensure(job.id)["state"], "range")
+
+    def test_live_never_requests_a_dub(self):
+        job = yt._Job("abcDEF12345")
+        job.state = "live"
+        job.meta = {"language": "ru"}
+        self.assertFalse(job.view()["dub_default"])
+        job.state = "checking"
+        job.meta["live"] = True
+        self.assertFalse(job.view()["dub_default"])
 
     def test_no_silent_download_on_unsupported_formats(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -233,6 +242,59 @@ class RangeSelection(unittest.TestCase):
             self.assertFalse(path.exists())
             with self.assertRaises(ValueError):
                 media.probe({}, owner, path)
+
+
+class HeldYouTubeDub(unittest.TestCase):
+    def test_first_speech_waits_even_when_offline_and_quiet_intro_can_start(self):
+        class Config(dict):
+            cache = Path.cwd()
+        service = TVService.__new__(TVService)
+        service.config = Config(lookahead_segments=2, tv={"min_free_disk_gib": 0})
+        service.lock = threading.RLock()
+        service.jobs = Mock()
+        service.store = Mock()
+        service.store.job.return_value = {"state": "waiting_resources"}
+        service.store.chunk.return_value = {"payload": {"resource_wait":
+            "lease_keystone_unreachable: Keystone unavailable on loopback"}}
+        service._check_opening = Mock()
+        service._start_encode = Mock(return_value=True)
+        service._ensure_premeasure = Mock()
+        service._encode_total = Mock(return_value=0)
+        value = dict(job_id="j", yt_range=True, dub=True, duration=150, segment_seconds=30,
+                     generation=1, start_index=0, position=0, segments={}, state="buffering")
+        with patch.object(policy, "produce"), patch.object(policy, "required_seconds", return_value=(60, 0)), \
+                patch.object(policy, "chunk_states", return_value=({0:"waiting_resources"}, None)), \
+                patch("relay.tv.shutil.disk_usage", return_value=SimpleNamespace(free=100*2**30)):
+            service._ahead_tick("s", value)
+            service._start_encode.assert_not_called()
+            self.assertEqual(value["dub_blocked"]["code"], "lease_keystone_unreachable")
+            service._ahead_state(value)["quiet_windows"] = 1
+            service._ahead_tick("s", value)
+            self.assertTrue(service._start_encode.call_args.kwargs["original"])
+            value["segments"][0] = "quiet"
+            service._ahead_tick("s", value)
+            self.assertEqual(service._start_encode.call_count, 1)
+
+    def test_retry_touches_only_the_current_held_job(self):
+        from relay.store import Store
+        with tempfile.TemporaryDirectory() as folder:
+            service = TVService.__new__(TVService)
+            service.store = Store(folder)
+            service.session = Mock(return_value=dict(yt_range=True, dub=True, job_id="j"))
+            with patch("relay.store.time.time", return_value=1):
+                for job in ("j", "other"):
+                    service.store.put_job(job, job, {})
+                    service.store.request_chunk(job, 0, {})
+                    service.store.update_chunk(job, 0, "waiting_resources")
+                    service.store.update_job(job, "waiting_resources")
+            self.assertTrue(service.control("s", "tv", "retry_dub")["retried"])
+            self.assertFalse(service.control("s", "tv", "retry_dub")["retried"])
+            self.assertEqual(service.store.job("j")["state"], "queued")
+            self.assertEqual(service.store.chunk("j", 0)["state"], "pending")
+            self.assertEqual(service.store.job("other")["state"], "waiting_resources")
+            service.session.return_value["dub"] = False
+            with self.assertRaises(ValueError):
+                service.control("s", "tv", "retry_dub")
 
 
 class Opening(unittest.TestCase):

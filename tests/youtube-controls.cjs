@@ -1,0 +1,119 @@
+// CPU-only regression. Run from project root with playwright-core and Chrome.
+// Load the actual TV bundle and intercept every request, including media.
+const assert = require('node:assert/strict');
+const path = require('node:path');
+const { chromium } = require('playwright-core');
+(async () => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_PATH || 'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    headless: true, args: ['--disable-gpu', '--disable-background-networking']
+  });
+  try {
+    const p = await browser.newPage({viewport:{width:1920,height:1080}});
+    const errors = [], changes = [];
+    let status, live = false;
+    p.on('pageerror', e => errors.push(e.message));
+    await p.addInitScript(() => {
+      localStorage.setItem('sem-tv-token', 'test');
+      window.requestAnimationFrame = () => 1; // Remote events still arrive in this TV state.
+    });
+    await p.route('**/*', async r => {
+      const url = new URL(r.request().url());
+      if (url.hostname !== 'test.invalid') return r.abort();
+      if (url.pathname.startsWith('/app/')) return r.fulfill({path:path.resolve('tv'+url.pathname)});
+      const key = url.pathname.slice('/tv-api/'.length);
+      const send = json => r.fulfill({json});
+      if (key === 'version') return send({version:'0.4.86',player_release:'bundled'});
+      if (key === 'settings') return send({plex_configured:false});
+      if (key === 'youtube/status') return send({enabled:true});
+      if (key === 'youtube/info') return send({captions:[{code:'ru',name:'Russian'}]});
+      if (key === 'open') {
+        status = {id:live?'live1':'vod1', live, generation:1, title:'Test', duration:130,
+          youtube:{id:'abcDEF12345',language:'en',live,dub_default:!live,on_demand:!live},
+          ready:false,startable:false,position:0,quality:2160,hdr_mode:'auto',upscale:false,
+          surround:'auto',audio_tracks:[],subtitle_tracks:[],dub:false};
+        return send(status);
+      }
+      if (key === 'control') {
+        const body = r.request().postDataJSON();
+        changes.push(body.action);
+        if (body.action === 'dub') {
+          status.dub = body.enabled; status.generation++;
+          status.dub_blocked = body.enabled ? {code:'lease_keystone_unreachable'} : null;
+        }
+        if (body.action === 'retry_dub') return send({retried:true});
+        return send(status);
+      }
+      if (key === 'heartbeat') return send(status);
+      return send([]);
+    });
+    await p.goto('http://test.invalid/app/index.html');
+    const open = () => p.evaluate(()=>window.KevFlixPlayer.openYoutube('abcDEF12345'));
+    const key = code => p.evaluate(code=>window.dispatchEvent(new KeyboardEvent('keydown',
+      {keyCode:code,which:code,bubbles:true,cancelable:true})),code);
+    const snap = () => p.evaluate(()=>window.KevFlixControls.snapshot());
+    const visible = () => p.evaluate(()=>{
+      const bar = document.querySelector('#skin .sk-bottom'), s = getComputedStyle(bar);
+      const button = document.querySelector('#skin [aria-pressed]'), box=button.getBoundingClientRect();
+      return s.opacity==='1' && s.visibility==='visible' && box.width>0 && box.bottom<=innerHeight &&
+        document.elementFromPoint(box.left+15,box.top+15)===button;
+    });
+    await open();
+    assert.deepEqual(changes,['dub']);
+    assert.equal(await p.locator('#buffering').isVisible(),false);
+    assert.equal(await p.locator('.sk-hold-title').isVisible(),true);
+    assert.equal(await visible(),true);
+    await p.evaluate(()=>document.getElementById('video').dispatchEvent(new Event('playing')));
+    await key(39);
+    assert.equal((await snap()).focus,'dub');
+    await key(13);
+    await p.waitForFunction(()=>window.KevFlixPlayerUI.session().dub===false,null,{polling:30,timeout:3000});
+    assert.deepEqual(changes,['dub','dub']);
+    assert.equal(await p.locator('.sk-hold-title').isVisible(),false);
+    assert.equal(await p.locator('#buffering').isVisible(),true);
+    await key(13);
+    await p.waitForFunction(()=>window.KevFlixPlayerUI.session().dub===true,null,{polling:30,timeout:3000});
+    assert.match(await p.locator('.sk-hint').textContent(), /cannot reach Keystone/);
+    await key(39);
+    assert.equal((await snap()).focus,'retry');
+    await key(13);
+    await p.waitForFunction(()=>window.KevFlixControls.snapshot().notice.includes('Retrying'),null,{polling:30,timeout:3000});
+    assert.equal(changes.at(-1),'retry_dub');
+    await key(40); await key(39);
+    assert.equal((await snap()).zone,'bar');
+    await key(10009);
+    assert.equal((await snap()).mode,null);
+    await p.setViewportSize({width:1280,height:720});
+    // Once playback has started the overlay hides. Even with no rendering
+    // callbacks, OK must bring it back without pausing the video.
+    await p.evaluate(()=>{
+      const v=document.getElementById('video');
+      const s={id:'playing',duration:120,position:0,ready:true,startable:true,dub:true,
+        youtube:{language:'ru',on_demand:true}};
+      window.pauses=0;
+      window.KevFlixControls.attach({video:v,session:()=>s,item:()=>null,position:()=>0,
+        isPlaying:()=>true,playPause:()=>window.pauses++,onStatus:()=>{},onMessage:()=>{}});
+      v.dispatchEvent(new Event('playing'));
+    });
+    await p.evaluate(()=>document.getElementById('player').hidden=false);
+    await p.waitForFunction(()=>!window.KevFlixControls.snapshot().visible,null,{polling:80,timeout:7000});
+    assert.equal(await visible(),false);
+    await key(13);
+    assert.equal(await visible(),true);
+    assert.equal(await p.evaluate(()=>window.pauses),0);
+    await key(13);
+    assert.equal(await p.evaluate(()=>window.pauses),1);
+    await p.reload();
+    live=true;
+    await open();
+    assert.equal(await visible(),true);
+    assert.equal((await snap()).buttons.find(b=>b.id==='dub').enabled,false);
+    await key(39);
+    assert.equal((await snap()).focus,'exit');
+    await key(13);
+    assert.equal((await snap()).mode,null);
+    assert.equal(changes.filter(x=>x==='dub').length,3);
+    assert.deepEqual(errors,[]);
+    console.log('Passed automatic dub, on/off, overlay hit tests, timeline, one-key Back, live exception and exit.');
+  } finally { await browser.close(); }
+})().catch(e=>{console.error(e);process.exitCode=1;});

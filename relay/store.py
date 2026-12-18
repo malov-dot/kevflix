@@ -458,12 +458,13 @@ class Store:
                        (json.dumps(claimed["payload"]), time.time(), row["job_id"], row["idx"]))
             return claimed
 
-    def retry_resources(self,delay=60):
+    def retry_resources(self,delay=60, *, job_id=None):
         """Resume deferred owned jobs without treating a resource hold as failure. Returns how many chunks were requeued."""
         with self.connect() as db:
             db.execute('BEGIN IMMEDIATE')
-            rows=db.execute("SELECT c.job_id,c.idx FROM chunks c JOIN jobs j ON j.id=c.job_id WHERE c.state='waiting_resources' AND j.state='waiting_resources' AND c.updated<=?",
-                            (time.time()-delay,)).fetchall()
+            rows=db.execute("SELECT c.job_id,c.idx FROM chunks c JOIN jobs j ON j.id=c.job_id WHERE c.state='waiting_resources' AND j.state='waiting_resources' AND c.updated<=? "
+                            "AND (? IS NULL OR c.job_id=?)",
+                            (time.time()-delay, job_id, job_id)).fetchall()
             for row in rows:
                 db.execute("UPDATE chunks SET state='pending',updated=? WHERE job_id=? AND idx=?",
                            (time.time(),row['job_id'],row['idx']))

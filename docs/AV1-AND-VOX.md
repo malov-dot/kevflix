@@ -8,17 +8,17 @@ Movies, progressive YouTube videos and live YouTube streams use fragmented MP4 w
 
 ## Shared E1 voice service
 
-Selecting the custom E1 checkpoint routes actor cloning and dialogue to the existing Cadence worker. KevFLIX never starts an E1 engine. The original movie checkpoint keeps its independent renderer. The installer retains an existing selection unless given a new one.
+The optional Windows E1 service starts on demand under the current user. Sem and KevFLIX each hold a connection to the same worker. It can stay loaded through either application's exit. Idle shutdown starts 15 seconds after the last connection closes. The service needs its own local installation and matching approved voice package. The desktop installer alone cannot install private voice assets.
 
-The worker publishes a short-lived loopback endpoint protected by Windows current-user DPAPI. Both processes must run under the same Windows account. Requests authenticate both ends before passing dialogue and verified actor WAV bytes. The worker accepts no file paths or role overrides. Only the movie renderer writes the resulting audio. Personal voice references and conversation state stay in the host.
+The two loopback endpoints use separate keys protected by Windows current-user DPAPI. Movie requests carry verified actor WAV bytes and dialogue. Only the approved voice client sends interactive voice inputs. The service accepts no paths in synthesis requests. Conversation state stays in Sem. Incoming speech preempts movie generation at the next native audio callback. A disconnected movie request discards partial audio.
 
-An E1 take requires an already warm CUDA session with enough reference capacity. A request yields to incoming host speech at the next native PCM callback. A disconnected client discards partial audio. If the worker is unavailable, KevFLIX waits or retains the original audio under its usual playback policy. Other stages such as source separation and speech analysis still need their own GPU lease.
+Until the new voice package is selected, an existing Sem worker can still serve the original authenticated endpoint. No second E1 process starts alongside it. The original movie checkpoint retains its independent renderer.
 
-Provision only after the matching voice worker has been approved and activated. With KevFLIX stopped, use its Python runtime with `scripts/provision_vox.py --model-source "<E1 GGUF file>" --runtime-source "<existing KevFLIX native runtime folder>" --reference-in-place`. The local library files are verified for installer compatibility. They do not load the E1 model. Re-provision the original movie GGUF to return to independent voice rendering.
+Provision only after the matching voice worker has been approved and activated. With KevFLIX stopped, use its Python runtime with `scripts/provision_vox.py --model-source "<E1 GGUF file>" --runtime-source "<existing KevFLIX native runtime folder>" --reference-in-place`. Re-provision the original movie GGUF to return to independent voice rendering.
 
 ## Movie preparation with shared E1
 
-E1 provisioning selects `gpu_lease.sem_mode = keystone`. The older modes still apply to independent installations. KevFLIX contacts Keystone on loopback using `gpu_lease.keystone_port` (default 8094). Library and queue probes only read status. Preparation requires an authenticated warm worker and zero running or queued Keystone requests. Activity samples cover engine work and voice requests. They cannot establish that a call has ended.
+E1 provisioning selects `gpu_lease.sem_mode = keystone`. The older modes still apply to independent installations. KevFLIX contacts Keystone on loopback using `gpu_lease.keystone_port` (default 8094). Library and queue probes only read status. While Sem is running, preparation requires an authenticated voice worker and zero running or queued Keystone requests. Activity samples cover engine work and voice requests. They cannot establish that a call has ended.
 
 The Windows watchdog requests a short reservation from `/v1/sem/vram` while it holds the movie GPU mutex. The target in MiB includes the translation budget, `separation_mib` (default 1024 for Qwen3), at least 3072 free and the configured admission margin (default 512). A reservation alone cannot start a job. The engine and local GPU readings must both reach the target and stay there through the sampling window. The two allowed child processes are the analysis and separation workers.
 

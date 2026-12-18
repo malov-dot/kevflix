@@ -43,7 +43,8 @@ class CadenceClient:
     def _call(self, meta, payload, check):
         check()
         try:
-            port, pid, secret = wire.discover(wire.endpoint())
+            from relay.app_runtime.resident import endpoint
+            port, pid, secret = wire.discover(endpoint(wire, check))
             with socket.create_connection(('127.0.0.1', port), timeout=.6) as sock:
                 key = wire.authenticate(sock, secret, False, check)
                 check()

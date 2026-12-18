@@ -62,7 +62,7 @@ def clean_id(value):
 
 
 def dub_default(language):
-    """English dubbing is ON unless the video is known to be English (an unknown language is dubbed: the pipeline detects the speech)."""
+    """Legacy progressive streams only. Range playback detects the actual spoken language."""
     code = str(language or "").strip().lower().replace("_", "-")
     return not (code in ("en", "eng") or code.startswith("en-"))
 
@@ -232,7 +232,10 @@ class _Job:
                 "path": self.path, "title": meta.get("title", ""), "duration": meta.get("duration", 0),
                 "language": meta.get("language", ""), "uploader": meta.get("uploader", ""),
                 "channel": meta.get("channel") or meta.get("uploader", ""), "captions": list(meta.get("captions") or []),
-                "dub_default": dub_default(meta.get("language")) and not meta.get("live"),      # a live stream is never dubbed
+                # The selected track or the video can be tagged English even when the dialogue
+                # is Russian. Always run speech detection on demand. English lines pass through.
+                "dub_default": self.state != "live" and not meta.get("live") and (
+                    self.state in ("range", "ready") or dub_default(meta.get("language"))),
                 # fast start: how the file is obtained, how many seconds of it are readable now, whether it is the finished cached file
                 "mode": self.mode, "readable": float(meta.get("duration", 0)) if done else float(self.readable), "complete": done,
                 "live": self.state == "live", "formats": list(meta.get("formats") or []), "timing": dict(self.timing)}

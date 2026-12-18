@@ -15,7 +15,7 @@ import threading
 import time
 
 from ..movie_faults import MovieResourceWait
-from . import leasehold
+from . import leasehold, resident
 from .keystone import Keystone, required_budget
 from .paths import INSTALL_ROOT
 
@@ -31,6 +31,40 @@ def refusal(exc):
     return 'cadence_unavailable', 'Shared E1 worker is cold, busy or disconnected'
 
 
+# Extend the pinned absent-mode checks for the current host. A stale endpoint
+# file alone is not a running worker. A live process or listener is enough to
+# forbid a private E1 load, including while the shared worker is starting.
+_HOSTS = {'sem-6-host.exe', 'sem-6.exe', 'sem-wsl-keystone.exe'}
+_VOICE_MARKER = '\\vox-her-'
+
+def shared_required(port=8094):
+    from . import winjob
+    try:
+        presence = lc.SemPresence(exclude_pids=(os.getpid(),))
+        presence.always.update(_HOSTS)
+        presence.markers.extend((_VOICE_MARKER, '\\voicepipe1\\code\\custom_q8_worker.py'))
+        if presence.scan():
+            return True
+        listeners = winjob.tcp_listeners()
+        if listeners.get(port):
+            return True
+        try:
+            worker_port, pid, _ = wire.discover(wire.endpoint())
+        except FileNotFoundError:
+            return False
+        return pid in listeners.get(worker_port, ())
+    except Exception:
+        # Unknown presence must never justify loading another engine.
+        return True
+
+
+class StandaloneWatcher(lc.Watcher):
+    def setup(self):
+        super().setup()
+        self.presence.always.update(_HOSTS)
+        self.presence.markers.extend((_VOICE_MARKER, '\\voicepipe1\\code\\custom_q8_worker.py'))
+
+
 class WorkerProof:
     """Authenticated heartbeats. Any host input closes this stream, even a very short request."""
     def __init__(self):
@@ -39,7 +73,7 @@ class WorkerProof:
         self.failed = threading.Event()
 
     def start(self):
-        port, self.pid, secret = wire.discover(wire.endpoint())
+        port, self.pid, secret = wire.discover(resident.endpoint(wire))
         self.sock = socket.create_connection(('127.0.0.1', port), timeout=.4)
         self.key = wire.authenticate(self.sock, secret, False)
         wire.send(self.sock, self.key, b'in', {'watch': True})
@@ -185,13 +219,34 @@ class Client(lc.LeaseClient):
             raise ValueError('Keystone preparation requires shared E1 provisioning')
         self.sem_mode = 'keystone'
         self.need = required_budget(data)
+        self.margin = margin
+        # Budget for cold E1 alongside analysis. The owner is outside the movie job.
+        self.local_need = self.need + max(2700, int(data.get('actor_required_gpu_mib') or 0))
+        self.cap = data['gpu_lease'].get('budget_cap_mib')
+        fixed = data['gpu_lease'].get('budget_mib')
+        if type(fixed) is int:
+            self.local_need = fixed
         self.engine = Keystone(data['gpu_lease'].get('keystone_port', 8094),
                                self.need + self.reserve_mib + margin)
         self.cfg.update(sem_mode=self.sem_mode, keystone_port=self.engine.port, target_mib=self.engine.target)
 
     def plan(self):
+        if not shared_required(self.engine.port):
+            if self.cap and self.local_need > self.cap:
+                raise MovieResourceWait('lease_insufficient_vram', 'Standalone E1 exceeds the movie GPU budget cap')
+            try:
+                sample = self.available_vram()
+            except Exception as exc:
+                raise MovieResourceWait('lease_gpu_probe_failed', 'Cannot verify free VRAM for E1') from exc
+            target = self.local_need + self.reserve_mib + self.margin
+            if sample.free_mib < target:
+                raise MovieResourceWait('lease_insufficient_vram', 'Standalone E1 needs %d MiB free' % target)
+            return dict(budget_mib=self.local_need, free_mib=sample.free_mib, target_mib=target,
+                        total_mib=sample.total_mib, pool_mib=0, before_mib=sample.free_mib, voice_route='standalone')
         try:
-            wire.discover(wire.endpoint())
+            # Status and queue probes must never start or retain a worker.
+            if not resident.selected(wire):
+                wire.discover(wire.endpoint())
         except Exception as exc:
             raise MovieResourceWait('lease_cadence_unavailable', 'Waiting for the shared E1 worker') from exc
         self.engine.check_activity()
@@ -202,9 +257,11 @@ class Client(lc.LeaseClient):
     def _acquire(self, lease_id, budget_mib, ttl_s, wait_s, holder):
         # LeaseClient.acquire handles process exclusion. This entry point selects our
         # watcher explicitly instead of the legacy client's fixed status-file bootstrap.
-        if budget_mib != self.need:
-            raise ValueError('Unexpected preparation budget')
-        cfg = dict(self.cfg, lease_id=lease_id, budget_mib=budget_mib, ttl_s=ttl_s, wait_s=wait_s,
+        shared = shared_required(self.engine.port)
+        if budget_mib != (self.need if shared else self.local_need):
+            raise lc.LeaseUnavailable('sem_started', 'Voice availability changed during movie admission')
+        mode = 'keystone' if shared else 'absent'
+        cfg = dict(self.cfg, sem_mode=mode, lease_id=lease_id, budget_mib=budget_mib, ttl_s=ttl_s, wait_s=wait_s,
                    holder=holder, holder_pid=os.getpid(), job_name=lc.OBJECT_PREFIX + 'Job-' + lease_id,
                    cancel_name=lc.OBJECT_PREFIX + 'Cancel-' + lease_id, kill_name=lc.OBJECT_PREFIX + 'Kill-' + lease_id)
         start = ("import sys;sys.path.insert(0,sys.argv[1]);"
@@ -221,9 +278,10 @@ class Client(lc.LeaseClient):
             except queue.Empty:
                 raise lc.LeaseUnavailable('watcher_timeout', 'No preparation grant')
             msg = json.loads(line or '{}')
-            if msg.get('type') != 'granted' or msg.get('sem_mode') != self.sem_mode:
+            if msg.get('type') != 'granted' or msg.get('sem_mode') != mode:
                 raise lc.LeaseUnavailable(msg.get('reason', 'watcher_failed'), msg.get('detail', 'No grant'))
-            return PreparationLease(self, pipe, lease_id, budget_mib, ttl_s, holder, msg)
+            lease_type = PreparationLease if shared else lc.Lease
+            return lease_type(self, pipe, lease_id, budget_mib, ttl_s, holder, msg)
         except BaseException:
             pipe.done.set()
             with pipe.lock:
@@ -239,6 +297,8 @@ class Client(lc.LeaseClient):
 
 def main():
     cfg = json.loads(sys.stdin.readline())
+    if cfg['sem_mode'] == 'absent':
+        return StandaloneWatcher(cfg).run()
     if cfg['sem_mode'] != 'keystone':
         return 2
     return Watcher(cfg).run()

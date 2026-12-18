@@ -125,9 +125,36 @@
       { id: 'settings', icon: 'gear', label: 'Settings', hidden: false, enabled: true, group: 'right' }
     ];
   }
+  function dubLabel(s) {
+    if (s.live || (s.youtube && s.youtube.live)) { return 'Live · Original only'; }
+    if (!s.dub) { return s.dub_unsupported ? 'Dub unavailable' : 'English dub · Off'; }
+    if (s.error) { return 'Dub error'; }
+    if (s.dub_blocked) { return 'Original audio'; }
+    if (s.resource_wait) { return 'Dub waiting for PC'; }
+    if (s.original_audio_now) { return 'Original audio now'; }
+    if (s.startable === false || s.ready === false) { return 'Preparing dub…'; }
+    return 'English dub · Auto';
+  }
+  function waitingForDub(s) {
+    return !!(s && s.youtube && s.youtube.on_demand && s.dub && s.dub_blocked && !s.ready && !s.error);
+  }
+  function youtubeHint(s) {
+    var block = s.dub && s.dub_blocked;
+    if (!block) { return 'OK · Controls     ↓ · Timeline     Back · YouTube'; }
+    var reason = {
+      lease_keystone_unreachable: 'The PC cannot reach Keystone. English audio is on hold.',
+      lease_cadence_unavailable: 'The PC cannot reach the shared E1 voice.',
+      lease_keystone_busy: 'Sem is busy.',
+      lease_insufficient_vram: 'Waiting for GPU memory.'
+    }[block.code] || 'Waiting for PC resources.';
+    return reason + '  KevFLIX will retry automatically.';
+  }
   function youtubeButtons(c) {
     return [
       { id: 'playpause', icon: c.playing ? 'pause' : 'play', label: c.playing ? 'Pause' : 'Play', hidden: false, enabled: true, primary: true },
+      { id: 'dub', label: dubLabel(c.status), text: true, hidden: false, enabled: !c.live && (!c.status.dub_unsupported || !!c.status.dub), pressed: !!c.status.dub },
+      { id: 'retry', label: 'Retry dub', text: true, hidden: c.live || !c.status.dub || !c.status.dub_blocked || !(c.status.youtube || {}).on_demand, enabled: true },
+      { id: 'exit', label: 'Back to YouTube', text: true, hidden: false, enabled: true },
       { id: 'prev', icon: 'prev', label: 'Previous video', hidden: c.live, enabled: c.history > 0 },
       { id: 'next', icon: 'next', label: 'Next video', hidden: c.live, enabled: !!c.upNext },
       { id: 'like', icon: c.rating === 'like' ? 'like-on' : 'like', label: 'Like', hidden: !c.ratingAvailable, enabled: true, pressed: c.rating === 'like' },
@@ -580,6 +607,16 @@
     var c = context();
     switch (id) {
       case 'playpause': togglePlay(); break;
+      case 'dub': ui.dub(); break;
+      case 'retry':
+        var sessionId = S.sessionId;
+        request('POST', 'control', {id: sessionId, action: 'retry_dub'}).then(guard(function (result) {
+          if (S.sessionId === sessionId) { notice(result.retried ? 'Retrying English dub…' : 'The PC is already checking.'); }
+        }), guard(function () {
+          if (S.sessionId === sessionId) { notice('Could not retry. Check the PC connection.'); }
+        }));
+        break;
+      case 'exit': ui.leave(); return;
       case 'rew': seekBy(-SEEK.plex.back); break;
       case 'fwd': seekBy(SEEK.plex.forward); break;
       case 'prev': if (S.mode === 'plex') { openEpisode(c.plex.prev); } else { goPrevious(); } return;
@@ -636,6 +673,7 @@
   // ---- showing, hiding, notices -----------------------------------------------------------------------------------------------
   function arm() {
     clearTimeout(hideTimer); hideTimer = 0;
+    if (S.mode === 'youtube' && (waitingForDub(S.status) || !ui.isPlaying() || preparing())) { return; }
     if (S.visible && !S.menu && !S.upnext && !(S.status && S.status.error)) { hideTimer = setTimeout(guard(function () { hideTimer = 0; if (!S.menu) { hideBar(); } }), HIDE_MS); }
   }
   function showBar(peek) { S.visible = true; S.peek = !!peek; arm(); render(); probeFrames(); }
@@ -675,7 +713,7 @@
       case 'ok':
         if (repeat) { break; }
         if (S.pending !== null) { commitSeek(); showBar(true); break; }       // OK sends the collected seek at once
-        if (!preparing()) { togglePlay(); }
+        if (S.mode !== 'youtube' && !preparing()) { togglePlay(); }
         reveal();
         break;
       case 'back':
@@ -748,6 +786,11 @@
     if (action === 'prevkey' || action === 'nextkey') { trackKey(action === 'nextkey' ? 'next' : 'prev', repeat); return; }
     if (action === 'play' || action === 'pause' || action === 'playpause' || action === 'ff' || action === 'rw') { mediaKey(action, repeat); return; }
     if (S.menu) { handleMenu(action); return; }
+    // Back exits playback in one press, including during buffering and a pending seek.
+    if (S.mode === 'youtube' && action === 'back') {
+      if (!repeat) { dropSeek(); ui.leave(); }
+      return;
+    }
     if (!S.visible || S.peek) { handleHidden(action, repeat); return; }
     handleVisible(action, repeat);
   }
@@ -774,6 +817,7 @@
   function newSession(mode, status) {
     endCheck('leave');                                            // a session that changes without a leave in between still reports
     S.sessionId = status.id; S.mode = mode; S.switching = false;
+    S.firstPicture = true;
     S.visible = false; S.peek = false; S.menu = null; S.scrub = null; S.zone = 'buttons'; S.focus = 'playpause';
     S.notice = ''; S.msg = ''; S.msgSeen = ''; S.ended = false; stopUpNext(); dropSeek();
     clearTimeout(hideTimer); hideTimer = 0; clearTimeout(msgTimer); msgTimer = 0;
@@ -807,7 +851,9 @@
       render();
       return;
     }
+    var newHold = S.mode === 'youtube' && status.dub_blocked && !S.status.dub_blocked;
     S.status = status;
+    if (newHold && !S.menu && waitingForDub(status)) { showBar(false); }
     if (S.mode === 'youtube') { var id = videoId(status); if (id && id !== Y.infoFor) { loadInfo(id); } }
     if (S.mode) { fixFocus(); render(); }
   }
@@ -856,6 +902,13 @@
     video.addEventListener('ended', guard(onEnded));
     video.addEventListener('timeupdate', guard(onTime));
     video.addEventListener('play', guard(onVideoState));
+    video.addEventListener('playing', guard(function () {
+      if (S.mode !== 'youtube') { return; }
+      // Startup can outlast the hide timer. Time the bar from actual playback.
+      if (S.firstPicture && !S.menu && S.scrub === null) { showBar(false); }
+      else { arm(); }
+      S.firstPicture = false;
+    }));
     video.addEventListener('pause', guard(onVideoState));
     video.addEventListener('loadedmetadata', guard(onLoaded));
     video.addEventListener('ratechange', guard(onRate));
@@ -963,7 +1016,7 @@
     b.setAttribute('role', 'button');
     r.buttons[id] = { el: b, icon: '' };
     b.onclick = guard(function () {
-      if (!ui || !S.visible) { return; }
+      if (!ui || !S.visible || b.getAttribute('aria-disabled') === 'true') { return; }
       S.focus = id; S.zone = 'buttons';
       activate(id);
     });
@@ -1011,7 +1064,12 @@
     r.name = el('div', 'sk-name'); r.channel = el('div', 'sk-channel');
     info.appendChild(r.name); info.appendChild(r.channel);
     var row = el('div', 'sk-row');
-    ['playpause', 'prev', 'next', 'like', 'dislike', 'captions', 'settings'].forEach(function (id) { row.appendChild(buildButton(r, id, false)); });
+    r.holdTitle = el('div', 'sk-hold-title', 'English dubbing is on hold');
+    r.holdTitle.setAttribute('role', 'status');
+    info.insertBefore(r.holdTitle, r.name);
+    r.hint = el('div', 'sk-hint');
+    info.appendChild(r.hint);
+    ['playpause', 'dub', 'retry', 'exit', 'prev', 'next', 'like', 'dislike', 'captions', 'settings'].forEach(function (id) { row.appendChild(buildButton(r, id, false)); });
     r.times = el('div', 'sk-times');
     r.elapsed = el('span', 'sk-elapsed'); r.live = el('span', 'sk-live', 'LIVE'); r.live.hidden = true;
     r.times.appendChild(r.elapsed); r.times.appendChild(r.live);
@@ -1030,6 +1088,7 @@
   }
   function setActive(on) {
     if (player) {
+      player.classList.remove('sk-wait-dub');
       player.classList.toggle('skin-on', !!on);
       player.classList.toggle('skin-plex', !!on && S.mode === 'plex');
       player.classList.toggle('skin-youtube', !!on && S.mode === 'youtube');
@@ -1102,6 +1161,10 @@
       setText(R.line, head.line); setHidden(R.line, !head.line);
     } else {
       setText(R.name, c.status.title || '');
+      var waiting = waitingForDub(c.status);
+      player.classList.toggle('sk-wait-dub', waiting && S.visible);
+      setHidden(R.holdTitle, !waiting);
+      setText(R.hint, youtubeHint(c.status));
       var channel = channelOf(c.status);
       setText(R.channel, channel); setHidden(R.channel, !channel);
     }
@@ -1113,7 +1176,11 @@
       var focused = S.visible && !S.peek && S.zone === 'buttons' && S.focus === b.id;
       setClass(ref.el, 'sk-btn' + (b.primary && plex ? ' big' : '') + (focused ? ' focus' : '') + (b.enabled ? '' : ' off') + (b.pressed ? ' on' : '') + (S.menu && S.focus === b.id && !focused ? ' open' : ''));
       setAria(ref.el, b.label);
-      if (ref.icon !== b.icon) { ref.icon = b.icon; clear(ref.el); ref.el.appendChild(iconNode(b.icon)); }
+      if (b.text) {
+        setText(ref.el, b.label);
+        ref.el.setAttribute('aria-disabled', b.enabled ? 'false' : 'true');
+        if (b.id === 'dub') { ref.el.setAttribute('aria-pressed', b.pressed ? 'true' : 'false'); }
+      } else if (ref.icon !== b.icon) { ref.icon = b.icon; clear(ref.el); ref.el.appendChild(iconNode(b.icon)); }
     });
     var text = S.notice || S.msg;
     setText(R.notice, text); setHidden(R.notice, !text);
