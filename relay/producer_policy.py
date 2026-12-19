@@ -350,7 +350,11 @@ def required_seconds(session, cfg):
     if session.get("plex_window_seconds"):
         # Plex publishes two short HLS pieces before starting. A dubbed piece
         # requires a complete audio window or a checked dialogue-free opening.
-        return min(start, remaining), "plex_opening"
+        ahead = session.get("_mux_ahead") or {}
+        if (ahead.get("generation") == session.get("generation") and ahead.get("quiet_windows", 0)
+                and session["position"] <= 1e-6 and not session.get("start_index")):
+            return min(start, session["segment_seconds"], remaining), "quiet_opening"
+        return min(start, remaining), "youtube_first_window" if session.get("yt_range") else "plex_opening"
     if session.get("job_id") and session["position"] <= 1e-6 and not session.get("start_index"):
         ahead = session.get("_mux_ahead") or {}
         if ahead.get("generation") == session.get("generation") and ahead.get("quiet_windows", 0) > 0:
@@ -384,7 +388,15 @@ def production_limit(session, total):
         return total
     # A paused TV must not keep fetching the rest of a film. Two future windows
     # cover actor preparation while the current one plays.
-    return min(total, int(session["position"] // session["segment_seconds"]) + 3)
+    return min(total, int(session["position"] // audio_seconds(session)) + 3)
+
+
+def mux_production_limit(session, total):
+    """The network limit counts audio windows. The mux queue counts TV pieces."""
+    if not session.get("yt_range"):
+        return total
+    pieces = pieces_per_window(session)
+    return min(total, pieces * production_limit(session, math.ceil(total / pieces)))
 
 
 def produce(session, store, jobs, cfg, now, lookahead=0):

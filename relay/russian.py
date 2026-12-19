@@ -684,7 +684,14 @@ def normalize(text):
 
 def prompt(text, context='', maximum=None, minimum=None):
     parts = [INSTRUCTION]
+    if re.search(r'\b(?:по)?куражиться\b',text,re.I):
+        parts.append("Use the sense of having fun or showing off, depending on the tone.")
+    if re.fullmatch(r"\s*(?:ну[, ]+)?(?:пошли|поехали)(?:[, ]+(?:тебе )?говорю)?[.!… ]*",text,re.I):
+        parts.append("This is a spoken invitation or an impatient command to go. Keep it brief.")
+    if re.fullmatch(r"\s*класс\s*!+\s*",text,re.I):
+        parts.append("As an exclamation of approval use a natural equivalent such as Great!")
     if maximum:
+        parts.append("Use idiomatic contractions. Keep the speaker's intent and tone. Drop filler before content.")
         parts.append('Aim for %s%d words without changing meaning.' %
                      (('%d-' % minimum) if minimum else 'at most ',maximum))
         facts = ', '.join(_facts(normalize(text)))

@@ -2,7 +2,7 @@
 
 A separate TV player for local movies, with PC-assisted English dubbing and optional upscaling.
 
-**Development version 0.4.88** · [Windows and TV installation](docs/INSTALL.md)
+**Development version 0.4.89** · [Windows and TV installation](docs/INSTALL.md)
 
 ### Playback changes
 
@@ -32,7 +32,7 @@ KevFLIX keeps the original files intact and uses the PC for source decoding, aud
 
 ### Windows PC
 
-Download **KevFLIX-Setup-0.4.88.exe** from [Releases](https://github.com/malov-dot/kevflix/releases). This unsigned development installer supplies the control panel and a private Python runtime. It starts in setup-only mode. Use PC settings to connect Plex, add folders, install video/dubbing components and generate the TV pairing code. Tools and models download separately; setup does not play media or run inference. See [installation](docs/INSTALL.md).
+Download **KevFLIX-Setup-0.4.89.exe** from [Releases](https://github.com/malov-dot/kevflix/releases). This unsigned development installer supplies the control panel and a private Python runtime. It starts in setup-only mode. Use PC settings to connect Plex, add folders, install video/dubbing components and generate the TV pairing code. Tools and models download separately; setup does not play media or run inference. See [installation](docs/INSTALL.md).
 
 ### TizenBrew GitHub module
 

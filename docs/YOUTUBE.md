@@ -77,10 +77,15 @@ plus the scheduler interval. Range sessions cannot be queued for background comp
   for this video. With the shared E1 service installed, dubbing also works with Sem closed.
 * Original mode prepares short segments. The defaults require six seconds of contiguous
   playable media, normally two four-second segments.
-* The actor pipeline prepares the current window and up to two more. At the beginning
-  the TV can start on the first complete playable window, normally 30 seconds of media.
-  This is a duration of video, not a guarantee of elapsed startup time. Seeking uses
-  the normal seek checks. A pause does not move the preparation limit.
+* The actor pipeline prepares the current audio window and up to two more.
+  Standard 30-second windows are delivered as five-second TV pieces.
+  During the first two minutes a CPU speech detector can clear the opening
+  pieces for immediate playback while translation warms up. A short read or
+  suspected speech ends that shortcut. A pause does not move the range limit.
+* Late translation waits for English by default. Setting
+  `tv.original_when_dub_late` to `true` allows original segments during holds.
+  Individual lines can still retain their source audio when recognition,
+  speaker matching, readback or timing fails.
 * At the beginning of an actor dub, the PC can check the first three windows for speech
   while the dub is being prepared. All channels of mono, stereo and 5.1 must pass.
   If a window is clear, its original soundtrack can play. Partial audio, uncertain

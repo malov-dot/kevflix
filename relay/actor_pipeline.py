@@ -221,16 +221,28 @@ def fit_rendered_take(path,receipt,window,*,ffmpeg,runner=None,max_speed=TAKE_FI
     from .process import Cancelled
     seconds=float(receipt.get('seconds') or 0)
     if window<=0 or seconds<=window:return path,receipt
-    if seconds/window>max_speed*1.02:
-        return path,dict(receipt,fit={'applied':False,'reason':'beyond_max_speed','needed':round(seconds/window,3)})
     try:
+        import numpy as np
         samples,take_rate=sf.read(str(path),dtype='float32')
         if take_rate!=48000 or samples.ndim!=1:
             return path,dict(receipt,fit={'applied':False,'reason':'unsupported_take_format'})
-        fitted,fit=_fit.fit_take(samples,take_rate,window,max_speed=max_speed,ffmpeg=ffmpeg,runner=runner)
-        if not fit.get('applied'):return path,dict(receipt,fit=fit)
+        # E1 emits audio in fixed blocks. Spend only near-silent padding
+        # before accelerating speech. Retain 40 ms at onset and 80 ms at
+        # release and never cut an internal pause or a voiced sample.
+        if not np.isfinite(samples).all():return path,dict(receipt,fit={'applied':False,'reason':'nonfinite_take'})
+        active=np.flatnonzero(np.abs(samples)>0.00032)
+        if not active.size:return path,dict(receipt,fit={'applied':False,'reason':'silent_take'})
+        first=max(0,int(active[0])-round(.04*take_rate))
+        last=min(len(samples),int(active[-1])+1+round(.08*take_rate))
+        edges=(first,len(samples)-last)
+        trimmed=samples[first:last]
+        if len(trimmed)/take_rate>window*max_speed*1.02:
+            return path,dict(receipt,fit={'applied':False,'reason':'beyond_max_speed','needed':round(len(trimmed)/take_rate/window,3)})
+        fitted,fit=_fit.fit_take(trimmed,take_rate,window,max_speed=max_speed,ffmpeg=ffmpeg,runner=runner)
+        if not fit.get('applied') and not any(edges):return path,dict(receipt,fit=fit)
+        if any(edges):fit=dict(fit,removed_silent_edge_frames=list(edges))
         unfitted=str(receipt.get('sha256') or file_hash(Path(path)))
-        target=Path(path).with_name('%s-fit-%s-%04d.wav'%(Path(path).stem[:48],unfitted[:16],round(fit['factor']*1000)))
+        target=Path(path).with_name('%s-fit-%s-%04d-%d-%d.wav'%(Path(path).stem[:44],unfitted[:16],round(fit['factor']*1000),*edges))
         temp=target.with_name(target.name+'.%d.tmp'%os.getpid())
         try:
             # libsndfile stamps a wall-clock PEAK chunk, so identical samples written a second apart differ in bytes. Reuse an
@@ -499,6 +511,14 @@ def already_english(source,english):
     return bool(plain(source)) and plain(source)==plain(english)
 
 
+def translation_request(row, seconds):
+    """Give fast Russian turns a soft word target on the first batched request."""
+    if (row.get('language') in ('ru','rus') and 0 < seconds <= 4.5
+            and english_word_count(row['text']) >= 2):
+        return russian.request(row,max_words=max(2,math.ceil(seconds*2.65)))
+    return russian.request(row)
+
+
 def translation_retry_budget(seconds):
     """Word budget for translating a line again after a truncated or empty answer: its own duration at a brisk pace, with a
     little room, never fewer than 4 words."""
@@ -616,7 +636,7 @@ def missing_tail_words(intended,heard):
     return missing[::-1]
 
 
-def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None):
+def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS):
     """(path,receipt) is a take already passed through fit_rendered_take. It is accepted when it fits `window` and, if a
     `check(path,receipt) -> {'critical': bool, 'error': float}` (readback) is given, reads back with no critical change, an
     ordinary word error <= READBACK_ORDINARY_ERROR and, when the verdict also carries the readback transcript
@@ -651,7 +671,8 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         entry['accepted']=(not entry['overrun'] and not entry['critical'] and entry['error']<=READBACK_ORDINARY_ERROR
                            and not entry['fast'] and entry.get('tail_ok',True))
         return entry
-    attempts=[(judge(42,(path,receipt)),(path,receipt),None)]
+    primary=receipt.get('requested_seed',42)
+    attempts=[(judge(primary,(path,receipt)),(path,receipt),None)]
     def attempt(seed,text=None):
         try:got=fit(*(render(seed) if text is None else render(seed,text)))
         except Exception as error:
@@ -662,13 +683,14 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         attempts.append((judge(seed,got,text),got,text))
         return attempts[-1][0]['accepted']
     for seed in seeds:
+        if seed==primary:continue
         if attempts[-1][0]['accepted']:break
         attempt(seed)
     usable=[item for item in attempts if item[1] is not None]
     if concise is not None and not any(item[0]['accepted'] for item in usable) and usable and all(item[0]['overrun'] for item in usable):
         shorter=concise()
         if isinstance(shorter,str) and shorter.strip():
-            for seed in CONCISE_SEEDS:
+            for seed in concise_seeds:
                 if attempt(seed,shorter.strip()):break
             usable=[item for item in attempts if item[1] is not None]
     accepted=[item for item in usable if item[0]['accepted']]
@@ -1480,7 +1502,10 @@ def schedule_with_silence_slack(schedule,*,report,all_cues,analysis_origin,analy
         canonical_ids={item.get('cue',item.get('id')) for item in canonical}
         for index,(cue,duration) in enumerate(zip(cues,durations)):
             placement=placements[index]
-            obstacles=[dict(p,cue_id=c['id']) for c,p in zip(cues,placements)]
+            # New takes already have a scheduling gap. A provisional take
+            # that moves earlier on retry must not also impose a raw speech
+            # guard on its neighbour. Committed audio remains immovable.
+            obstacles=[]
             obstacles.extend(dict(item,cue_id=item.get('cue',item.get('id'))) for item in canonical)
             metadata=_units.silence_slack(cue,raw_turns=report.get('raw_turns') or (),
                 transcript=report.get('transcript') or (),all_cues=all_cues,protected=protected,placements=obstacles,
@@ -1527,7 +1552,8 @@ def schedule_around_protection(cues,durations,*,origin,end,protected):
     pad=PROTECTION_TRANSITION_SECONDS+PROTECTION_SCHEDULE_GAP_SECONDS
     segments=[];cursor=origin
     for begin,stop in protected:
-        segments.append((cursor,begin-pad,begin,stop))
+        # A later wall must not widen a single-line retry's deadline.
+        segments.append((cursor,min(end,begin-pad),begin,stop))
         cursor=max(cursor,stop+pad)
     segments.append((cursor,end,end,end))
     placements=[None]*len(cues);issues=[]
@@ -1711,6 +1737,76 @@ def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow
     sf.write(path,audio,rate,subtype='FLOAT')
     return {'text':plan['reference_text'],'intervals':[plan['source_interval']],
             'seconds':checked['seconds'],'channel':channel,'line_reference':plan}
+
+
+def recover_short_references(cues, refused, picks, turns, line_voices, speech, origin, rate, embed):
+    """Compare a short turn to already admitted clean references in this window.
+
+    A short excerpt can be long enough to identify an actor but too short for
+    E1 conditioning. Reuse only a supported donor, never the mixed excerpt.
+    Limit extra speaker requests and keep vectors out of the report.
+    """
+    targets=[c for c in cues if c['id'] not in picks and
+             refused.get(c['id']) in ('reference_too_short','reference_not_one_raw_speaker')
+             and not (c.get('unclear') or c.get('overlapped') or c.get('turn_overlap'))
+             and .45 <= c['end']-c['start'] <= 2.5 and (c.get('probability') or 0)>=.6]
+    if not targets:return {}
+    donors=[d for d in cues if d.get('speaker') in line_voices and d['id'] not in refused
+            and d.get('line_reference') and not (d.get('unclear') or d.get('overlapped') or d.get('turn_overlap'))]
+    if not donors:return {}
+    vectors={}
+    proof={}
+    def vector(a,b):
+        key=(max(0,round((a-origin)*rate)), min(len(speech),round((b-origin)*rate)))
+        if key not in vectors and len(vectors)<8:
+            segment=speech[key[0]:key[1]]
+            if len(segment)<rate*.4:return None
+            vectors[key]=embed(_evidence.to_mono_16k(segment,rate))
+        return vectors.get(key)
+    for cue in targets:
+        label=cue.get('local_speaker')
+        try:raw=dominant_reference_label(cue,turns)
+        except ValueError:raw=None
+        # A tied raw turn requires independent agreement on the refined
+        # speaker, a nearby matching pitch and a strong embedding match.
+        tied=raw is None
+        if tied and (not label or not cue.get('overlap_relaxed')):continue
+        candidates=[]
+        for donor in donors:
+            other=donor.get('local_speaker')
+            if label and other and label!=other:continue
+            if cue.get('film_speaker') and donor.get('film_speaker') and cue['film_speaker']!=donor['film_speaker']:continue
+            gap=max(0.,donor['start']-cue['end'],cue['start']-donor['end'])
+            if gap>15:continue
+            try:source=dominant_reference_label(donor,turns)
+            except ValueError:continue
+            f1,f2=cue.get('f0_median_hz'),donor.get('f0_median_hz')
+            delta=abs(12*math.log2(f1/f2)) if f1 and f2 and f1>0 and f2>0 else None
+            if tied:
+                if other!=label or gap>3 or delta is None or delta>3:continue
+                if not any(t['speaker']==source and min(cue['end'],t['end'])>max(cue['start'],t['start']) for t in turns):continue
+            elif source!=raw:continue
+            if cue.get('overlap_relaxed') and (not label or label!=other):continue
+            if delta is not None and delta>5:continue
+            candidates.append((gap,donor))
+        if not candidates:continue
+        probe=vector(cue['start'],cue['end'])
+        if not probe:continue
+        matches=[]
+        for gap,donor in sorted(candidates,key=lambda row:row[0])[:3]:
+            reference=vector(*donor['line_reference']['source_interval'])
+            if reference:matches.append((cosine(probe,reference),gap,donor))
+        if not matches:continue
+        matches.sort(key=lambda row:(-row[0],row[1]))
+        score,gap,donor=matches[0]
+        if score<(.72 if tied else .64):continue
+        other=donor.get('local_speaker')
+        if any(score-alt<.12 and (not other or d.get('local_speaker')!=other) for alt,_,d in matches[1:]):continue
+        picks[cue['id']]=dict(donor=donor,same_raw_label=not tied,gap_seconds=round(gap,3),pitch_mismatch=False,
+            label_relation='same' if label and label==other else 'unknown',adjacent=gap<=2,
+            borrower_local_speaker=label,donor_local_speaker=other)
+        proof[cue['id']]=dict(donor=donor['id'],similarity=round(score,3),raw_tie=tied)
+    return proof
 
 
 def line_reference_outcomes(active,refusals,borrowed):
@@ -2693,6 +2789,9 @@ class ActorPipeline:
                         (not ident.startswith('line-') and bool(bank.voice(ident).get('reference'))))
                 picks=choose_pure_reference_donors(active,set(refused),has_voice,turns,strict=True,
                     unknown_pitch_needs_same_label=overlap_policy(self.config)['donor_pitch_rule'])   # last resort: a PURE donor (same raw label, no contradicting refined label, no far pitch) or the line keeps its original audio
+                evidence=recover_short_references(active,refused,picks,turns,line_voices,speech,origin,rate,
+                    lambda samples:self._embedding(owner,samples))
+                if evidence:report['short_reference_matches']=evidence
                 borrowed={}
                 for cue in active:
                     pick=picks.get(cue['id'])
@@ -2735,8 +2834,9 @@ class ActorPipeline:
             # A cue the translator cannot translate keeps its original audio (cue-scoped issue); the rest of the window
             # is still dubbed. Whole-call problems (model cannot load, lease ended, cancel) still raise as before.
             owner.check()
+            line_seconds={c['id']:float(c['end'])-float(c['start']) for c in active}
             answers=self._language_client(owner).english_batch(
-                [russian.request(row) for row in translation_rows])
+                [translation_request(row,line_seconds[row['id']]) for row in translation_rows])
             if len(answers)!=len(translation_rows):
                 raise MovieConfigurationError('translation_batch_mismatch','Translator answered %d rows for %d'%(len(answers),len(translation_rows)))
             # A model that rambles past its token budget or answers nothing for an ordinary short line is asked again with a
@@ -3077,6 +3177,8 @@ class ActorPipeline:
                 if _beta.is_cue_unavailable(self.config,answer) or isinstance(answer,MovieContentFallback):return None
                 raise answer
             english=str(answer[0]).strip()
+            if translation_artifact_reason(english,source['text']):return None
+            if code in ('ru','rus') and russian.problem(source['text'],english):return None
             return english if english and english!=cue['english'] else None
         def fuller_english(cue,minimum):
             """The same line, translated again with a MINIMUM word budget (fuller natural phrasing, same meaning, no new
@@ -3118,7 +3220,11 @@ class ActorPipeline:
                                                      'line_seconds':round(line_span,4)}))
                 return deess_rendered_take(*fitted) if policy['deess_takes'] else fitted
             first=fit(path,receipt)
+            # Cadence admits only the primary take and retry 7.
+            vox = _beta.actor_engine(self.config)=='vox'
             chosen=first if again is None else choose_take(*first,window,render=again,fit=fit,check=lambda p,r:take_check(cue,p,r),
+                               seeds=(7,) if vox else TAKE_RETRY_SEEDS,
+                               concise_seeds=(42,7) if vox else CONCISE_SEEDS,
                                line_span=line_span,
                                recoverable=lambda error:_beta.is_cue_unavailable(self.config,error),
                                concise=lambda:concise_english(cue,window) if overlap_policy(self.config)['concise_retranslation'] else None)
@@ -3175,9 +3281,31 @@ class ActorPipeline:
                     placements=[dict(item,cue_id=item.get('cue',item.get('id'))) for item in canonical],
                     origin=origin,analysis_end=end,window_limit=line_state['new_take_end_limit'] if line_state else end,
                     edge_blind=slack_edge_blind(self.config))
+                # Fit with a small part of the preceding gap when needed.
+                # The final scheduler still enforces the actual preceding take.
+                deadline=min(next_start-.04,meta['allowed_end'])
+                floor=max([render_start, start-.24]+
+                    [float(c['end'])+.05 for c in all_cues if c['start']<cue['start']]+
+                    [b+.05 for a,b in protected if a<cue['start']]+
+                    [float(c['end'])+.04 for c in canonical if c['start']<cue['start']])
+                lead=max(0.,start-floor) if start==cue['start'] and deadline>start else 0.
+                meta['available_lead_seconds']=lead
                 report.setdefault('render_silence_slack',{})[cue['id']]=meta
-                budget=min(budget,max(0.,meta['allowed_end']-start))
+                budget=max(0.,deadline-start+lead)
             return budget
+
+        def initial_take(cue, window, start):
+            try:
+                return start()
+            except Exception as error:
+                # Silence is not a pronunciation error and cannot reach the
+                # normal readback retry. Use Cadence's approved second seed.
+                if (_beta.actor_engine(self.config)!='vox' or not _beta.is_cue_unavailable(self.config,error)
+                        or 'silent take' not in str(error).lower()):
+                    raise
+                owner.check()
+                return actor().render(cue['english'], voices[cue['speaker']], self.config.cache/job_id/'actor-utterances',
+                                      window,seed=7,context_key={'cue_id':cue['id']},**vox_options(self.config))
 
         def render_concurrently():
             """FIX 6 (bounded Vox concurrency). Three steps, one coordinator:
@@ -3240,8 +3368,8 @@ class ActorPipeline:
                     _,cue,window=entry
                     try:
                         if bound<=1:                            # admission allows one: the sequential take, unchanged
-                            path,receipt=take_for(cue,42,lambda:fit_take(cue,*renderer.render(cue['english'],voices[cue['speaker']],
-                                directory,window,context_key={'cue_id':cue['id']},**vox_options(self.config)),window,
+                            path,receipt=take_for(cue,42,lambda:fit_take(cue,*initial_take(cue,window,lambda:renderer.render(cue['english'],voices[cue['speaker']],
+                                directory,window,context_key={'cue_id':cue['id']},**vox_options(self.config))),window,
                                 again=lambda seed,text=None:renderer.render(text or cue['english'],voices[cue['speaker']],directory,window,
                                     seed=seed,context_key={'cue_id':cue['id']},**vox_options(self.config))))
                         else:
@@ -3249,7 +3377,7 @@ class ActorPipeline:
                             if kind=='done':
                                 path,receipt=value
                             else:
-                                path,receipt=take_publish(cue,42,*fit_take(cue,*value.result(),window,
+                                path,receipt=take_publish(cue,42,*fit_take(cue,*initial_take(cue,window,value.result),window,
                                     again=lambda seed,text=None:renderer.render(text or cue['english'],voices[cue['speaker']],directory,window,
                                         seed=seed,context_key={'cue_id':cue['id']},**vox_options(self.config))))
                     except LineClaimLost:
@@ -3292,8 +3420,8 @@ class ActorPipeline:
                     lines.append({**prior,'cue':cue['id'],'canonical_id':prior['id']})
                     continue
                 try:
-                    path,receipt=take_for(cue,42,lambda:fit_take(cue,*actor().render(cue['english'],voices[cue['speaker']],
-                        self.config.cache/job_id/'actor-utterances',window,**({'context_key':{'cue_id':cue['id']}} if _beta.beta_settings(self.config) else {}),**vox_options(self.config)),window,
+                    path,receipt=take_for(cue,42,lambda:fit_take(cue,*initial_take(cue,window,lambda:actor().render(cue['english'],voices[cue['speaker']],
+                        self.config.cache/job_id/'actor-utterances',window,**({'context_key':{'cue_id':cue['id']}} if _beta.beta_settings(self.config) else {}),**vox_options(self.config))),window,
                         again=lambda seed,text=None:actor().render(text or cue['english'],voices[cue['speaker']],
                             self.config.cache/job_id/'actor-utterances',window,seed=seed,**({'context_key':{'cue_id':cue['id']}} if _beta.beta_settings(self.config) else {}),**vox_options(self.config))))
                 except LineClaimLost:

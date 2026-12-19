@@ -132,9 +132,9 @@ DEFAULTS = {
            # (the full record: GET /tv-api/session?id=..&evidence=1); True puts the full record back into every reply.
            # light_chunk_states True: the playback path reads chunk states without decoding receipts; False = as before.
            "heartbeat_evidence": False, "light_chunk_states": True,
-           # No freeze when the dub cannot arrive in time: that one window plays with the film's own audio (tv.py
-           # _original_due). blocked: the dub job is held (no graphics card); late: the dub is only slow (0 = never).
-           "original_when_dub_late": True, "original_blocked_lead_seconds": 25, "original_late_lead_seconds": 20,
+           # Checked dialogue-free openings can play immediately. Substituting
+           # original speech for a late dub is an explicit opt-in.
+           "original_when_dub_late": False, "original_blocked_lead_seconds": 25, "original_late_lead_seconds": 20,
            # F06: the start / seek lead is counted in whole windows from the window under the playhead, and the
            # throughput rule of the start gate never asks for more than max_gate_lead_seconds.
            "lead_whole_windows": True, "max_gate_lead_seconds": 120,

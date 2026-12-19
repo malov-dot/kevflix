@@ -981,8 +981,15 @@ class TVService:
                         self.cancel_unshared_job(job["id"], linger=False)
                     raise ValueError("YouTube playback was stopped")
                 if action == "dub" and value.get("yt_range"):
+                    window = int(self.config["segment_seconds"])
+                    value.pop("plex_window_seconds", None)
                     value.update(yt_wait_dub=False, yt_stream=not bool(enabled),
-                                 segment_seconds=int(self.config["segment_seconds"] if enabled else self._yt_opt("stream_segment_seconds")))
+                                 segment_seconds=window if enabled else int(self._yt_opt("stream_segment_seconds")))
+                    if (enabled and _actor_beta_on(self.config) and not _full_pcm_on(self.config)
+                            and _producer._flag(self._tv_cfg(), "mux_ahead_unlimited", True)
+                            and window >= 10 and window % 5 == 0):
+                        # Use the same split clocks as Plex. Translation still sees 30 s of context.
+                        value.update(plex_window_seconds=window, segment_seconds=5)
                 value["position"] = min(max(0, new_position), max(0, value["duration"] - .1))
                 value["start_index"] = int(value["position"] // value["segment_seconds"])
                 value["generation"] += 1
@@ -1542,7 +1549,7 @@ class TVService:
                 waiting_open = value.get("yt_range") and value["dub"] and not ready
                 if waiting_open and blocked and (not job or job["state"] != "waiting_resources"):
                     blocked = None
-                result.update(original_fallback=not waiting_open and _producer._flag(self._tv_cfg(), "original_when_dub_late", True),
+                result.update(original_fallback=not waiting_open and _producer._flag(self._tv_cfg(), "original_when_dub_late", False),
                               original_fallback_segments=played_original,
                               original_audio_now=current in played_original,
                               dub_blocked={"code": blocked["code"], "since": blocked["since"]} if blocked else None,
@@ -1980,11 +1987,13 @@ class TVService:
 
     @staticmethod
     def _gain_span(value):
+        if value.get("yt_range"):
+            return min(30.0, value["duration"])
         if value.get("plex_window_seconds"):
             # Keep the opening measurement sequential. Seeking across the NAS
             # while it serves dialogue and video can stall all three readers.
             return min(120.0, value["duration"])
-        return min(30.0, value["duration"]) if value.get("yt_range") else value["duration"]
+        return value["duration"]
 
     def _stored_loudness(self, value, job):
         """The job's current gain record ({"key", "result"}) or None. In-process copy first, then the job payload."""
@@ -2197,7 +2206,7 @@ class TVService:
     # encode is published only while its session, generation and job are still current (the existing epoch rules).
     # Switching the key off restores the legacy buffer_segments/MAX_EXTRA_MUX_SEGMENTS serial loop untouched.
     SNAPSHOT_TTL = 1.0
-    # Original audio for a window the dub cannot deliver in time (tv.original_when_dub_late, default ON): when playback
+    # Original audio for a window the dub cannot deliver in time (tv.original_when_dub_late, opt-in): when playback
     # is this close to a window whose dub is not ready, that ONE window is muxed with the film's own audio (levelled
     # with the job's gain) instead of letting the picture freeze. The TV re-reads an unchanged playlist every 15 s and
     # fetches a segment 29 s before it is needed (2026-10-25 log), so the window must be published about 23 s ahead:
@@ -2267,12 +2276,14 @@ class TVService:
 
     def _check_opening(self, ident, value, state, index):
         pieces = _producer.pieces_per_window(value)
-        if index != state.get("quiet_windows", 0) or index >= 3 * pieces or state.get("checking_intro") or state.get("intro_done"):
+        if index != state.get("quiet_windows", 0) or index >= 4 * pieces or state.get("checking_intro") or state.get("intro_done"):
             return
         if value["start_index"] or value.get("seek_latch") or not _actor_beta_on(self.config):
             return
         owner = ProcessOwner()
-        snapshot = dict(value, segment_seconds=_producer.audio_seconds(value))
+        snapshot = dict(value)
+        batch = min(4 * pieces - index, max(1, 15 // value["segment_seconds"]),
+                    math.ceil(value["duration"] / value["segment_seconds"]) - index)
         with self.lock:
             if self.sessions.get(ident) is not value or state["generation"] != value["generation"]:
                 return
@@ -2280,10 +2291,10 @@ class TVService:
             self._encodes.setdefault(ident, set()).add(owner)
 
         def check():
-            quiet = False
+            quiet = 0
             try:
-                from .opening import quiet_window
-                quiet = quiet_window(self.config, owner, snapshot, index // pieces)
+                from .opening import quiet_pieces
+                quiet = quiet_pieces(self.config, owner, snapshot, index, batch)
             except Cancelled:
                 return
             except Exception as error:
@@ -2294,9 +2305,9 @@ class TVService:
             with self.lock:
                 if self.sessions.get(ident) is value and value["generation"] == snapshot["generation"]:
                     state["checking_intro"] = None
-                    state["quiet_windows"] = index + pieces if quiet else index
-                    state["intro_done"] = not quiet
-                    logging.info("tv opening segment %d: %s", index, "no speech detected" if quiet else "wait for dub")
+                    state["quiet_windows"] = index + quiet
+                    state["intro_done"] = quiet < batch
+                    logging.info("tv opening segment %d: %d/%d pieces clear", index, quiet, batch)
                     self.wake.set()
 
         threading.Thread(target=check, name="tv-opening", daemon=True).start()
@@ -2316,7 +2327,7 @@ class TVService:
             return
         position = value["position"]
         current = max(value["start_index"], int(position // seg))
-        total = _producer.production_limit(value, total)
+        total = _producer.mux_production_limit(value, total)
         muxed = value["segments"]
 
         def chunk_ready(max_age):
@@ -2465,7 +2476,7 @@ class TVService:
         'start':   playback has not started in this seek epoch and the dub job is held: nothing can be dubbed until
                    the card is free, so the lead the start gate asks for is filled with the film's own audio and the
                    film starts now. With the card available the start gate waits for the dub: the film opens dubbed."""
-        if first is None or first in ready or not _producer._flag(cfg, "original_when_dub_late", True):
+        if first is None or first in ready or not _producer._flag(cfg, "original_when_dub_late", False):
             return None
         if job["state"] in KEEP_READY_STATES:
             return None
@@ -2956,7 +2967,7 @@ class TVService:
                             current + max(2, _producer.pieces_per_window(value), int(self.config["tv"]["buffer_segments"])))
                 if _playback_buffering_on(self.config):
                     limit = self._lead_limit(value, _producer.mux_limit(value, limit, self.config["tv"]))
-                limit = _producer.production_limit(value, limit)
+                limit = _producer.mux_production_limit(value, limit)
                 missing = next((i for i in range(current, limit) if i not in value["segments"]), None)
                 beta_priority = None
                 if _playback_buffering_on(self.config) and value["job_id"]:
