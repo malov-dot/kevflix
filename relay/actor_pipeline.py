@@ -98,8 +98,8 @@ def overlap_policy(config):
             'min_probability':number('unclear_min_probability',.65,.1,.95),
             'word_floor':number('unclear_word_floor',.5,.05,.9),
             'bank_min':number('bank_reference_min_seconds',BANK_REFERENCE_MIN_SECONDS,1.0,10.0),
-            'fit_max_speed':number('take_fit_max_speed',TAKE_FIT_MAX_SPEED,1.0,1.6),
-            'line_fit_max_speed':number('line_fit_max_speed',LINE_FIT_MAX_SPEED,1.0,1.5),
+            'fit_max_speed':min(1.12 if beta else 1.6,number('take_fit_max_speed',TAKE_FIT_MAX_SPEED,1.0,1.6)),
+            'line_fit_max_speed':min(1.04 if beta else 1.5,number('line_fit_max_speed',LINE_FIT_MAX_SPEED,1.0,1.5)),
             'line_fit_tolerance':number('line_fit_tolerance_seconds',LINE_FIT_TOLERANCE_SECONDS,0.0,1.0),
             'solo_relax':beta.get('overlap_solo_relax') is True,
             'keep_untimed_words':beta.get('keep_untimed_words') is not False,       # F22
@@ -308,7 +308,7 @@ def deess_rendered_take(path,receipt):
 # read back clean is re-rendered on these seeds before the cue is given up.
 TAKE_RETRY_SEEDS=(7,1234,2024)
 READBACK_ORDINARY_ERROR=.25
-PREFERRED_FIT_FACTOR=1.12      # a take sped up more than this is a poorer (rushed) take: other seeds are tried before accepting it (was 1.30, 2026-10-20)
+PREFERRED_FIT_FACTOR=1.06      # a take sped up more than this is a poorer (rushed) take: other seeds are tried before accepting it (was 1.30, 2026-10-20)
 UNINTELLIGIBLE_ERROR=1.0       # readback word error at or above this: the take says other words altogether
 UNINTELLIGIBLE_SIMILARITY=.5   # ... and its letters resemble the intended words less than this
 
@@ -511,12 +511,24 @@ def already_english(source,english):
     return bool(plain(source)) and plain(source)==plain(english)
 
 
+def spoken_word_target(seconds):
+    """Soft target for conversational English, about 135 words per minute."""
+    return max(2,min(60,round(seconds*2.25)))
+
+
 def translation_request(row, seconds):
-    """Give fast Russian turns a soft word target on the first batched request."""
-    if (row.get('language') in ('ru','rus') and 0 < seconds <= 4.5
+    """Plan the wording in the first batch, before spending time on synthesis."""
+    if (row.get('language') in ('ru','rus') and seconds>0
             and english_word_count(row['text']) >= 2):
-        return russian.request(row,max_words=max(2,math.ceil(seconds*2.65)))
+        return russian.request(row,max_words=spoken_word_target(seconds))
     return russian.request(row)
+
+
+def shorter_spoken_budget(english,seconds,window):
+    """Use the actual actor's pace and allow room for a breath."""
+    words=english_word_count(english)
+    if words<3 or window<=0 or seconds<=0:return None
+    return max(2,min(words-1,spoken_word_target(window),int(words*.95*window/seconds)))
 
 
 def translation_retry_budget(seconds):
@@ -636,7 +648,7 @@ def missing_tail_words(intended,heard):
     return missing[::-1]
 
 
-def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS):
+def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS,shorten_first=False):
     """(path,receipt) is a take already passed through fit_rendered_take. It is accepted when it fits `window` and, if a
     `check(path,receipt) -> {'critical': bool, 'error': float}` (readback) is given, reads back with no critical change, an
     ordinary word error <= READBACK_ORDINARY_ERROR and, when the verdict also carries the readback transcript
@@ -646,7 +658,7 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
     rendered on the next seed
     (render(seed) -> raw (path,receipt); fit(path,receipt) -> (path,receipt)) until one is accepted. When every attempt is too
     long for the slot and `concise() -> str | None` offers a shorter English wording of the same line, that wording is
-    rendered the same way (render(seed,text)); its receipt records the change in receipt['concise']. When nothing is
+    rendered the same way (render(seed,text)). With shorten_first, rushed takes try that wording before a seed retry; its receipt records the change in receipt['concise']. When nothing is
     accepted the best attempt is kept: no critical readback change and not unintelligible, then fitting the slot, then
     clear speech, then its last word heard, then a natural pace (tempo fit <= PREFERRED_FIT_FACTOR), then the LOWEST tempo
     factor. For tied fallback takes with a known line span, prefer lower word error then the closest ending.
@@ -664,6 +676,9 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         entry['fast']=window_fit_factor(got[1],window)>PREFERRED_FIT_FACTOR      # F03: the window's demand, not the line-end fit
         if text is not None:entry['text']=text
         intended=verdict.get('intended') or got[1].get('requested_text') or text
+        if shorten_first:
+            words=english_word_count(intended)
+            if words>=5 and 0<seconds and words>3.1*min(seconds,window):entry['fast']=True
         missing=missing_tail_words(intended,verdict.get('readback')) if check is not None else None
         if missing is not None:
             entry['tail_ok']=not missing
@@ -682,17 +697,22 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
             return False
         attempts.append((judge(seed,got,text),got,text))
         return attempts[-1][0]['accepted']
+    def try_shorter():
+        shorter=concise()
+        if isinstance(shorter,str) and shorter.strip():
+            for seed in concise_seeds:
+                if attempt(seed,shorter.strip()):break
+    initial=attempts[0][0]
+    tried_shorter=shorten_first and concise is not None and (initial['fast'] or initial['overrun'])
+    if tried_shorter:try_shorter()
     for seed in seeds:
         if seed==primary:continue
         if attempts[-1][0]['accepted']:break
         attempt(seed)
     usable=[item for item in attempts if item[1] is not None]
-    if concise is not None and not any(item[0]['accepted'] for item in usable) and usable and all(item[0]['overrun'] for item in usable):
-        shorter=concise()
-        if isinstance(shorter,str) and shorter.strip():
-            for seed in concise_seeds:
-                if attempt(seed,shorter.strip()):break
-            usable=[item for item in attempts if item[1] is not None]
+    if not tried_shorter and concise is not None and all(item[0]['overrun'] for item in usable):
+        try_shorter()
+        usable=[item for item in attempts if item[1] is not None]
     accepted=[item for item in usable if item[0]['accepted']]
     target=min(window,line_span) if line_span is not None and 0<line_span<math.inf else None
     best=accepted[0] if accepted else min(usable,key=lambda item:(item[0]['critical'] or item[0]['error']>=UNINTELLIGIBLE_ERROR,
@@ -750,9 +770,9 @@ AUDIBLE_MIN_IN_WINDOW_SECONDS=.5
 # Owner decision 2026-10-19: a take masked by loud music or effects, or so quiet that it sits below the audibility floor (a
 # whisper the original mix barely carries), is raised, not dropped. Each re-render lifts it by this step until it is heard over
 # the rest of the mix, never beyond the cap (a take attenuated by the mix itself is still dropped).
-# Owner rule 2026-10-20: the dub is as loud as the original line, so the lift is the least that makes the take heard: a 2 dB ladder
-# (the 6 dB ladder lifted a take that needed 5 dB by 6 and one that needed 9 by 12). Every other take is at exactly the level of the
-# original line (cinematic.actor_mix_levels), and report mix_levels names any lift (audibility_boost_db).
+# Dialogue starts one step above the matched source level. Count that step against
+# the same 4 dB ceiling when the audibility check requests a further lift.
+DUB_DIALOGUE_LIFT_DB=2.
 AUDIBLE_BOOST_STEP_DB=2.
 AUDIBLE_BOOST_MAX_DB=4.   # owner rule 2026-10-21: never more than 4 dB louder than the original line (a take that would need more keeps the original audio instead); was 12
 AUDIBLE_BOOST_REASONS=frozenset({'take masked by the rest of the rendered mix','take is silent inside the render range'})
@@ -1991,6 +2011,8 @@ class ActorPipeline:
         asked=[]
         for row in translated_rows:
             if row.get('translation')=='already-English':continue
+            # A short English translation can leave a natural pause. Never pad it with extra words.
+            if sources[row['id']].get('language') in ('ru','rus'):continue
             wanted=timed_word_range(row['english'],spans.get(row['id']))
             if wanted:asked.append((row,wanted))
         if not asked:return {}
@@ -2946,6 +2968,7 @@ class ActorPipeline:
         import copy
         import sqlite3
         pristine=copy.deepcopy((cues,all_cues,report));lost=[];inaudible=[];forced={};boosts={};ducks={}
+        base_lift=DUB_DIALOGUE_LIFT_DB if _beta.beta_settings(self.config) else 0.
         if claimant is None:claimant=_lines.new_claimant(_lines.window_key(report['render_start'],report['render_end']))
         attempt=0;outcome=None
         earlier=[]        # F22: wall seconds of every attempt that had to be repeated (report['timing'] only shows the last one)
@@ -2973,17 +2996,17 @@ class ActorPipeline:
                     fresh={};lifted=False
                     for ident in error.cue_ids:
                         if ident in forced:continue
-                        step=audible_lift_step(rows.get(ident),boosts.get(ident,0.),
+                        step=audible_lift_step(rows.get(ident),boosts.get(ident,base_lift),
                                                one_pass=(_beta.beta_settings(self.config) or {}).get('audible_one_pass') is not False)
                         if step:
-                            boosts[ident]=boosts.get(ident,0.)+step;lifted=True
+                            boosts[ident]=boosts.get(ident,base_lift)+step;lifted=True
                             continue
                         # F26: the permitted lift is not enough. Once per take, lower the bed under it (never the voice above
                         # the cap); the re-measurement decides, and a take that is still masked keeps the original.
                         depth=bed_duck_db(self.config)
-                        extra=None if ident in ducks else audible_duck_step(rows.get(ident),boosts.get(ident,0.),depth)
+                        extra=None if ident in ducks else audible_duck_step(rows.get(ident),boosts.get(ident,base_lift),depth)
                         if extra is not None:
-                            ducks[ident]=depth;boosts[ident]=boosts.get(ident,0.)+extra;lifted=True
+                            ducks[ident]=depth;boosts[ident]=boosts.get(ident,base_lift)+extra;lifted=True
                         else:fresh[ident]='take_not_audible_in_render'
                     if not fresh and not lifted:
                         outcome={'kind':'take_not_audible_in_render','cues':error.cue_ids};break
@@ -3178,7 +3201,9 @@ class ActorPipeline:
                 raise answer
             english=str(answer[0]).strip()
             if translation_artifact_reason(english,source['text']):return None
-            if code in ('ru','rus') and russian.problem(source['text'],english):return None
+            if code in ('ru','rus'):
+                if not 0<english_word_count(english)<english_word_count(cue['english']):return None
+                if critical_readback_changes(cue['english'],english) or russian.problem(source['text'],english):return None
             return english if english and english!=cue['english'] else None
         def fuller_english(cue,minimum):
             """The same line, translated again with a MINIMUM word budget (fuller natural phrasing, same meaning, no new
@@ -3222,18 +3247,31 @@ class ActorPipeline:
             first=fit(path,receipt)
             # Cadence admits only the primary take and retry 7.
             vox = _beta.actor_engine(self.config)=='vox'
+            ru=(cue.get('language') or (report.get('language') or {}).get('language')) in ('ru','rus')
+            asked_shorter=False
+            def shorten():
+                nonlocal asked_shorter
+                if not policy['concise_retranslation']:return None
+                if not ru:return concise_english(cue,window)
+                budget=shorter_spoken_budget(cue['english'],_slot.unfitted_seconds(first[1]),window)
+                if budget is None:return None
+                asked_shorter=True
+                # A retry must be tighter than the first request or the translator can just replay its cache.
+                return concise_english(cue,window,min(budget,max(2,spoken_word_target(line_span)-1)))
             chosen=first if again is None else choose_take(*first,window,render=again,fit=fit,check=lambda p,r:take_check(cue,p,r),
                                seeds=(7,) if vox else TAKE_RETRY_SEEDS,
                                concise_seeds=(42,7) if vox else CONCISE_SEEDS,
                                line_span=line_span,
                                recoverable=lambda error:_beta.is_cue_unavailable(self.config,error),
-                               concise=lambda:concise_english(cue,window) if overlap_policy(self.config)['concise_retranslation'] else None)
+                               concise=shorten,shorten_first=ru and policy['concise_retranslation'])
             # Owner decision 2026-10-20 (relay/slot_fill.py): a take that ends well before the original speaker stopped is slowed
             # to fill the slot (one atempo < 1, same readback gate). F13: before that, a take that the tempo steps cannot bring
             # onto the line is translated again from its MEASURED length: fuller when it ends early (take under 85 % of the
             # line), shorter when it ends more than 0.5 s late. One of the two at most, each line once, and all of a window's
             # measured re-translations together within retranslation_budget_seconds. Either way the published take is this result.
             span,cfg=float(cue['end'])-float(cue['start']),policy['slot_fill']
+            if ru:
+                cfg=dict(cfg,fuller=False,shorter=cfg['shorter'] and not asked_shorter)
             if again is not None and (cfg['fuller'] or cfg['shorter']):
                 used=report.setdefault('measured_retranslation',{'budget_seconds':cfg['retranslation_budget'],'seconds':0.,'lines':0,'skipped':0})
                 seconds=float(chosen[1].get('seconds') or 0)
@@ -3537,11 +3575,14 @@ class ActorPipeline:
                     pan,gain,levels=_ctf.mix_levels(actor_mix_levels,speech,voice,cue,origin,rate,lfe)
                 except ValueError as error:
                     issues.append({'kind':'actor_gain_unresolved','cue':cue['id'],'reason':str(error)});continue
-                lift=float((boosts or {}).get(cue['id'],0.))
-                if lift:gain=gain*10**(lift/20);levels=dict(levels,audibility_boost_db=lift)
+                base_lift=DUB_DIALOGUE_LIFT_DB if _beta.beta_settings(self.config) else 0.
+                lift=min(AUDIBLE_BOOST_MAX_DB,float((boosts or {}).get(cue['id'],base_lift)))
+                if lift:
+                    gain*=10**(lift/20)
+                    levels=dict(levels,audibility_boost_db=lift,dialogue_lift_db=base_lift)
                 if (ducks or {}).get(cue['id']):levels=dict(levels,bed_duck_db=float(ducks[cue['id']]))      # F26: the bed, not the voice
                 if 'source_db' in levels:
-                    # Owner rule 2026-10-20: the dub is as loud as the original line. 0.0 unless the gain cap or an audibility lift moved it.
+                    # Record the final difference from the source, including the dialogue lift.
                     levels=dict(levels,level_deviation_db=round(20*math.log10(gain)+levels['generated_db']-levels['source_db'],3))
                 line['mix_levels']=levels
                 if left<0 or left+len(voice)>len(generated):

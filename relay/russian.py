@@ -651,9 +651,9 @@ def names(text):
     return [(m.group(), en) for pat,en in terms
             for m in [re.search(r'\b(?:'+pat+r')\b',text,re.I)] if m]
 
-INSTRUCTION = ('Translate this Russian speech into natural conversational English. Preserve the meaning, '
-               'questions, negatives and numbers. Keep digits as digits. Do not invent missing words. '
-               'Output only the translation.')
+INSTRUCTION = ('Translate this Russian speech into short, natural spoken English. Use everyday words and contractions. '
+               'Cut filler and needless repetition. Keep the whole point, tone, who did what, names, questions, '
+               'negatives and numbers. Keep digits as digits. Do not invent missing words. Output only the translation.')
 
 def normalize(text):
     """Normalize spoken quantities and polite address for the translator."""
@@ -691,7 +691,7 @@ def prompt(text, context='', maximum=None, minimum=None):
     if re.fullmatch(r"\s*класс\s*!+\s*",text,re.I):
         parts.append("As an exclamation of approval use a natural equivalent such as Great!")
     if maximum:
-        parts.append("Use idiomatic contractions. Keep the speaker's intent and tone. Drop filler before content.")
+        parts.append("Rephrase to fit comfortably. Never cut off a sentence or pad it to fill time.")
         parts.append('Aim for %s%d words without changing meaning.' %
                      (('%d-' % minimum) if minimum else 'at most ',maximum))
         facts = ', '.join(_facts(normalize(text)))
