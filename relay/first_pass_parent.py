@@ -233,12 +233,22 @@ def _run(config, owner, *, folder, original_source_wav, source_layout_evidence, 
                                 code_directory=HERE, scope=scope, origin=origin, device=device)
     with _folder_lock(folder):         # a concurrent caller of the same window waits, then reuses the bundle
         cached, stale = reusable(folder, expected, frames=frames)
+        if cached is None and mode == 'movie-lease' and device == 'cuda':
+            # Made on the processor while Sem was running: the same separation, keyed with its own device.
+            other = {**expected, 'inputs': {**expected['inputs'], 'params': {**expected['inputs']['params'], 'device': 'cpu'}}}
+            cached, _ = reusable(folder, other, frames=frames)
+            expected = expected if cached is None else other
         if cached is not None:
             return {**cached, 'reused': True, 'stale_cache_reasons': [], 'parent': _parent_record(expected)}
         producer = RESIDENT if mode == 'movie-lease' else None
         if mode == 'movie-lease' and producer is None:
             raise faulted(ValueError('first_pass_admission movie-lease requires the resident movie producer '
                                      '(relay.movie_pipeline)'), 'fatal', 'demucs_producer_missing')
+        if mode == 'movie-lease' and device == 'cuda' and hasattr(producer, 'device_now'):
+            device = producer.device_now(owner)       # 'cpu' while Sem is running (app_runtime/processor_lease.py)
+            expected = expected if device == 'cuda' else expected_request(
+                original_source_wav=original_source_wav, source_layout=source_layout_evidence['layout'], frames=frames,
+                model_pins=beta['demucs_model_pins'], threads=threads, code_directory=HERE, scope=scope, origin=origin, device=device)
         folder = Path(folder) / 'first-pass'
         folder.mkdir(parents=True, exist_ok=True)
         paths = {n: folder / ('first-pass-' + n) for n in ('request.json', 'receipt.json', 'abort.json')}

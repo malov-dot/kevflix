@@ -286,8 +286,13 @@ class SpeakerAnalyzer:
             self._policy['diart_turns'] = {'setting': diart_setting, **diart_turns.policy()}
         # actor_beta.diart_stream (default ON with actor_beta.enabled): live Diart sidecar. Deliberately NOT part of _policy:
         # the pyannote fallback below must keep its cache keys, and streaming answers are never cached (see _stream_analyze).
-        # The manager only spawns the sidecar on the first analyze() call.
+        # The manager spawns the sidecar in start_diart() or else on the first analyze() call.
         self._diart_stream = diart_stream.DiartStream(config) if diart_stream.enabled(config) else None
+
+    def start_diart(self):
+        """Start the Diart sidecar without waiting for it (the worker's warm-up)."""
+        if self._diart_stream is not None:
+            self._diart_stream.start()
 
     def close(self):
         """Release what this analyzer started outside the process (the Diart sidecar)."""

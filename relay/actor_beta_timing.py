@@ -10,8 +10,10 @@ discarded cue keeps its original speech. This helper:
 1. Moves readback-invalid takes (the issue rows the existing verification loop already emitted with its exact
    semantics: speech_readback_mismatch / critical_readback_mismatch) to ordinary original fallback BEFORE
    scheduling, and protects their original source spans.
-2. Schedules the remaining takes with the unchanged scheduler. While timing overruns remain, moves ONLY the
-   earliest offending cue to original fallback, protects its original source span and reschedules.
+2. Schedules the remaining takes with the unchanged scheduler. While timing overruns remain, moves ONE cue to original
+   fallback, protects its original source span and reschedules: the cue (an offender or a line of the same unbroken run
+   before it) whose removal leaves the most takes playing. The earliest offender alone brought down whole exchanges: its
+   original speech became a wall, the next line no longer fitted, and so on (five good lines in a row on 2026-12-18).
 
 Durations, gaps, max-early, walls and canonical/carry handling are unchanged; no tempo, clipping or truncation.
 Any malformed state (cue/line mismatch, duplicate ids, unmapped or unknown issue, scheduler error, no progress)
@@ -46,6 +48,39 @@ def _canonical_override(cues, lines, placements, timing_issues):
 
 def _overlaps(cue, span):
     return min(float(cue['end']), span[1]) > max(float(cue['start']), span[0])
+
+
+RUN_GAP_SECONDS = 0.35          # lines closer than this belong to one unbroken exchange
+MAX_TRIALS = 12
+
+
+def _best_drop(rows, live, offenders, walls, floor_for, end, schedule, merge):
+    """The cue to keep original: try each offender and the lines of its run just before it; the trial that leaves the fewest
+    overruns wins, then the fewest lines lost, then the shortest original line, then the earliest."""
+    order = sorted(live, key=lambda k: live[k])
+    spans = {c['id']: (float(c['start']), float(c['end'])) for c, _ in rows}
+    trials = []
+    for cue in sorted(offenders, key=lambda k: live[k]):
+        at = order.index(cue)
+        while True:
+            if order[at] not in trials:
+                trials.append(order[at])
+            if at == 0 or spans[order[at]][0] - spans[order[at - 1]][1] > RUN_GAP_SECONDS or len(trials) >= MAX_TRIALS:
+                break
+            at -= 1
+    def score(cue):
+        span = spans[cue]
+        rest = [(c, l) for c, l in rows if c['id'] != cue and not _overlaps(c, span)]
+        if not rest:
+            return (0, len(rows), span[1] - span[0], live[cue])
+        cues = [c for c, _ in rest]
+        try:
+            placed, issues = schedule(cues, [l['seconds'] for _, l in rest], origin=floor_for(cues), end=end, protected=merge(walls + [span]))
+        except ValueError:
+            return (len(rows) + 1, len(rows), span[1] - span[0], live[cue])
+        _, issues = _canonical_override(cues, [l for _, l in rest], placed, issues)
+        return (len({i.get('cue') for i in issues}), len(rows) - len(rest), span[1] - span[0], live[cue])
+    return min(trials, key=score)
 
 
 def schedule_with_reschedule(issues, report, cues, lines, protected, *, floor_for, end, schedule, merge):
@@ -128,9 +163,9 @@ def schedule_with_reschedule(issues, report, cues, lines, protected, *, floor_fo
                 raise _Abort('unmapped or unknown timing issue')
             if iteration == limit:
                 raise _Abort('no convergence within candidate bound')
-            earliest = min({i['cue'] for i in timing_issues}, key=lambda k: live[k])
+            offenders = {i['cue'] for i in timing_issues}
             before = len(rows)
-            drop(earliest, [TIMING_KIND], 'timing')
+            drop(_best_drop(rows, live, offenders, walls, floor_for, end, schedule, merge), [TIMING_KIND], 'timing')
             if len(rows) >= before:
                 raise _Abort('no progress')
     except _Abort as error:

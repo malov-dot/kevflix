@@ -59,6 +59,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent              # <app>/relay/movie_pipeline
@@ -67,6 +68,7 @@ PROTOCOL = 'kevflix-analysis-rpc-v1'
 EXIT_OK, EXIT_REFUSED, EXIT_RESOURCE = 0, 2, 75
 MAX_LINE_CHARS = 1 << 20                            # one protocol line (either direction)
 INLINE_MAX = 512 * 1024                             # larger args/results travel as owned JSON files
+MAX_WORKING_SET = 16 * 1024**3        # recognizers, speakers and translator in one process pass 8 GiB; 12 GiB stay free on the PC
 MAX_ARGS_BYTES = 256 << 20
 MAX_RESULT_BYTES = 256 << 20
 MAX_AUDIO_BYTES = 1 << 30
@@ -317,16 +319,18 @@ def _ct2_policy_identity(language, chosen, libraries):
     (LanguageTools.policy_metadata()['runtime'], else importlib.metadata). Part of the raw language-cache namespace and
     of every ready/device report. Refuses when the chosen type is not the policy type or no version is known."""
     from relay.ct2_policy import CUDA_COMPUTE_TYPE, POLICY_ID
+    from relay.language import CPU_COMPUTE_TYPE
     from relay.movie_faults import MovieConfigurationError
     metadata = language.policy_metadata()
     policy, runtime = metadata.get('policy') or {}, metadata.get('runtime') or {}
     version, source = runtime.get('version'), 'selected-child-distribution-metadata'
     if not version:
         version, source = libraries.get('ctranslate2'), 'importlib.metadata'
-    if policy.get('id') != POLICY_ID or chosen != CUDA_COMPUTE_TYPE or not version:
+    required = CPU_COMPUTE_TYPE if getattr(language, 'device', 'cuda') == 'cpu' else CUDA_COMPUTE_TYPE      # cpu: Sem is running
+    if policy.get('id') != POLICY_ID or chosen != required or not version:
         raise MovieConfigurationError('ct2_policy_identity_invalid',
                                       'analysis worker CT2 policy %r chose %r (required %s %s); ctranslate2 %r'
-                                      % (policy.get('id'), chosen, POLICY_ID, CUDA_COMPUTE_TYPE, version))
+                                      % (policy.get('id'), chosen, POLICY_ID, required, version))
     return {'id': POLICY_ID, 'identity': policy.get('identity'), 'compute_type': chosen,
             'ctranslate2_version': str(version), 'version_source': source, 'legacy': bool(runtime.get('legacy')),
             'compatibility': runtime.get('compatibility')}
@@ -418,6 +422,10 @@ class Worker:
                                           'X-Translator uses native Qwen recognition; legacy analysis is forbidden')
         cache_root = Path(init['cache_root'])
         import torch
+        self.device = init.get('device') or 'cuda'       # 'cpu' only from a processor lease (Sem is running)
+        if self.device not in ('cuda', 'cpu'):
+            raise MovieConfigurationError('invalid_model_device', str(self.device))
+        card = self.device == 'cuda'
         from relay.language import (LanguageTools, ct2_compute_type, iso, qwen3_model_report, qwen3_policy_text,
                                     translation_quantization_of, qwen3_batch_size)
         self.iso, self.file_identity = iso, file_identity
@@ -428,11 +436,11 @@ class Worker:
         # translation_quantization ('none' bf16 | 'int8' weight-only): validated by Config; only a qwen3 run reads it.
         self.quantization = translation_quantization_of(self.config.data) if self.qwen3 else 'none'
         self.english_operation = QWEN3_OPERATION if self.qwen3 else M2M100_OPERATION
-        if not torch.cuda.is_available():
+        if card and not torch.cuda.is_available():
             raise MovieConfigurationError('cuda_unavailable',
                                           'CUDA is unavailable in the analysis worker; CPU inference is not substituted')
         index = 0
-        total_mib = int(torch.cuda.get_device_properties(index).total_memory // MIB)
+        total_mib = int(torch.cuda.get_device_properties(index).total_memory // MIB) if card else None
         budget = init.get('budget') or {}
         budget_mib, others = budget.get('budget_mib'), budget.get('other_residents_mib')
         self.memory = {'total_mib': total_mib, 'budget_mib': budget_mib, 'other_residents_mib': others,
@@ -447,15 +455,15 @@ class Worker:
             fraction = min(1.0, float(allowed) / float(max(1, total_mib)))
             torch.cuda.set_per_process_memory_fraction(fraction, index)
             self.memory.update(allowed_mib=allowed, torch_memory_fraction=round(fraction, 4))
-        if self.qwen3:
-            batch = qwen3_batch_size(self.config)
+        batch = qwen3_batch_size(self.config) if self.qwen3 else None
+        if self.qwen3 and card:
             qwen3_admission(qwen3_model_report(self.config.data['translation_llm_model'], self.quantization, batch=batch),
                             self.config.data['translation_llm_model'], self.quantization, self.memory, budget_mib, others)
-        self.language = LanguageTools(self.config, device='cuda')
+        self.language = LanguageTools(self.config, device=self.device)
         self.audio_events = None
         if self.config.data.get('audio_event_model'):
             from relay.audio_events import AudioEventClassifier
-            self.audio_events = AudioEventClassifier(self.config.data['audio_event_model'], device='cuda:%d' % index)
+            self.audio_events = AudioEventClassifier(self.config.data['audio_event_model'], device='cuda:%d' % index if card else 'cpu')
         self.speaker_cache = AnalysisCache(cache_root, {'kevflix': PROTOCOL, 'role': 'community1-speakers'})
         settings = self.config.data
         self.generic = settings.get('speech_engine') == 'generic'
@@ -476,14 +484,21 @@ class Worker:
             }
         else:
             from relay.speakers import SpeakerAnalyzer
-            self.speakers = SpeakerAnalyzer(self.config, cinematic=False, device='cuda', cache=self.speaker_cache)
+            self.speakers = SpeakerAnalyzer(self.config, cinematic=False, device=self.device, cache=self.speaker_cache)
         memo_path, memo = _identity_memo(cache_root)
         used = {}
         try:
             translation = translation_identity(settings, self.generic, self.qwen3, memo, file_identity, used,
                                                lambda: ct2_compute_type(self.language.device_name))
             asr = {'model': _tree_identity(settings['asr_model'], memo, file_identity, used),
+                   **({'russian': _tree_identity(settings['russian_asr_model'], memo, file_identity, used)}
+                      if settings.get('russian_asr_model') else {}),
                    'precision': ct2_compute_type(self.language.device_name)}
+            if self.qwen3 and not card:
+                from relay import processor_translate
+                model = Path(settings['translation_cpu_model'])
+                translation['processor'] = {'layout': processor_translate.LAYOUT, 'model': model.name, 'bytes': model.stat().st_size,
+                                            'modified_ns': model.stat().st_mtime_ns}
         except OSError as error:
             raise MovieConfigurationError('language_assets_missing', str(error)) from error
         _save_memo(memo_path, used)                   # bounded: only the files this start identified
@@ -491,6 +506,7 @@ class Worker:
         # raw outputs produced by older code. Fixed policy strings alone are not identity.
         code = {name: sha256_file(path, 64 << 20)[0] for name, path in (
             ('relay/language.py', APP / 'relay' / 'language.py'),
+            ('relay/russian_speech.py', APP / 'relay' / 'russian_speech.py'),
             ('relay/ct2_policy.py', APP / 'relay' / 'ct2_policy.py'),
             ('relay/speech.py', APP / 'relay' / 'speech.py'),
             ('relay/movie_pipeline/analysis_child.py', Path(__file__).resolve()))}
@@ -498,7 +514,7 @@ class Worker:
         self.ct2_policy = _ct2_policy_identity(self.language, asr['precision'], libraries)
         self.language_namespace = {
             'kevflix': PROTOCOL, 'role': 'language', 'device': self.language.device_name,
-            'gpu': torch.cuda.get_device_name(index), 'code': code, 'libraries': libraries,
+            'gpu': torch.cuda.get_device_name(index) if card else None, 'code': code, 'libraries': libraries,
             'ct2_policy': self.ct2_policy, 'asr': asr, 'translation': translation,
             'generic_vad': self.generic_vad_identity,
             'generic_voice': self.generic_speech.identity() if self.generic_speech else None,
@@ -638,6 +654,8 @@ class Worker:
                            **({'min_words': fuller[index]} if fuller[index] else {})}
             if code == 'ru' and isinstance(row.get('context'), str) and row['context']:
                 keys[index]['context'] = row['context'][:140]
+            if code == 'ru':                          # the neighbouring speech is part of the question, so of the cache key too
+                keys[index].update({k: row[k][:600] for k in ('before', 'after') if isinstance(row.get(k), str) and row[k]})
             if code == 'en' or not code or code in ('und', 'unknown'):
                 misses.append(index)                  # passthrough / unresolved: decided without a model or the cache
                 continue
@@ -649,7 +667,7 @@ class Worker:
                 results[index] = {'english': str(hit[0]), 'basis': str(hit[1])}
         if misses:
             outcomes = self.language.english_batch([
-                keys[i] if 'context' in keys[i] else
+                keys[i] if any(k in keys[i] for k in ('context', 'before', 'after')) else
                 {'text': rows[i]['text'], 'language': rows[i].get('language'), 'min_words': fuller[i],
                  **({'max_words': words[i]} if words.get(i) else {})} if fuller.get(i) else
                 (rows[i]['text'], rows[i].get('language')) + ((words[i],) if words.get(i) else ()) for i in misses])
@@ -677,7 +695,7 @@ class Worker:
             wav, language = args['wav'], args.get('language')
             vad, beam = bool(args.get('vad', True)), int(args.get('beam_size', 5))
             task = args.get('task', 'transcribe')
-            options = {'spoken_numbers': True} if args.get('spoken_numbers') is True else {}
+            options = {key: True for key in ('spoken_numbers', 'finished_line') if args.get(key) is True}
             return self._cached('faster-whisper-speech-v2',
                                 {'audio': self.file_identity(wav), 'language': language, 'vad': vad,
                                  'beam_size': beam, 'task': task, **options},
@@ -710,11 +728,21 @@ class Worker:
                 unlink_quiet(output)
                 raise
         if op == 'language_id':
-            return self.language.language_id(args['wav'], [[float(a), float(b)] for a, b in args['spans']])
+            spans = [[float(a), float(b)] for a, b in args['spans']]
+            if self.device != 'cpu':
+                return self.language.language_id(args['wav'], spans)
+            return self._cached('language-id-processor-v1', {'audio': self.file_identity(args['wav']), 'spans': spans},
+                                lambda: self.language.language_id(args['wav'], spans))
         if op == 'audio_events':
             if self.audio_events is None or not self.audio_events.available:
                 return [None] * len(args['spans'])        # no classifier folder: the nonverbal rules use text and pitch only
-            return self.audio_events.classify_spans(args['wav'], [[float(a), float(b)] for a, b in args['spans']])
+            spans = [[float(a), float(b)] for a, b in args['spans']]
+            if self.device != 'cpu':
+                return self.audio_events.classify_spans(args['wav'], spans)
+            import soundfile as sf                    # by its samples: the file's own header carries the time it was written
+            samples = hashlib.sha256(sf.read(str(args['wav']), dtype='float32')[0].tobytes()).hexdigest()
+            return self._cached('audio-events-processor-v1', {'samples': samples, 'spans': spans},
+                                lambda: self.audio_events.classify_spans(args['wav'], spans))
         if op == 'english':
             text, language = str(args['text']), args.get('language')
             return self._cached(self.english_operation, {'text': text, 'language': self.iso(language)},
@@ -742,7 +770,7 @@ class Worker:
                 whisper_no_speech=bool(args.get('whisper_no_speech', False))))
         if op == 'warmup':                            # first-call cost of every step on a generated clip; nothing cached
             from relay.movie_pipeline import analysis_warmup
-            return analysis_warmup.run(self, bool(args.get('translation')), self.io_dir)
+            return analysis_warmup.run(self, bool(args.get('translation')), self.io_dir, args.get('part') or 'all')
         if op == 'device_report':
             return {'devices': self.devices(), 'speaker_policy': self.speakers.policy_metadata() if self.speakers else None,
                     'memory': self.memory, 'ct2_policy': dict(self.ct2_policy)}
@@ -805,6 +833,7 @@ def serve(stdin, stdout):
         from relay.app_runtime import lease_client
         from relay.first_pass_resident import LeaseGuard
         guard = LeaseGuard(init.get('lease') or {}, demucs_bed, lease_client)
+        guard.max_working_set = MAX_WORKING_SET
         demucs_bed._block_network()
     except Exception as error:  # noqa: BLE001 - setup of the guard itself is configuration
         out.send({'id': 0, 'failure': {'kind': 'fatal', 'code': 'analysis_guard_setup',
@@ -828,6 +857,15 @@ def serve(stdin, stdout):
             out.send({'id': 0, 'result': worker.ready(started)})
             ready_sent = True
             requests, cancelled = queue.Queue(), set()
+            beside = ThreadPoolExecutor(6, 'analysis-child-beside')
+            in_order = ThreadPoolExecutor(1, 'analysis-child-window')
+
+            def window_op(rid, op, message, deadline):
+                if rid in cancelled:
+                    out.send(_cancelled_reply(rid))
+                else:
+                    _answer(worker, out, guard, rid, op, message, deadline)
+                cancelled.discard(rid)
             threading.Thread(target=_reader, args=(stdin, requests, cancelled), name='analysis-child-reader',
                              daemon=True).start()
             while True:
@@ -844,42 +882,22 @@ def serve(stdin, stdout):
                     return EXIT_REFUSED
                 if rid in cancelled:
                     cancelled.discard(rid)
-                    out.send({'id': rid, 'failure': {'kind': 'cancelled', 'code': 'analysis_request_cancelled',
-                                                     'detail': 'cancelled before it started'}})
+                    out.send(_cancelled_reply(rid))
                     continue
                 deadline = message.get('deadline_s')
                 deadline = float(deadline) if isinstance(deadline, (int, float)) and deadline > 0 else 900.0
-                out.send({'id': rid, 'started': True})
-                # A hung or abandoned request cannot hold the GPU forever: the guard exits 76 (fatal) past it.
-                guard.arm(None, deadline)
-                try:
-                    if op not in OPS:
-                        raise ValueError('unknown analysis op %r' % (op,))
-                    if 'args_file' in message:
-                        args = read_owned_json(message['args_file'], worker.io_dir, MAX_ARGS_BYTES)
+                finished = op == 'speech' and (message.get('args') or {}).get('finished_line') is True
+                if worker.device == 'cpu' or finished:
+                    # The lines being voiced are translated and listened to while the next window is analysed, one step after
+                    # the other. The caller's own time limit covers the lines (analysis_timeout), the guard's deadline the window.
+                    # On the card only the listening runs beside: its small recognizer is on the processor.
+                    if finished or op == 'english_batch':
+                        beside.submit(_answer, worker, out, None, rid, op, message, deadline)
                     else:
-                        args = message.get('args') or {}
-                    if not isinstance(args, dict):
-                        raise ValueError('analysis args must be an object')
-                    value = _plain(worker.run(op, worker.decode(args)))
-                    text = json.dumps(value, allow_nan=True, separators=(',', ':'))
-                    reply = {'id': rid}
-                    if len(text) > INLINE_MAX:
-                        reply['result_file'] = write_owned_json(worker.io_dir, 'r-%d' % rid, value, MAX_RESULT_BYTES)
-                    else:
-                        reply['result'] = value
-                except BaseException as error:  # noqa: BLE001 - every failure is a structured record
-                    if isinstance(error, (KeyboardInterrupt, SystemExit)):
-                        raise
-                    reply = {'id': rid, 'failure': _record(error)}
-                finally:
-                    guard.disarm()
-                try:                                  # actual, current device state (lazily loaded ASR/MT included)
-                    reply.update(stats=worker.stats(), devices=worker.devices())
-                except Exception:  # noqa: BLE001 - telemetry only
-                    pass
+                        in_order.submit(window_op, rid, op, message, deadline)
+                    continue
+                _answer(worker, out, guard, rid, op, message, deadline)
                 cancelled.discard(rid)
-                out.send(reply)
     except (demucs_bed.ResourceAbort, MemoryError) as error:  # admission: lease cancel, Sem present, RAM bound
         text = '%s: %s' % (type(error).__name__, error)
         sys.stderr.write('analysis worker yielded: %s\n' % text)
@@ -891,6 +909,47 @@ def serve(stdin, stdout):
             out.send({'id': 0, 'failure': {'kind': 'fatal', 'code': 'analysis_guard_failure',
                                            'detail': str(error)[:4000]}})
         return EXIT_REFUSED
+
+
+def _cancelled_reply(rid):
+    return {'id': rid, 'failure': {'kind': 'cancelled', 'code': 'analysis_request_cancelled',
+                                   'detail': 'cancelled before it started'}}
+
+
+def _answer(worker, out, guard, rid, op, message, deadline):
+    """Run one request and send its reply; every failure is a structured record."""
+    out.send({'id': rid, 'started': True})
+    # A hung or abandoned request cannot hold the GPU forever: the guard exits 76 (fatal) past it.
+    if guard is not None:
+        guard.arm(None, deadline)
+    try:
+        if op not in OPS:
+            raise ValueError('unknown analysis op %r' % (op,))
+        if 'args_file' in message:
+            args = read_owned_json(message['args_file'], worker.io_dir, MAX_ARGS_BYTES)
+        else:
+            args = message.get('args') or {}
+        if not isinstance(args, dict):
+            raise ValueError('analysis args must be an object')
+        value = _plain(worker.run(op, worker.decode(args)))
+        text = json.dumps(value, allow_nan=True, separators=(',', ':'))
+        reply = {'id': rid}
+        if len(text) > INLINE_MAX:
+            reply['result_file'] = write_owned_json(worker.io_dir, 'r-%d' % rid, value, MAX_RESULT_BYTES)
+        else:
+            reply['result'] = value
+    except BaseException as error:  # noqa: BLE001 - every failure is a structured record
+        if isinstance(error, (KeyboardInterrupt, SystemExit)):
+            raise
+        reply = {'id': rid, 'failure': _record(error)}
+    finally:
+        if guard is not None:
+            guard.disarm()
+    try:                                  # actual, current device state (lazily loaded ASR/MT included)
+        reply.update(stats=worker.stats(), devices=worker.devices())
+    except Exception:  # noqa: BLE001 - telemetry only
+        pass
+    out.send(reply)
 
 
 def main():

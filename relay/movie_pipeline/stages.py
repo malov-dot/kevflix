@@ -252,6 +252,16 @@ def warm_window(config, store, claim, owner, pipeline, separated):
                       error='%s: %s' % (type(error).__name__, str(error)[:300]))
 
 
+def rehearse_window(config, snapshot_claimed, claim, owner, pipeline, separated, base_speakers, actors_module):
+    """Processor route only, after warm_window: the whole preparation once on a private snapshot while the previous window is
+    voiced, for its raw results alone (above all the translations, 10-20 s there), which stay in the analysis worker's
+    content-keyed cache. Its plan and speaker capture are thrown away: the window is prepared as usual once its predecessor
+    was published, and asks again only for what then differs."""
+    result = prepare_window(config, snapshot_claimed, claim, owner, pipeline, separated, base_speakers, actors_module)
+    (Path(separated.original_wav).parent / 'actor-prepared-plan.json').unlink(missing_ok=True)
+    return result.state, result.seconds
+
+
 def render_window(config, real_claimed, claim, owner, pipeline):
     """Coordinator thread: the relay's own process_actor_chunk under the real chunk claim (raises like the relay)."""
     from ..worker import process_actor_chunk

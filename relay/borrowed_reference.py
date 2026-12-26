@@ -69,7 +69,8 @@ def choose_reference_donors(cues, refused_ids, usable, speech_regions, *, max_ga
     strict=True (owner rule 2026-10-20: every line owns its clone; a borrow is the LAST resort and never a guessed voice):
     only a PURE donor qualifies - the same dominant raw diarization label as the borrower (an unknown label on either side
     is not a match), a refined speaker label that does not contradict the borrower's, and a median pitch that is not far
-    from the borrower's. With no pure donor the line is absent from the result and keeps its original audio."""
+    from the borrower's. A line the raw diarization did not hear at all may take the line right beside it when the refined
+    label is the same and both pitches agree. With no pure donor the line is absent and keeps its original audio."""
     label_of = raw_label or _dominant_raw_label
 
     def span(cue):
@@ -95,7 +96,10 @@ def choose_reference_donors(cues, refused_ids, usable, speech_regions, *, max_ga
             adjacent = gap <= DONOR_ADJACENT_SECONDS
             f1, f2 = cue.get('f0_median_hz'), donor.get('f0_median_hz')
             far = bool(f1 and f2 and abs(12 * math.log2(float(f1) / float(f2))) > DONOR_PITCH_SEMITONES)
-            if strict and (not same or relation == 'contradicts' or far):
+            # The detector heard nobody during this line, so it has no raw label at all: the finer analysis naming the same voice in
+            # the line right beside it, with a pitch that agrees, is the same person.
+            unheard = mine is None and relation == 'same' and adjacent and bool(f1 and f2) and not far
+            if strict and (not (same or unheard) or relation == 'contradicts' or far):
                 continue
             if require_refined and relation != 'same':
                 continue

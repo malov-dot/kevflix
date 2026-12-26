@@ -52,8 +52,8 @@ class Engine:
         import torch
         from diart.blocks.aggregation import DelayedAggregation
         from diart.blocks.utils import Binarize
-        from diart_prepass import build_pipeline
-        self.torch, self.params, self.device = torch, params, device
+        from diart_prepass import build_pipeline, voice_prints
+        self.torch, self.params, self.device, self.voice_prints = torch, params, device, voice_prints
         self.pipeline, self.identities = build_pipeline(models, params, device)
         self.aggregation = DelayedAggregation(params['step'], params['latency'], strategy='hamming', cropping_mode='loose')
         self.binarize = Binarize(params['tau_active'])
@@ -76,7 +76,7 @@ class Engine:
         for first in range(0, len(windows), batch_size):
             batch = torch.from_numpy(windows[first:first + batch_size][:, :, None])
             segmentation = self.pipeline.segmentation(batch)
-            embedding = self.pipeline.embedding(batch, segmentation)
+            embedding = self.voice_prints(self.pipeline, batch, segmentation)
             segmentations.extend(segmentation.cpu().numpy())
             embeddings.extend(embedding.detach().cpu())
         return segmentations, embeddings
@@ -220,7 +220,7 @@ def main():
     try:
         import numpy as np
         import torch
-        torch.set_num_threads(4)
+        torch.set_num_threads(4 if args.device == 'cuda' else min(12, max(4, (os.cpu_count() or 8) // 2)))
         engine = Engine(args.models, args.device, params)
         warm = (np.random.RandomState(0).standard_normal((1, engine.size_n)) * 0.05).astype(np.float32)
         engine.model_pass(warm)                       # first-call kernel cost is paid here, not by the first window

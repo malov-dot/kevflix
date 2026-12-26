@@ -1,0 +1,268 @@
+"""Hy-MT3-7B (Tencent, Apache-2.0): the dedicated translation model of the movie path, read from its Q8_0 GGUF file.
+
+Used through the same translator object as Qwen3-8B (relay.language.Qwen3Translator): settings translation_engine "qwen3" with a
+translation_llm_model folder that holds this model (config.json of type hunyuan_v1_dense, its tokenizer files and one *.gguf).
+Qwen3-8B translated spoken Russian word by word ("Here's love", "Jeez!" for the name Zhenya); this model is made for translation,
+takes the surrounding conversation as background, and tolerates recognizer mistakes.
+
+The 8-bit weights are used exactly as stored (int8 codes and one float16 scale per 32 weights): nothing is quantized at start, so the
+load reads 8.7 GB instead of 16.4 GB. Nothing here imports torch or reads weights until a model is built.
+"""
+from __future__ import annotations
+
+import json
+import struct
+import threading
+from pathlib import Path
+
+MODEL_TYPE = 'hunyuan_v1_dense'
+BASIS = 'hy-mt3-7b-q8-to-English'
+_BLOCK = 32
+_TYPES = {0: ('F32', 4), 1: ('F16', 2), 8: ('Q8_0', None), 30: ('BF16', 2)}
+_SCALARS = {0: '<B', 1: '<b', 2: '<H', 3: '<h', 4: '<I', 5: '<i', 6: '<f', 7: '<?', 10: '<Q', 11: '<q', 12: '<d'}
+_LAYER = {'attn_q': 'self_attn.q_proj', 'attn_k': 'self_attn.k_proj', 'attn_v': 'self_attn.v_proj', 'attn_output': 'self_attn.o_proj',
+          'attn_q_norm': 'self_attn.query_layernorm', 'attn_k_norm': 'self_attn.key_layernorm', 'attn_norm': 'input_layernorm',
+          'ffn_norm': 'post_attention_layernorm', 'ffn_gate': 'mlp.gate_proj', 'ffn_up': 'mlp.up_proj', 'ffn_down': 'mlp.down_proj'}
+
+
+def _config(model_dir):
+    try:
+        value = json.loads((Path(model_dir) / 'config.json').read_text(encoding='utf-8-sig'))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def weights_file(model_dir):
+    files = sorted(Path(model_dir).glob('*.gguf'))
+    return files[0] if len(files) == 1 else None
+
+
+def is_model(model_dir):
+    return bool(str(model_dir or '').strip()) and Path(model_dir).is_dir() and _config(model_dir).get('model_type') == MODEL_TYPE
+
+
+def read_index(path):
+    """{tensor name: (type, shape as torch sees it, absolute offset, bytes)} of a GGUF v3 file; the metadata is skipped."""
+    with open(path, 'rb') as f:
+        def take(fmt):
+            return struct.unpack(fmt, f.read(struct.calcsize(fmt)))[0]
+
+        def text():
+            return f.read(take('<Q')).decode('utf-8', 'replace')
+
+        def skip(kind):
+            if kind == 8:
+                f.seek(take('<Q'), 1)
+            elif kind == 9:
+                inner, count = take('<I'), take('<Q')
+                if inner in _SCALARS:
+                    f.seek(count * struct.calcsize(_SCALARS[inner]), 1)
+                else:
+                    for _ in range(count):
+                        skip(inner)
+            else:
+                return take(_SCALARS[kind])
+        if f.read(4) != b'GGUF' or take('<I') != 3:
+            raise ValueError('not a GGUF version 3 file')
+        tensors, pairs, alignment, rows = take('<Q'), take('<Q'), 32, []
+        for _ in range(pairs):
+            name = text()
+            value = skip(take('<I'))
+            if name == 'general.alignment' and value:
+                alignment = int(value)
+        for _ in range(tensors):
+            name = text()
+            shape = tuple(reversed([take('<Q') for _ in range(take('<I'))]))
+            rows.append((name, take('<I'), shape, take('<Q')))
+        base = (f.tell() + alignment - 1) // alignment * alignment
+    size, index = Path(path).stat().st_size, {}
+    for name, kind, shape, offset in rows:
+        if kind not in _TYPES:
+            raise ValueError('tensor %s has unsupported GGUF type %d (the Q8_0 file is required)' % (name, kind))
+        label, width = _TYPES[kind]
+        count = 1
+        for n in shape:
+            count *= n
+        nbytes = count // _BLOCK * 34 if width is None else count * width
+        if base + offset + nbytes > size:
+            raise ValueError('the GGUF file is truncated at %s' % name)
+        index[name] = (label, shape, base + offset, nbytes)
+    return index
+
+
+def report(model_dir, *, batch, input_tokens, new_tokens, overhead_tokens):
+    """Static check and memory estimate, in the shape of relay.language.qwen3_model_report. No model library, no weights read."""
+    path, problems = Path(model_dir), []
+    result = {'ok': False, 'problems': problems, 'path': str(path), 'shard_files': [], 'weights_bytes': 0, 'footprint_mib': None,
+              'quantization': 'int8'}
+    config, file = _config(path), weights_file(path)
+    for name in ('tokenizer.json', 'tokenizer_config.json', 'generation_config.json'):
+        if not (path / name).is_file():
+            problems.append('%s is missing' % name)
+    if file is None:
+        problems.append('exactly one .gguf weights file is required')
+        return result
+    result['shard_files'].append(file.name)
+    result['weights_bytes'] = file.stat().st_size
+    try:
+        index = read_index(file)
+        hidden, inter, layers, vocab = (int(config[k]) for k in ('hidden_size', 'intermediate_size', 'num_hidden_layers', 'vocab_size'))
+        heads, head_dim = int(config['num_key_value_heads']), int(config['head_dim'])
+        missing = [n for n in expected_names(layers) if n not in index]
+        if missing:
+            problems.append('the weights file lacks %s' % ', '.join(missing[:3]))
+        resident = sum(nbytes for _, _, _, nbytes in index.values())
+        rows = input_tokens + overhead_tokens
+        kv = 2 * layers * heads * head_dim * 2
+        runtime = (max(batch * (rows + new_tokens) * kv, batch * rows * (kv + (4 * inter + 4 * hidden) * 2))
+                   + inter * hidden * 4 + batch * vocab * 8)
+    except (KeyError, TypeError, ValueError, OSError, struct.error) as error:
+        problems.append('unusable model files (%s: %s)' % (type(error).__name__, error))
+        return result
+    mib = 1 << 20
+    weights_mib, headroom_mib = -(-resident // mib), -(-runtime // mib)
+    result.update(resident_weights_bytes=resident, footprint_mib=weights_mib + headroom_mib,
+                  budget={'resident_weights_bytes': resident, 'headroom_bytes': runtime, 'resident_mib': weights_mib, 'headroom_mib': headroom_mib,
+                          'footprint_mib': weights_mib + headroom_mib, 'batch_rows': batch, 'prompt_tokens': rows, 'new_tokens': new_tokens})
+    result['ok'] = not problems
+    return result
+
+
+def expected_names(layers):
+    return ['token_embd.weight', 'output_norm.weight'] + ['blk.%d.%s.weight' % (n, k) for n in range(layers) for k in _LAYER]
+
+
+def _module_name(name):
+    if name == 'token_embd.weight':
+        return 'embed_tokens'
+    if name == 'output_norm.weight':
+        return 'norm'
+    _, layer, kind, _ = name.split('.')
+    return 'layers.%s.%s' % (layer, _LAYER[kind])
+
+
+_Q8 = None
+_LOCK = threading.Lock()
+
+
+def _q8_linear():
+    global _Q8
+    with _LOCK:
+        if _Q8 is None:
+            import torch
+            import torch.nn.functional as functional
+
+            class Q8Linear(torch.nn.Module):
+                """nn.Linear without bias whose weight stays 8-bit: int8 codes and one float16 scale per 32 columns, as stored.
+                forward() rebuilds this one matrix in the activation type for the call and frees it."""
+
+                def __init__(self, rows, columns, device=None):
+                    super().__init__()
+                    self.in_features, self.out_features = int(columns), int(rows)
+                    self.register_buffer('codes', torch.empty((rows, columns // _BLOCK, _BLOCK), dtype=torch.int8, device=device))
+                    self.register_buffer('scales', torch.empty((rows, columns // _BLOCK, 1), dtype=torch.float16, device=device))
+
+                def load(self, raw):
+                    """raw: uint8 tensor of the stored blocks (float16 scale, then 32 int8 codes, 34 bytes each)."""
+                    raw = raw.view(self.out_features, self.in_features // _BLOCK, 34)
+                    self.scales.copy_(raw[..., :2].contiguous().view(torch.float16))
+                    self.codes.copy_(raw[..., 2:].contiguous().view(torch.int8))
+
+                def weight_as(self, dtype):
+                    return (self.codes * self.scales).to(dtype).view(self.out_features, self.in_features)
+
+                def forward(self, x):
+                    return functional.linear(x, self.weight_as(x.dtype))
+
+            _Q8 = Q8Linear
+    return _Q8
+
+
+def stored(file, index):
+    """(name, uint8 array) of every tensor in file order, each read by itself with plain reads. Never a memory map: its pages
+    count as this program's memory, and the whole 8.7 GB file is above the bound at which the lease guard ends the worker."""
+    import numpy as np
+    with open(file, 'rb') as handle:
+        for name, (_, _, offset, nbytes) in sorted(index.items(), key=lambda item: item[1][2]):
+            handle.seek(offset)
+            data = np.empty(nbytes, dtype=np.uint8)
+            if handle.readinto(data) != nbytes:
+                raise ValueError('%s ends inside %s' % (file, name))
+            yield name, data
+
+
+def build(model_dir, device):
+    """HunYuanDenseV1ForCausalLM on `device`: bf16 activations, embeddings and norms; the large matrices 8-bit as stored."""
+    import torch
+    from transformers import AutoConfig, AutoModelForCausalLM, GenerationConfig
+    path, file = Path(model_dir), weights_file(model_dir)
+    index, config = read_index(file), AutoConfig.from_pretrained(str(path), local_files_only=True)
+    with torch.device('meta'):
+        model = AutoModelForCausalLM.from_config(config, dtype=torch.bfloat16)
+    linear = _q8_linear()
+    for name, (kind, shape, _, _) in index.items():
+        if kind == 'Q8_0':
+            parent, leaf = _module_name(name).rsplit('.', 1)
+            setattr(model.model.get_submodule(parent), leaf, linear(*shape, device='meta'))
+    model.to_empty(device=device)
+    model.tie_weights()
+    model.model.rotary_emb = type(model.model.rotary_emb)(config=config, device=device)
+    floats, filled = {'F32': torch.float32, 'F16': torch.float16, 'BF16': torch.bfloat16}, set()
+    with torch.no_grad():
+        for name, data in stored(file, index):
+            kind, shape = index[name][:2]
+            target = model.model.get_submodule(_module_name(name))
+            raw = torch.from_numpy(data).to(device)
+            if kind == 'Q8_0':
+                target.load(raw)
+            else:
+                value = raw.view(floats[kind]).view(shape)
+                if tuple(target.weight.shape) != tuple(shape):
+                    raise ValueError('%s is %s, the model needs %s' % (name, shape, tuple(target.weight.shape)))
+                target.weight.copy_(value)
+            filled.add(name)
+            del raw
+    left = [n for n in expected_names(config.num_hidden_layers) if n not in filled]
+    if left or any(t.is_meta for t in list(model.parameters()) + list(model.buffers())):
+        raise ValueError('the model was not completely filled (%s)' % ', '.join(left[:3]))
+    model.generation_config = GenerationConfig(eos_token_id=config.eos_token_id, pad_token_id=config.pad_token_id, bos_token_id=config.bos_token_id)
+    model.eval()
+    model.requires_grad_(False)
+    return model
+
+
+def rules_first(text):
+    """message() with the same words in another order: what never changes comes first, so a server that keeps the start of its
+    last prompt reads only the new part (relay/processor_translate.py)."""
+    background, rest = text.split('\n\n[Source Text]\n', 1)
+    source, tasks = rest.rsplit('\n\n[Translation Tasks]\n', 1)
+    tasks = [line.split('. ', 1)[1] for line in tasks.split('\n')]
+    length = tasks[2:-1]
+    always = '\n'.join('%d. %s' % (i, task) for i, task in enumerate(tasks[:2] + tasks[-1:], 1))
+    return '[Translation Tasks]\n%s\n\n%s\n\n[Source Text]\n%s%s' % (
+        always, background, source, '\n\n[Length]\n' + length[0] if length else '')
+
+
+def message(text, language, words=None, fuller=None, topic='', before='', after=''):
+    """The user message for one line: the conversation around it as background, then what a dub needs."""
+    background = ['Spoken conversation, written down by a speech recognizer; a word may be misheard.']
+    if topic:
+        background.append('Situation: %s.' % topic)
+    if before:
+        background.append('Just before: ' + before)
+    if after:
+        background.append('Just after: ' + after)
+    tasks = ['A voice actor will speak this: use natural, idiomatic spoken English with contractions, never word for word.',
+             'Translate every sentence, the short ones and exclamations too; none may be missing. Keep the full meaning, the tone, names, '
+             'numbers, who does what to whom, and who is a man or a woman. Family words keep their exact meaning. '
+             'Leave out only stutters and repeated filler words.']
+    if words and fuller:
+        tasks.append('Use between %d and %d words.' % (min(words, fuller), max(words, fuller)))
+    elif words:
+        tasks.append('It has to be said quickly: use at most %d words, without losing the point.' % words)
+    elif fuller:
+        tasks.append('Use at least %d words, if that stays natural.' % fuller)
+    tasks.append('Translate only the [Source Text] into English, taking the background information into consideration. Output only the translation.')
+    return '[Background Information]\n%s\n\n[Source Text]\n%s\n\n[Translation Tasks]\n%s' % (
+        '\n'.join(background), text, '\n'.join('%d. %s' % (i, t) for i, t in enumerate(tasks, 1)))

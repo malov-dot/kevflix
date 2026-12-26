@@ -25,6 +25,8 @@ import threading
 import time
 import uuid
 
+from ..app_runtime.processor_lease import HOLDERS as PROCESSOR_HOLDERS
+
 
 class ViewEnded(Exception):
     """Raised by check()/renew()/spawn() once this view has ended (lease preempted, expired or the view released)."""
@@ -61,6 +63,7 @@ class LeaseView:
         self.lease_id = 'view-%s-%s' % (getattr(lease, 'lease_id', 'lease'), uuid.uuid4().hex[:8])
         self.budget_mib = getattr(lease, 'budget_mib', None)
         self.sem_mode = getattr(lease, 'sem_mode', None) or hub.sem_mode
+        self.device = getattr(lease, 'device', None)      # 'cpu' for a processor lease; None = as configured (the card)
         self.job_name = getattr(lease, 'job_name', None)
         self.cancel_event_name = getattr(lease, 'cancel_event_name', None)
         self.kill_event_name = getattr(lease, 'kill_event_name', None)
@@ -307,6 +310,10 @@ class LeaseHub:
                 if self._lease is not lease:             # preempted and detached meanwhile: report unavailable
                     raise ViewEnded(ViewEvent('preempted', 'lease ended while the view was being created',
                                               getattr(lease, 'lease_id', '')))
+                if getattr(lease, 'device', None) == 'cpu' and name not in PROCESSOR_HOLDERS:
+                    # Voices never run on the processor: with Sem on they go through the shared voice service.
+                    from ..movie_faults import MovieResourceWait
+                    raise MovieResourceWait('lease_sem_started', 'only preparation runs on the processor')
                 view = LeaseView(self, lease, name)
                 self._views.add(view)
                 return view
@@ -368,6 +375,11 @@ class LeaseHub:
             total += mib
             unknown = unknown or missing
         return None if unknown else int(total)
+
+    def on_processor(self):
+        """True while the current lease is the processor's (Sem is running)."""
+        with self._lock:
+            return getattr(self._lease, 'device', None) == 'cpu'
 
     def state(self):
         with self._lock:

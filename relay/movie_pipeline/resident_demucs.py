@@ -62,6 +62,7 @@ class ResidentDemucs:
     def __init__(self, *, python, relay_dir, model_dir, model_pins, threads, device, lease_source, log_path,
                  resource_yield, cancelled, emit=None, idle_seconds=IDLE_UNLOAD_S, vram_reader=None):
         self.python, self.script = str(python), str(Path(relay_dir) / 'first_pass_resident.py')
+        self.card_device = device            # what is configured; a processor lease (Sem running) overrides it per worker
         self.model = {'model_dir': str(model_dir), 'model_pins': dict(model_pins), 'threads': int(threads),
                       'device': device, 'load_timeout_seconds': READY_TIMEOUT_S}
         self.lease_source = lease_source
@@ -153,6 +154,7 @@ class ResidentDemucs:
                                        'movie GPU lease unavailable for Demucs: %s' % error) from error
             raise self._fatal('demucs_lease_failed', '%s: %s' % (type(error).__name__, error)) from error
         self.view = view                         # owned from here: every failure below releases it through _stop()
+        self.model['device'] = getattr(view, 'device', None) or self.card_device
         try:
             try:
                 view.check()
@@ -378,6 +380,16 @@ class ResidentDemucs:
             self._ensure_fault(error, 'demucs_window_failed')
             raise
 
+    def device_now(self, owner):
+        """Where the next window is separated ('cuda' or 'cpu'); starts the worker when none is running."""
+        with self.lock:
+            owner.check()
+            if self.child is None or self.child.poll() is not None or self._lease_ended():
+                self._stop(owner)
+                self._start(owner)
+                owner.unregister(self.child)
+            return self.model['device']
+
     def _produce(self, request, owner, *, timeout):
         with self.lock:
             self.last_window_memory = None
@@ -387,6 +399,9 @@ class ResidentDemucs:
                 self._start(owner)
             else:
                 owner.register(self.child)
+            if request.get('device') != self.model['device']:       # Sem was started or closed since the request was made
+                owner.unregister(self.child)
+                raise self._wait_error('demucs_device_changed', 'separation moved to %s' % self.model['device'])
             try:
                 path = Path(request['folder']) / 'first-pass-request.json'
                 self._write({'request': str(path)}, owner, phase='window', abort_path=request.get('abort'))

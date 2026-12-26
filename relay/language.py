@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import re
 import json
 import sys
 import threading
 from pathlib import Path
-from . import russian
+from . import hymt, russian, russian_speech
 
 from .ct2_policy import (CUDA_COMPUTE_TYPE, policy_metadata as ct2_policy_metadata,
                          require_loaded_runtime, require_runtime)
@@ -17,6 +18,24 @@ ISO = {"eng": "en", "spa": "es", "fra": "fr", "fre": "fr", "deu": "de",
        "ger": "de", "jpn": "ja", "zho": "zh", "chi": "zh", "kor": "ko",
        "ita": "it", "por": "pt", "rus": "ru", "ara": "ar", "hin": "hi",
        "nld": "nl", "dut": "nl", "pol": "pl", "swe": "sv", "tur": "tr"}
+
+
+PUNCTUATED_RUSSIAN = ('Здравствуйте! Как у вас дела? Ну, в общем, всё хорошо, спасибо. А что случилось? Да нет, ничего страшного.')
+PUNCTUATED_MIN_SECONDS = 12.0
+
+
+def _echo(text):
+    """The example sentence itself, "heard" in music or silence (short greetings stay: people do say them)."""
+    plain = lambda t: re.sub(r'\W+', ' ', t.casefold()).strip()
+    return len(plain(text)) > 24 and plain(text) in plain(PUNCTUATED_RUSSIAN)
+
+
+def _wav_seconds(path):
+    try:
+        import soundfile
+        return float(soundfile.info(str(path)).duration)
+    except Exception:  # noqa: BLE001 - unknown length: recognize as before
+        return 0.0
 
 
 def iso(code):
@@ -82,6 +101,10 @@ def backend_fault(stage, error, device='cuda'):
     return MovieConfigurationError(stage + '_failed', message)
 
 
+CPU_COMPUTE_TYPE = 'int8_float32'
+CPU_THREADS = 12
+
+
 def ct2_compute_type(device='cuda'):
     """One reviewed CUDA FP16 policy for Whisper and translation; never auto/INT8.
 
@@ -101,7 +124,8 @@ def ct2_compute_type(device='cuda'):
     except Exception as error:
         raise backend_fault('ct2_runtime', error, device) from error
     # CPU is explicit offline tooling only, never a fallback for the movie path.
-    chosen = CUDA_COMPUTE_TYPE if backend == 'cuda' else 'float32'
+    # Since the processor route beside Sem (app_runtime/processor_lease.py): 8-bit weights there, twice as fast as float32.
+    chosen = CUDA_COMPUTE_TYPE if backend == 'cuda' else CPU_COMPUTE_TYPE
     if chosen in supported:
         return chosen
     raise MovieConfigurationError('ct2_compute_type_unavailable',
@@ -174,6 +198,7 @@ QWEN3_MAX_WORDS = 60
 QWEN3_MAX_NEW_TOKENS = 160
 QWEN3_MAX_BATCH = 16                      # rows per left-padded generate() call
 QWEN3_MAX_INPUT_CHARS = 2000
+HYMT_MAX_INPUT_TOKENS = 640               # Hy-MT3 lines carry the conversation around them (relay/hymt.py)
 QWEN3_MAX_INPUT_TOKENS = 384              # source tokens; the 160-token answer budget cannot carry much more
 QWEN3_RUNTIME_HEADROOM_MIB = 1536         # above the weights: largest-tensor load transient + KV cache of a 16-row batch
 # int8 mode derives its headroom from the model's own shapes (qwen3_int8_budget) instead of that constant:
@@ -247,11 +272,11 @@ def row_max_words(value):
     return value
 
 
-def qwen3_prompt(text, language, max_words=None, min_words=None, context=''):
+def qwen3_prompt(text, language, max_words=None, min_words=None, context='', before='', after=''):
     """The exact user message of the approved demo prompt (max_words: the concise variant for one over-long line; min_words, when
     there is no max_words: the fuller variant for one far-too-short line)."""
     if iso(language) == 'ru':
-        return russian.prompt(text, context, row_max_words(max_words), row_max_words(min_words))
+        return russian.prompt(text, context, row_max_words(max_words), row_max_words(min_words), before, after)
     if row_max_words(max_words) is not None and row_max_words(min_words) is not None and min_words <= max_words:
         return QWEN3_TIMED_TEMPLATE.format(language=qwen3_language_name(language), text=text,
                                            range=('about %d' % max_words) if min_words == max_words
@@ -280,6 +305,7 @@ def qwen3_policy(quantization='none', *, batch=QWEN3_MAX_BATCH):
     policy = {'engine': 'qwen3', 'basis': QWEN3_BASIS, 'precision': 'torch.bfloat16', 'device': 'cuda only, no CPU fallback',
               'prompt': QWEN3_PROMPT_TEMPLATE, 'language_names': dict(sorted(QWEN3_LANGUAGE_NAMES.items())),
               'russian_policy': hashlib.sha256(Path(russian.__file__).read_bytes()).hexdigest(),
+              'hymt_policy': hashlib.sha256(Path(hymt.__file__).read_bytes()).hexdigest(),
               'chat_template': 'tokenizer.apply_chat_template(tokenize=False, add_generation_prompt=True, enable_thinking=False)',
               'decoding': {'do_sample': False, 'max_new_tokens': QWEN3_MAX_NEW_TOKENS},
               'batching': 'left padded, at most %d rows per generate(); rows are independent' % batch,
@@ -385,6 +411,9 @@ def qwen3_model_report(model_dir, quantization='none', *, batch=QWEN3_MAX_BATCH)
     the VRAM this translator needs on its torch allocator: bf16 ('none') weights + QWEN3_RUNTIME_HEADROOM_MIB, None
     when the weights are unknown; int8 the exact int8 layout plus the computed headroom of qwen3_int8_budget()."""
     quantization = check_quantization(quantization)
+    if hymt.is_model(model_dir):                       # the dedicated translation model (relay/hymt.py), 8-bit as stored
+        return hymt.report(model_dir, batch=batch, input_tokens=HYMT_MAX_INPUT_TOKENS, new_tokens=QWEN3_MAX_NEW_TOKENS,
+                           overhead_tokens=QWEN3_PROMPT_OVERHEAD_TOKENS)
     text = str(model_dir or '').strip()
     problems, shard_files = [], []
     report = {'ok': False, 'problems': problems, 'path': text, 'shard_files': shard_files, 'weights_bytes': 0,
@@ -758,6 +787,10 @@ def load_qwen3(model_dir, device_name, quantization='none'):
     from transformers import AutoTokenizer
     path = Path(model_dir)
     tokenizer = AutoTokenizer.from_pretrained(str(path), local_files_only=True)
+    if hymt.is_model(path):
+        model = hymt.build(path, target)
+        torch.cuda.empty_cache()
+        return tokenizer, model
     files = [path / name for name in report['shard_files']]
     model = (build_qwen3_model(path, target, torch, files, 'int8') if quantization == 'int8'
              else build_qwen3_model(path, target, torch, files))
@@ -795,6 +828,8 @@ class Qwen3Translator:
                                           'Qwen3 translation runs on CUDA only; CPU inference is not substituted')
         self.model_dir, self.device_name = str(model_dir), 'cuda:%d' % index
         self.quantization = check_quantization(quantization)
+        self.hymt = hymt.is_model(self.model_dir)
+        self.max_input = HYMT_MAX_INPUT_TOKENS if self.hymt else QWEN3_MAX_INPUT_TOKENS
         self._loader = loader
         self.batch = batch
         self.parked = False
@@ -861,27 +896,33 @@ class Qwen3Translator:
                 results[index] = early
             else:
                 context = row[4][:140] if code == 'ru' and len(row) > 4 and isinstance(row[4],str) else ''
-                work.setdefault((text, code, words, fuller, context), []).append(index)
+                before, after = (tuple(x if isinstance(x, str) else '' for x in (tuple(row[5:7]) + ('', ''))[:2])
+                                 if code == 'ru' else ('', ''))
+                work.setdefault((text, code, words, fuller, context, before, after), []).append(index)
         if not work:
             return results
         with self._lock:
             self.load()
             sized = []
-            for (text, code, words, fuller, context), indices in work.items():
+            for (text, code, words, fuller, context, before, after), indices in work.items():
                 try:
                     tokens = len(self.tokenizer(text, add_special_tokens=False)['input_ids'])
                     if code == 'ru':
-                        message = qwen3_prompt(text, code, words, fuller, context)
-                        tokens = max(tokens, len(self.tokenizer(message, add_special_tokens=False)['input_ids'])
-                                     - QWEN3_PROMPT_OVERHEAD_TOKENS + 24)
+                        for near in ((before, after), ('', '')):       # an over-long prompt loses its neighbours, never the line
+                            message = self._message(text, code, words, fuller, context, *near)
+                            size = len(self.tokenizer(message, add_special_tokens=False)['input_ids']) - QWEN3_PROMPT_OVERHEAD_TOKENS + 24
+                            before, after = near
+                            if max(tokens, size) <= self.max_input:
+                                break
+                        tokens = max(tokens, size)
                 except Exception as error:
                     self._settle(results, indices, backend_fault('translation', error, self.device_name))
                     continue
-                if tokens > QWEN3_MAX_INPUT_TOKENS:
+                if tokens > self.max_input:
                     self._settle(results, indices, MovieContentFallback('translation_input_too_long',
                                                                         'Dialogue is too long for one translation'))
                 else:
-                    sized.append((tokens, (text, code, words, fuller, context), indices))
+                    sized.append((tokens, (text, code, words, fuller, context, before, after), indices))
             sized.sort(key=lambda item: item[0])         # similar lengths share a batch: less padding
             for start in range(0, len(sized), self.batch):
                 chunk = sized[start:start + self.batch]
@@ -908,13 +949,19 @@ class Qwen3Translator:
             outcomes.extend(self._run([item]))
         return outcomes
 
+    def _message(self, text, code, words, fuller=None, topic='', before='', after=''):
+        if not self.hymt:
+            return qwen3_prompt(text, code, words, fuller, topic, before, after)
+        return hymt.message(russian.normalize(text) if code == 'ru' else text, code, words, fuller, topic, before, after)
+
     def _generate(self, items):
         import torch
         tokenizer, model = self.tokenizer, self.model
-        prompts = [tokenizer.apply_chat_template([{'role': 'user', 'content': qwen3_prompt(text, code, words, *rest)}], tokenize=False,
+        prompts = [tokenizer.apply_chat_template([{'role': 'user', 'content': self._message(text, code, words, *rest)}], tokenize=False,
                                                  add_generation_prompt=True, enable_thinking=False)
                    for text, code, words, *rest in items]          # rest: the optional minimum word budget (fuller variant)
-        encoded = tokenizer(prompts, return_tensors='pt', padding=True).to(self.device_name)
+        options = {'add_special_tokens': False, 'return_token_type_ids': False} if self.hymt else {}      # its template writes them itself
+        encoded = tokenizer(prompts, return_tensors='pt', padding=True, **options).to(self.device_name)
         with torch.no_grad():
             generated = model.generate(**encoded, max_new_tokens=QWEN3_MAX_NEW_TOKENS, do_sample=False)
         new = generated[:, encoded['input_ids'].shape[-1]:]
@@ -931,7 +978,7 @@ class Qwen3Translator:
                 if reason:
                     outcomes.append(MovieContentFallback('translation_unfaithful',reason))
                     continue
-            outcomes.append((english, qwen3_basis(self.quantization)) if english else
+            outcomes.append((english, hymt.BASIS if self.hymt else qwen3_basis(self.quantization)) if english else
                             MovieContentFallback('translation_empty', 'Translation returned no English text'))
         return outcomes
 
@@ -1003,9 +1050,10 @@ class LanguageTools:
         prepare_model_runtime(self.device_name)
         self.ct2_runtime = require_runtime(sys.executable)
         self.ct2_loaded_runtime = None
-        self.asr = None
+        self.asr = self.first_listener = None
+        self.loading = threading.RLock()
         self.asr_parked = False
-        self.share_vram = shared_preparation(config)
+        self.share_vram = shared_preparation(config) and self.device == 'cuda'
         self.translator = None
         self.qwen3 = None
         self._qwen3_loader = None                  # tests only: replaces load_qwen3
@@ -1047,7 +1095,7 @@ class LanguageTools:
         return {'policy': ct2_policy_metadata(), 'runtime': dict(self.ct2_runtime),
                 'loaded_runtime': None if self.ct2_loaded_runtime is None else dict(self.ct2_loaded_runtime),
                 'requested_device': self.device_name,
-                'requested_compute_type': CUDA_COMPUTE_TYPE if self.device == 'cuda' else 'float32',
+                'requested_compute_type': CUDA_COMPUTE_TYPE if self.device == 'cuda' else CPU_COMPUTE_TYPE,
                 'capability_check_is_inference_proof': False}
 
     def text_language(self, text, declared=None):
@@ -1061,7 +1109,11 @@ class LanguageTools:
         return best.language.iso_code_639_1.name.lower(), float(best.value), "text-detection"
 
     def _asr_model(self):
-        """The Whisper model, loaded on first use (shared by speech() and language_id())."""
+        """The Whisper model, loaded on first use (shared by speech() and language_id(), side by side on the processor)."""
+        with self.loading:
+            return self._load_asr_model()
+
+    def _load_asr_model(self):
         if self.share_vram and self.qwen3 is not None:
             self.qwen3.park_for_recognition(True)
         if self.asr_parked:
@@ -1078,11 +1130,91 @@ class LanguageTools:
             precision = ct2_compute_type(self.device_name)
             self.asr = WhisperModel(path, device=self.device, device_index=self.device_index,
                                     compute_type=precision,
-                                    cpu_threads=int(self.config["cpu_threads"]),
+                                    cpu_threads=int(self.config["cpu_threads"]) if self.device == 'cuda' else CPU_THREADS,
                                     local_files_only=True)
             self.asr_state = _ct2_model_state(self.asr.model, precision, self.device_name, 'Whisper')
             self.asr_precision = self.asr_state['compute_type']
         return self.asr
+
+    def _first_listener(self):
+        """The small recognizer (settings asr_cpu_check_model) that listens to finished English lines (actor_pipeline.readback_of).
+        Always on the processor: on the card the large one takes turns with the translator there, a swap of seconds per line."""
+        path = str((getattr(self.config, 'data', self.config)).get('asr_cpu_check_model') or '').strip()
+        if not path or not Path(path).is_dir():
+            return None
+        with self.loading:
+            if self.first_listener is None:
+                from faster_whisper import WhisperModel
+                self.first_listener = WhisperModel(path, device='cpu', compute_type=ct2_compute_type('cpu'), cpu_threads=4,
+                                                   num_workers=2, local_files_only=True)
+        return self.first_listener
+
+    def _listen_first(self, wav):
+        """One finished line as the small recognizer hears it, or None (too long, nothing heard, the same words over and over): the
+        large one listens then. It is given the line and one second of silence instead of the usual 30 s: 0.2 s for a line, not 1.2."""
+        from faster_whisper.audio import decode_audio, pad_or_trim
+        from faster_whisper.tokenizer import Tokenizer
+        samples = decode_audio(str(wav), sampling_rate=16000)
+        seconds = len(samples) / 16000
+        if not .1 <= seconds <= 25:
+            return None
+        model = self.first_listener
+        tokenizer = Tokenizer(model.hf_tokenizer, True, task='transcribe', language='en')
+        frames = int((seconds + 1) * 50) * 2
+        features = pad_or_trim(model.feature_extractor(samples)[:, :-1], frames)
+        limit = 16 + int(seconds * 8)
+        found = model.model.generate(model.encode(features), [[*tokenizer.sot_sequence, tokenizer.no_timestamps]], beam_size=1,
+                                     max_length=min(224, 2 * limit), return_scores=True, return_no_speech_prob=True)[0]
+        text = tokenizer.decode(found.sequences_ids[0]).strip()
+        if not text or len(found.sequences_ids[0]) > limit:
+            return None
+        return [{"start": 0.0, "end": seconds, "text": text, "log_probability": float(found.scores[0]),
+                 "no_speech_probability": float(found.no_speech_prob), "words": []}], {"language": 'en', "probability": 1.0}
+
+    def _listen_closer(self, wav, vad):
+        segments, info = self.first_listener.transcribe(str(wav), language='en', beam_size=5, vad_filter=vad,
+                                                        condition_on_previous_text=False)
+        return ([{'start': float(x.start), 'end': float(x.end), 'text': x.text.strip(), 'log_probability': float(x.avg_logprob),
+                  'no_speech_probability': float(x.no_speech_prob), 'words': []} for x in segments if x.text.strip()],
+                {'language': 'en', 'probability': 1.0})
+
+    def _language_first(self, samples, sure=.9):
+        """The language of a long stretch when the small recognizer is sure of it, else None. No card and no swap: the large
+        recognizer takes 20 s to load beside the translator, only to say that a Russian film is still Russian."""
+        listener = self._first_listener()
+        if listener is None or len(samples) < 8 * 16000:
+            return None
+        code, probability, every = listener.detect_language(samples[:30 * 16000], language_detection_segments=1)
+        if float(probability) < sure:
+            return None
+        return {'language': iso(code), 'probability': float(probability),
+                'top': [[iso(c), round(float(p), 3)] for c, p in sorted(every, key=lambda item: -item[1])[:4]]}
+
+    def _languages_first(self, x, spans):
+        """{index: answer} for the spans the small recognizer is sure about: several lines, and this one is in the language most of
+        them are in, or a long stretch of speech. Any other line (another language, a doubt, a short line on its own) is the large
+        one's to decide."""
+        if len(spans) == 1 and float(spans[0][1]) - float(spans[0][0]) >= 8:
+            found = self._language_first(x[max(0, int(float(spans[0][0]) * 16000)):int(float(spans[0][1]) * 16000)])
+            return {0: found} if found else {}
+        listener = self._first_listener() if len(spans) > 2 else None
+        if listener is None:
+            return {}
+        from collections import Counter
+        from faster_whisper.audio import pad_or_trim
+        found = {}
+        for index, (start, end) in enumerate(spans):
+            clip = x[max(0, int(float(start) * 16000)):max(0, int(float(end) * 16000))]
+            if not .3 * 16000 <= len(clip) <= 25 * 16000:
+                continue
+            features = listener.feature_extractor(clip)[:, :-1]
+            answer = listener.model.detect_language(listener.encode(pad_or_trim(features, int((len(clip) / 16000 + 1) * 50) * 2)))[0]
+            found[index] = {'language': iso(answer[0][0][2:-2]), 'probability': float(answer[0][1]),
+                            'top': [[iso(token[2:-2]), round(float(p), 3)] for token, p in answer[:4]]}
+        votes = Counter(item['language'] for item in found.values()).most_common(1)
+        if not votes or votes[0][1] * 2 <= len(spans):
+            return {}
+        return {index: item for index, item in found.items() if item['language'] == votes[0][0] and item['probability'] >= .8}
 
     def language_id(self, wav, spans):
         """Spoken language of each [start, end] second span of a 16 kHz wav, from the audio alone (Whisper language
@@ -1092,17 +1224,21 @@ class LanguageTools:
         try:
             import numpy as np
             import soundfile as sf
-            model = self._asr_model()
             x, rate = sf.read(str(wav), dtype='float32', always_2d=True)
             if rate != 16000:
                 raise MovieConfigurationError('language_id_rate', 'language_id expects a 16 kHz excerpt, got %s Hz' % rate)
             x = x.mean(axis=1)
+            sure = self._languages_first(x, spans)
             out = []
-            for start, end in spans:
+            for index, (start, end) in enumerate(spans):
+                if index in sure:
+                    out.append(sure[index])
+                    continue
                 a, b = max(0, int(float(start) * 16000)), min(len(x), int(float(end) * 16000))
                 if b - a < 0.3 * 16000:
                     out.append(None)
                     continue
+                model = self._asr_model()
                 clip = x[a:b]
                 clip = np.concatenate([clip, np.zeros(max(0, 16000 - len(clip)), dtype='float32')])
                 try:
@@ -1118,7 +1254,7 @@ class LanguageTools:
         except Exception as error:
             raise backend_fault('asr', error, self.device_name) from error
 
-    def speech(self, wav, language=None, *, vad=True, beam_size=5, task='transcribe', spoken_numbers=False):
+    def speech(self, wav, language=None, *, vad=True, beam_size=5, task='transcribe', spoken_numbers=False, finished_line=False):
         if beam_size not in (1,5):raise ValueError('Unsupported bounded ASR beam size')
         if task not in ('transcribe', 'translate'):
             raise MovieConfigurationError('asr_task_invalid', 'ASR task must be transcribe or translate')
@@ -1132,11 +1268,33 @@ class LanguageTools:
             if 'turbo' in str(path).lower() or layers == 4:
                 raise MovieConfigurationError('asr_translate_turbo_refused', 'Turbo is not an English translation model')
         self.vad_requested = bool(vad)
+        if task == 'transcribe' and iso(language) == 'ru':       # known Russian needs no Whisper at all (it is not even loaded)
+            recognizer = self._russian_recognizer()
+            found = self._russian_speech(recognizer, wav, vad, spoken_numbers) if recognizer is not None else None
+            if found is not None:
+                return found
         try:
-            self._asr_model()
             source_language = iso(language)
+            if finished_line and self._first_listener() is not None:
+                # On 69 finished lines the small one's closer listen settled exactly as many doubts as the large one's, in a third of
+                # the time (one second against three, on the processor).
+                found = self._listen_first(wav) if beam_size == 1 else None
+                return found or self._listen_closer(wav, vad)
             if source_language in ('und', 'unknown', 'auto'):
                 source_language = ''
+            if not source_language and task == 'transcribe' and self._first_listener() is not None:
+                recognizer = self._russian_recognizer()
+                if recognizer is not None:
+                    from faster_whisper.audio import decode_audio
+                    from faster_whisper.vad import collect_chunks, get_speech_timestamps
+                    import numpy as np
+                    samples = decode_audio(str(wav), sampling_rate=16000)
+                    chunks, _ = collect_chunks(samples, get_speech_timestamps(samples))
+                    sure = self._language_first(np.concatenate(chunks)) if len(chunks) else None
+                    found = self._russian_speech(recognizer, wav, vad, spoken_numbers) if sure and sure['language'] == 'ru' else None
+                    if found is not None:
+                        return found[0], {'language': 'ru', 'probability': sure['probability']}
+            self._asr_model()
             if task == 'translate' and getattr(self.asr.model, 'num_decoder_layers', None) == 4:
                 raise MovieConfigurationError('asr_translate_turbo_refused', 'Four-decoder-layer model refused for translate')
             options = {}
@@ -1147,9 +1305,19 @@ class LanguageTools:
                 limit = vocab['<|endoftext|>']
                 options['suppress_tokens'] = [-1] + [i for token,i in vocab.items()
                                                      if i < limit and re.search('[0-9]',token)]
+            if source_language == 'ru' and task == 'transcribe' and not spoken_numbers and _wav_seconds(wav) >= PUNCTUATED_MIN_SECONDS:
+                # Casual Russian comes back without full stops, so sentences were cut anywhere. A punctuated example makes the
+                # recognizer write whole sentences. Long audio only: on a short clip the example itself could be "heard".
+                options['initial_prompt'] = PUNCTUATED_RUSSIAN
+            recognizer = self._russian_recognizer() if task == 'transcribe' and not source_language else None
             segments, info = self.asr.transcribe(
                 str(wav), language=source_language or None, task=task, beam_size=beam_size,
                 vad_filter=vad, word_timestamps=(task == 'transcribe'), condition_on_previous_text=False, **options)
+            if recognizer is not None and iso(info.language) == 'ru' and float(info.language_probability) >= .5:
+                # The language is known before Whisper writes a word (the generator below has not run): Russian goes to GigaAM.
+                found = self._russian_speech(recognizer, wav, vad, spoken_numbers)
+                if found is not None:
+                    return found[0], {"language": 'ru', "probability": float(info.language_probability)}
             # Consume the generator inside the failure boundary: CUDA execution
             # happens here, not necessarily inside transcribe().
             values = [{"start": float(x.start), "end": float(x.end), "text": x.text.strip(),
@@ -1158,7 +1326,8 @@ class LanguageTools:
                        "words": [{"start": float(w.start), "end": float(w.end),
                                   "text": w.word, "probability": float(w.probability)}
                                  for w in (x.words or [])]}
-                      for x in segments if x.text.strip()]
+                      for x in segments if x.text.strip()
+                      and not ('initial_prompt' in options and _echo(x.text))]
         except Exception as error:
             raise backend_fault('asr', error, self.device_name) from error
         return values, {"language": iso(info.language),
@@ -1243,6 +1412,28 @@ class LanguageTools:
         return output, engine
 
     # ---- translation engine selection / Qwen3 branch ------------------------------------------------------------
+    def _russian_recognizer(self):
+        """GigaAM-v4 for Russian (relay/russian_speech.py), or None: not configured, or it failed once (Whisper then does Russian)."""
+        if getattr(self, '_russian_failed', False):
+            return None
+        if getattr(self, '_russian', None) is None:
+            folder = russian_speech.configured(self.config)
+            if not folder:
+                return None
+            settings = getattr(self.config, 'data', self.config)
+            self._russian = russian_speech.RussianRecognizer(folder, settings.get('russian_asr_device') or 'cpu',
+                                                             max(4, int(settings.get('cpu_threads') or 4)))
+        return self._russian
+
+    def _russian_speech(self, recognizer, wav, vad, spoken_numbers):
+        try:
+            return recognizer.speech(wav, vad=vad, spoken_numbers=spoken_numbers)
+        except Exception as error:  # noqa: BLE001 - never lose a window to the new recognizer
+            self._russian_failed = True
+            logging.getLogger(__name__).warning('Russian recognizer unavailable, Whisper is used instead: %s: %s',
+                                                type(error).__name__, str(error)[:300])
+            return None
+
     def translation_engine(self):
         """'m2m100' (default, also when the key is absent) or 'qwen3', from the settings this object was given."""
         return translation_engine_of(self.config)
@@ -1256,6 +1447,10 @@ class LanguageTools:
                     raise MovieConfigurationError('translation_llm_assets_missing',
                                                   'translation_engine is qwen3 but translation_llm_model is not an '
                                                   'existing local Qwen3-8B folder')
+                if self.device == 'cpu':             # Sem is running: the translator runs on the processor
+                    from . import processor_translate
+                    self.qwen3 = processor_translate.translator(path, settings['translation_cpu_server'], settings['translation_cpu_model'])
+                    return self.qwen3
                 self.qwen3 = Qwen3Translator(path, self.device_name, loader=self._qwen3_loader,
                                              quantization=translation_quantization_of(settings),
                                              batch=qwen3_batch_size(settings))
@@ -1269,7 +1464,7 @@ class LanguageTools:
                 self.asr.model.unload_model(to_cpu=True)
                 self.asr_parked = True
             translator.park_for_recognition(False)
-        results = translator.translate_batch([(row[0], iso(row[1])) + tuple(row[2:5]) for row in rows])
+        results = translator.translate_batch([(row[0], iso(row[1])) + tuple(row[2:7]) for row in rows])
         if translator.model is not None and self.translator is None:
             self.translator = translator               # device_report() shows the loaded Qwen3 model
             self.translation_state = dict(translator.state or {})
@@ -1303,8 +1498,8 @@ class LanguageTools:
             return results
         if self.translation_engine() == 'qwen3':
             outcomes = self._qwen3_translate([
-                (text, language, words, fuller, rows[i]['context'])
-                if isinstance(rows[i], dict) and rows[i].get('context') and iso(language) == 'ru'
+                (text, language, words, fuller, rows[i].get('context') or '', rows[i].get('before') or '', rows[i].get('after') or '')
+                if isinstance(rows[i], dict) and any(rows[i].get(k) for k in ('context', 'before', 'after')) and iso(language) == 'ru'
                 else _qwen3_row(text, language, words, fuller)
                 for i, text, language, words, fuller in pending])
             for (index, _, _, _, _), outcome in zip(pending, outcomes):

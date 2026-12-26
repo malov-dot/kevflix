@@ -93,6 +93,17 @@ def build_pipeline(models, params, device):
     return SpeakerDiarization(config), identities
 
 
+def voice_prints(pipeline, batch, segmentation):
+    """What pipeline.embedding(batch, segmentation) returns, number for number, in a third of the time: Diart copies the sound
+    once per possible speaker and runs the network on every copy; the network takes one copy and all speakers' weights."""
+    import torch
+    outer, inner = pipeline.embedding, pipeline.embedding.embedding
+    with torch.no_grad():
+        weights = inner.weights_formatter.cast(outer.osp(segmentation)).to(inner.device)          # (batch, frames, speakers)
+        sound = inner.waveform_formatter.cast(batch).to(inner.device).transpose(1, 2)             # (batch, 1, samples)
+        return outer.normalize(inner.model(sound, weights.transpose(1, 2)).cpu())
+
+
 def model_pass(pipeline, samples, params, batch_size):
     """Segmentation + overlap-aware embeddings for every 5 s window at every 0.5 s step (the only GPU work)."""
     import numpy as np
@@ -104,7 +115,7 @@ def model_pass(pipeline, samples, params, batch_size):
     for first in range(0, len(starts), batch_size):
         batch = torch.from_numpy(np.stack([padded[s:s + size] for s in starts[first:first + batch_size]])[:, :, None])
         segmentation = pipeline.segmentation(batch)
-        embedding = pipeline.embedding(batch, segmentation)
+        embedding = voice_prints(pipeline, batch, segmentation)
         segmentations.extend(segmentation.cpu().numpy())
         embeddings.extend(embedding.detach().cpu())
     return [s / RATE for s in starts], segmentations, embeddings

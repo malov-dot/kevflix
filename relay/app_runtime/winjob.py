@@ -81,8 +81,8 @@ class _ACCOUNTING(ctypes.Structure):
 class KillOnCloseJob:
     """The guard Job. Holds only processes A created (S, P and their descendants)."""
 
-    def __init__(self):
-        self.handle = _k32.CreateJobObjectW(None, None)
+    def __init__(self, name=None):
+        self.handle = _k32.CreateJobObjectW(None, name)
         if not self.handle:
             raise ctypes.WinError(ctypes.get_last_error())
         info = _EXT_LIMIT()

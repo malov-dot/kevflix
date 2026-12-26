@@ -408,9 +408,18 @@ class MoviePipeline:
             if item is None:
                 return
             if item[0] == 'warm':
-                _, claim, owner, separated = item
-                self.results.put(('warmed', _stages.warm_window(self.config, self.store, claim, owner,
-                                                                self.analysis_pipeline, separated)))
+                _, claim, owner, separated, rehearsal = item
+                warmed = _stages.warm_window(self.config, self.store, claim, owner, self.analysis_pipeline, separated)
+                if warmed.ok and rehearsal is not None and not self.stop_event.is_set():
+                    try:
+                        state, seconds = _stages.rehearse_window(self.config, rehearsal[0], claim, owner, self.analysis_pipeline,
+                                                                 separated, rehearsal[1], _actors)
+                        self.emit('rehearsed', index=claim.index, state=state, seconds=seconds)
+                    except Exception as error:  # noqa: BLE001 - decides nothing: the window is prepared later as usual
+                        self.emit('rehearsed', index=claim.index, state='failed', error=str(error)[:200])
+                if rehearsal is not None:
+                    _snapshot.discard(rehearsal[2])
+                self.results.put(('warmed', warmed))
                 continue
             claim, owner, separated, snapshot_claimed, base = item
             self.results.put(('prepared', _stages.prepare_window(self.config, snapshot_claimed, claim, owner,
@@ -697,9 +706,20 @@ class MoviePipeline:
         if not callable(prewarm):
             return
         try:
-            prewarm(translation=self.config['translation_engine'] == 'qwen3')
+            prewarm(translation=self.config['translation_engine'] == 'qwen3', language=self._declared_language())
         except Exception:  # noqa: BLE001 - an optimisation never stops claiming
             pass
+
+    def _declared_language(self):
+        """The tagged language of the film whose window was claimed last ('' unknown): orders the warm-up."""
+        try:
+            from .. import film_language
+            record = next(reversed(list(self.records.values())))
+            spec = self.store.job(record.claim.job_id)['payload']
+            stream = next(s for s in spec['media']['streams'] if s.get('index') == spec['audio_index'])
+            return film_language.declared(stream)
+        except Exception:  # noqa: BLE001 - unknown: the full warm-up, as before
+            return ''
 
     def _start_separation(self, record):
         record.state = 'separating'
@@ -873,8 +893,23 @@ class MoviePipeline:
         record.warmed = True
         self.analysing = self._key(record.claim)
         self._busy_add(record)
-        self.ana_q.put(('warm', record.claim, record.owner, record.separated))
+        self.ana_q.put(('warm', record.claim, record.owner, record.separated, self._rehearsal(record)))
         return True
+
+    def _rehearsal(self, record):
+        """(claimed snapshot, its speakers, its folder) for stages.rehearse_window while Sem is running, else None."""
+        if not callable(getattr(getattr(self, 'hub', None), 'on_processor', None)) or not self.hub.on_processor():
+            return None
+        claim = record.claim
+        try:
+            fence = self.relay.beta_line_ledger.fence_of(claim.job_id, claim.index, claim.token, claim.revision)
+            folder = self.snapshots / ('%s-chunk-%06d-t%d-ahead' % (claim.job_id[:12], claim.index, claim.token))
+            snap = _snapshot.snapshot_store(self.store, folder, self.relay.store.Store, fence=fence,
+                check_fence=self.relay.beta_line_ledger.check_fence)
+            return self.relay.coordinator._ClaimedStore(snap, claim.job_id, claim.index, claim.token), snap.speakers(claim.job_id), folder
+        except Exception as error:  # noqa: BLE001 - no rehearsal, nothing else changes
+            self.emit('rehearsed', index=claim.index, state='failed', error=str(error)[:200])
+            return None
 
     def _current_priority(self, record):
         row = self.store.chunk(record.claim.job_id, record.claim.index)

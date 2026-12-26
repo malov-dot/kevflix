@@ -31,8 +31,11 @@ def voice_like_clip(seconds=CLIP_SECONDS, rate=RATE):
     return (0.25 * voice * shape * gate + noise).astype('float32')
 
 
-def run(worker, translation, io_dir):
-    """Warm every step the first real chunk uses. `worker` is the analysis child's worker object; `translation` also loads
+def run(worker, translation, io_dir, part='all'):
+    """part 'first': only what the first window of a video marked Russian needs (its own recognizer, speakers, translator);
+    'rest': the other models, run once no real request waits; 'all': everything (the language is not known).
+
+    Warm every step the first real chunk uses. `worker` is the analysis child's worker object; `translation` also loads
     the translator and generates once. Returns {'seconds', 'steps': {name: seconds | 'skipped' | 'Type: message'}}."""
     import soundfile as sf
     started = time.perf_counter()
@@ -51,23 +54,31 @@ def run(worker, translation, io_dir):
         sf.write(str(path), voice_like_clip(), RATE, subtype='PCM_16')
         spans = [[0.0, 6.0], [6.0, 9.0]]
         language = worker.language
-        step('text_language', lambda: language.text_language(SAMPLE_ROW[0], None))
         if getattr(worker, 'generic', False):
+            step('text_language', lambda: language.text_language(SAMPLE_ROW[0], None))     # only the older engine asks for it
             steps['speech'] = steps['language_id'] = steps['audio_events'] = steps['speakers'] = 'skipped'
         else:
-            step('speech', lambda: list(language.speech(str(path), None, vad=False, beam_size=5)))
-            step('language_id', lambda: language.language_id(str(path), spans))
-            if worker.audio_events is not None and worker.audio_events.available:
-                step('audio_events', lambda: worker.audio_events.classify_spans(str(path), spans))
-            else:
-                steps['audio_events'] = 'skipped'
-            if worker.speakers is not None:
+            if worker.speakers is not None and part != 'rest' and callable(getattr(worker.speakers, 'start_diart', None)):
+                step('diart_start', worker.speakers.start_diart)      # loads in its own process beside the steps below
+            if part in ('first', 'all') and language._russian_recognizer() is not None:
+                step('russian', lambda: list(language.speech(str(path), 'ru', vad=False)))
+            if part == 'rest' and callable(getattr(language, '_first_listener', None)) and language._first_listener() is not None:
+                # Only what every line needs; the large recognizer would hold up the second window for 20 to 30 seconds.
+                step('first_listener', lambda: language.speech(str(path), 'en', vad=False, beam_size=1, finished_line=True))
+            elif part != 'first':
+                step('speech', lambda: list(language.speech(str(path), None, vad=False, beam_size=5)))
+                step('language_id', lambda: language.language_id(str(path), spans))
+                if worker.audio_events is not None and worker.audio_events.available:
+                    step('audio_events', lambda: worker.audio_events.classify_spans(str(path), spans))
+                else:
+                    steps['audio_events'] = 'skipped'
+            if worker.speakers is not None and part != 'rest':
                 from relay.speakers import diarize
                 speakers = worker.speakers
                 step('speakers', lambda: diarize(speakers.config, str(path), 0, pipeline=speakers.pipeline, device=speakers.device))
             else:
                 steps['speakers'] = 'skipped'
-        if translation and not getattr(worker, 'generic', False):
+        if translation and part != 'rest' and not getattr(worker, 'generic', False):
             step('translation', lambda: language.english_batch([SAMPLE_ROW]))
     finally:
         try:

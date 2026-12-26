@@ -48,6 +48,27 @@ answers with commentary instead of a translation; and chooses the voice a borrow
 `translation_engine` `qwen3`, `translation_llm_model` (Qwen3-8B folder, Apache-2.0), `translation_quantization` `int8`. The
 default stays `m2m100` so an install without the model keeps working.
 
+`translation_llm_model` may also be a folder with `Hy-MT3-7B-Q8_0.gguf` and the model's tokenizer files (Tencent, Apache-2.0): KevFLIX
+recognizes it and reads the 8-bit weights itself. A line is always translated in full first; only when the English cannot be said in the
+line's time is a shorter wording asked for, and it is used only when it keeps the question and the numbers.
+
+## Russian speech
+
+`russian_asr_model`: folder of GigaAM-v4 (MIT). Russian is then recognized by it instead of Whisper; empty (default) leaves it off.
+`russian_asr_device`: `cpu` (default, no graphics memory) or `cuda`. A video whose audio track is marked Russian loads these parts first.
+`actor_beta.diart_python`: the Python of an environment with diart 0.9.2, which then finds who speaks when.
+
+## Dubbing while the graphics card is in use
+
+With `gpu_lease.sem_mode` `keystone`, KevFLIX can dub while the companion app holds the card. Separation, recognition, speakers and
+translation then run on the processor at below-normal priority; the voices still come from the shared voice service. When the companion
+app closes, the next piece goes back to the card by itself. Set the first two, or leave them empty to wait for the card as before:
+
+- `translation_cpu_server`: path of `llama-server` (llama.cpp).
+- `translation_cpu_model`: a GGUF file of the translator, for example Hy-MT3-7B at 4 bits. `translation_llm_model` supplies the tokenizer.
+- `asr_cpu_check_model`: a small faster-whisper folder that listens to each finished line, so the large recognizer is not needed for
+  that check. It also helps when the card is free: three lines are then checked and reworded at once.
+
 ## Playback (`tv`)
 
 `tv.loudness.enabled` and `tv.loudness.target_lufs` (`config.example.json` sets `-27`; the built-in default is the broadcast

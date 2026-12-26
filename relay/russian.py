@@ -480,6 +480,34 @@ TOPICS = {
     EXPENSES: r'\bна базовые потребности\b',
 }
 
+BEFORE_CHARS, AFTER_CHARS = 420, 200
+
+def add_neighbours(rows, active):
+    """What was said just before and after each Russian line, for understanding only. A line cut out of its sentence was
+    translated blind: praise became criticism ("не стыдно" -> "shamefully bad") and names lost their second half."""
+    by_id = {c['id']: c for c in active}
+    texts = [str(r['text']) for r in rows]
+    for i, row in enumerate(rows):
+        if row['language'] not in ('ru', 'rus'):
+            continue
+        def speech(order, limit, gap):
+            found, edge, me = [], by_id[row['id']], by_id[row['id']].get('speaker_label') or by_id[row['id']].get('local_speaker')
+            for j in order:
+                other = by_id[rows[j]['id']]
+                if max(edge['start'], other['start']) - min(edge['end'], other['end']) > gap:
+                    break
+                who = other.get('speaker_label') or other.get('local_speaker')
+                text = texts[j] if not me or not who or who == me else '— ' + texts[j]
+                if sum(map(len, found)) + len(text) > limit:
+                    break
+                found.append(text); edge = other
+            return found
+        before = ' '.join(reversed(speech(range(i - 1, -1, -1), BEFORE_CHARS, 6)))
+        after = ' '.join(speech(range(i + 1, len(rows)), AFTER_CHARS, 3))
+        if before: row['before'] = before
+        if after: row['after'] = after
+
+
 def add_context(rows, active):
     """Infer a topic from nearby recognized speech in the same window."""
     by_id = {c['id']: c for c in active}
@@ -516,8 +544,20 @@ def add_context(rows, active):
         if topic:
             row['context'] = topic
 
+def says_more(source, english):
+    """True when the English holds more than the line: the translator went on with the lines around it ("How does coffee affect the
+    heart?" came back with the answer of the next speaker). 129 good pairs stayed within twice the words plus 3."""
+    count = lambda text: len(re.findall(r"[\w’'-]+", str(text)))
+    return count(english) > 2 * count(source) + 6
+
+
+def alone(row):
+    """The request for a line without its neighbours: nothing to go on with."""
+    return {k: row[k] for k in ('text', 'language') if k in row}
+
+
 def request(row, **budgets):
-    return {k:row[k] for k in ('text','language','context') if k in row} | budgets
+    return {k:row[k] for k in ('text','language','context','before','after') if k in row} | budgets
 
 _NEGATIVE = re.compile(r"\b(?:no|not|never|cannot|without|insufficient|nope|avoid|against|disagree\w*|"
                        r"disapprov\w*|skip|omit|refrain|stop|leave out|hold off|keep from)\b|n['’]t\b", re.I)
@@ -651,12 +691,25 @@ def names(text):
     return [(m.group(), en) for pat,en in terms
             for m in [re.search(r'\b(?:'+pat+r')\b',text,re.I)] if m]
 
-INSTRUCTION = ('Translate this Russian speech into short, natural spoken English. Use everyday words and contractions. '
-               'Cut filler and needless repetition. Keep the whole point, tone, who did what, names, questions, '
-               'negatives and numbers. Keep digits as digits. Do not invent missing words. Output only the translation.')
+INSTRUCTION = ('Dub this Russian speech into English: say it the way a native speaker really would, natural and idiomatic, with '
+               'contractions, never word by word. The text comes from a speech recognizer, so punctuation may be missing and a word '
+               'may be misheard. Drop stutters, repeated words and empty fillers, but keep the whole meaning, the tone, who did what, '
+               'names, brands, questions, negatives and numbers. Never turn praise into criticism or the reverse. '
+               'Keep digits as digits. Do not invent missing words. Output only the translation.')
+
+# Calling someone by the short spoken form of a name: "Жень!" is Zhenya, not a word to translate ("Jeez!" on 2026-12-18).
+_CALLED = dict(pair.split(':') for pair in (
+    'Жень:Женя Надь:Надя Надюш:Надюша Коль:Коля Саш:Саша Маш:Маша Миш:Миша Паш:Паша Даш:Даша Наташ:Наташа Лёш:Лёша Леш:Лёша '
+    'Кать:Катя Тань:Таня Вань:Ваня Сань:Саня Оль:Оля Юль:Юля Галь:Галя Валь:Валя Толь:Толя Петь:Петя Мить:Митя Вить:Витя '
+    'Серёж:Серёжа Сереж:Серёжа Серёг:Серёга Дим:Дима Тём:Тёма Рит:Рита Нин:Нина Зин:Зина Ир:Ира Лен:Лена Вов:Вова Лар:Лара '
+    'Люд:Люда Люсь:Люся Ась:Ася Ась:Ася Вер:Вера Гриш:Гриша Юр:Юра Гош:Гоша Ксюш:Ксюша Настюх:Настя Насть:Настя Лиз:Лиза '
+    'Андрюх:Андрюха Андрюш:Андрюша Танюш:Танюша Катюш:Катюша Ванюш:Ванюша Мам:Мама Пап:Папа Бабуль:Бабуля Дедуль:Дедуля').split())
+_CALLED_NAME = re.compile(r'(?<![\w-])(%s)(?=\s*(?:[,!?.…]|$))' % '|'.join(_CALLED))
+
 
 def normalize(text):
     """Normalize spoken quantities and polite address for the translator."""
+    text = _CALLED_NAME.sub(lambda m: _CALLED[m.group(1)], text)
     if _KEEP_CHANGE.match(text):
         text = re.sub(r'\bсдачи\s+не\s+(?:надо|нужно)\b','оставьте сдачу себе',text,flags=re.I)
     text = re.sub(r'^(?:Девушка|Молодой человек),\s*(?:под)?скажите,\s*пожалуйста,\s*',
@@ -682,8 +735,10 @@ def normalize(text):
                   quantity,text,flags=re.I)
     return re.sub(r'(?<=[а-яё])\s+-\s*(?=[а-яё])','-',text,flags=re.I)
 
-def prompt(text, context='', maximum=None, minimum=None):
+def prompt(text, context='', maximum=None, minimum=None, before='', after=''):
     parts = [INSTRUCTION]
+    if before or after:
+        parts.append('The line may start or end in the middle of a sentence; then the English does too, and the lines join up.')
     if re.search(r'\b(?:по)?куражиться\b',text,re.I):
         parts.append("Use the sense of having fun or showing off, depending on the tone.")
     if re.fullmatch(r"\s*(?:ну[, ]+)?(?:пошли|поехали)(?:[, ]+(?:тебе )?говорю)?[.!… ]*",text,re.I):
@@ -736,5 +791,7 @@ def prompt(text, context='', maximum=None, minimum=None):
             parts.append('On the phone спрашивали means asked to speak to someone.')
     if re.search(r'\bсырник[аио]\w*',text,re.I):
         parts.append('Сырники are cottage cheese pancakes.')
-    parts.append('\n'+normalize(text))
+    if before: parts.append('\nJust before (already dubbed, only to understand): '+before[-BEFORE_CHARS:])
+    if after: parts.append('Just after (comes next, only to understand): '+after[:AFTER_CHARS])
+    parts.append(('\nDub only this line:\n' if before or after else '\n')+normalize(text))
     return '\n'.join(parts)

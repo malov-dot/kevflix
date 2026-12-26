@@ -145,7 +145,10 @@ def _dominant_refined_label(members):
     return best
 
 
-def _safe(members, turns, merged_labels, origin, end, render_start, render_end, caption=None, raw_only=False):
+def _safe(members, turns, merged_labels, origin, end, render_start, render_end, caption=None, raw_only=False, one_voice=False):
+    # one_voice: every join of the unit was proven by an open sentence at one pitch (continues_sentence); the detector's labels,
+    # which cut that sentence, are then no veto. Overlap and window conditions stay.
+    raw_only = raw_only or one_voice
     labels = {c.get('speaker') for c in members}
     # raw_only (stub joins): the diarizer's raw turn labels alone must show ONE speaker across the whole span; the
     # refined/merged-label evidence is skipped because a sub-second fragment has no usable embedding of its own.
@@ -161,6 +164,9 @@ def _safe(members, turns, merged_labels, origin, end, render_start, render_end, 
     if caption is not None and not origin <= _span(caption)[0] < _span(caption)[1] <= end - .5:
         return None
     raw = {_raw_label(c, turns) for c in members}
+    if one_voice:
+        known = [(_span(c)[1] - _span(c)[0], str(_raw_label(c, turns))) for c in members if _raw_label(c, turns) is not None]
+        return max(known)[1] if known else None
     if None in raw or len(raw) != 1:
         return None
     raw_label = next(iter(raw))
@@ -204,6 +210,70 @@ def _unit(members, basis, raw_label, *, caption=None, text=None, dash_part=None,
         'evidence': {'member_spans': [list(_span(c)) for c in members], 'raw_speaker': raw_label,
                      **(evidence or {})}}
     return result
+
+
+VOICE_CHANGE_SEMITONES = 4.5
+SAME_VOICE_SEMITONES = 3.0
+SENTENCE_BREATH_SECONDS = .8     # a breath inside one sentence
+STUB_SECONDS = .25
+
+
+def _opens_lowercase(text):
+    letter = re.search(r'[^\W\d_]', text or '')
+    return bool(letter) and letter.group().islower()
+
+
+def continues_sentence(previous, following):
+    """True when `following` is the rest of a sentence `previous` left open, at the same voice pitch: the speaker detector cut one
+    person's sentence in two ("ты бы пошла прогулялась бы | воздухом подышала"), and half a sentence cannot be translated."""
+    f1, f2 = previous.get('f0_median_hz'), following.get('f0_median_hz')
+    if not f1 or not f2 or f1 <= 0 or f2 <= 0 or _sentence_final(previous['text']) or not _opens_lowercase(following['text']):
+        return False
+    return (float(following['start']) - float(previous['end']) <= SENTENCE_BREATH_SECONDS
+            and abs(12 * math.log2(float(f1) / float(f2))) <= SAME_VOICE_SEMITONES)
+
+
+def absorb_stubs(cues, issues):
+    """(cues, issues) with a lone tiny word ("Ну", 40 ms, cut off by a speaker turn that ended a little late) given back to the
+    sentence it opens. Alone it is no line: it stayed in the old language and stood as a wall in the middle of a quick exchange."""
+    result, gone = [], set()
+    for cue in cues:
+        stub = result[-1] if result else None
+        if (stub is not None and float(stub['end']) - float(stub['start']) <= STUB_SECONDS and len(stub.get('words') or []) == 1
+                and not _sentence_final(stub['text']) and _opens_lowercase(cue['text'])
+                and 0 <= float(cue['start']) - float(stub['end']) <= SENTENCE_BREATH_SECONDS
+                and _caption_key(stub) is None and _caption_key(cue) is None
+                and not any(c.get('nonverbal') or c.get('singing') or c.get('overlapped') for c in (stub, cue))):
+            joined = {**cue, 'start': stub['start'], 'text': stub['text'].strip() + ' ' + cue['text'].strip(),
+                      'words': copy.deepcopy(list(stub['words'])) + list(cue.get('words') or [])}
+            for key in ('speech_start',):
+                if key in stub and key in cue:
+                    joined[key] = min(stub[key], cue[key])
+            for key in ('source_intervals', 'source_cue_ids'):
+                if stub.get(key) and cue.get(key):
+                    joined[key] = list(stub[key]) + [x for x in cue[key] if x not in stub[key]]
+            result[-1] = joined
+            gone.add(stub['id'])
+            continue
+        result.append(cue)
+    return result, [i for i in issues if i.get('cue') not in gone]
+
+
+def _pitch_apart(previous, following):
+    """Semitones between the two voices, None when one is unknown."""
+    f1, f2 = previous.get('f0_median_hz'), following.get('f0_median_hz')
+    return abs(12 * math.log2(float(f1) / float(f2))) if f1 and f2 and f1 > 0 and f2 > 0 else None
+
+
+def another_voice(previous, following):
+    """True when a finished sentence is followed by one at a clearly different voice pitch: a greeting and its answer that the
+    speaker detector gave one label ("Привет, Коль!" - "Привет, Надюшенька!") are two lines, each cloned from its own voice."""
+    f1, f2 = previous.get('f0_median_hz'), following.get('f0_median_hz')
+    if not f1 or not f2 or f1 <= 0 or f2 <= 0 or not _sentence_final(previous['text']):
+        return False
+    if min(_span(previous)[1] - _span(previous)[0], _span(following)[1] - _span(following)[0]) < .4:
+        return False
+    return abs(12 * math.log2(float(f1) / float(f2))) > VOICE_CHANGE_SEMITONES
 
 
 def group_units(cues, captions, turns, *, origin, end, render_start, render_end, issues=(), merged_labels=(),
@@ -316,10 +386,10 @@ is NOT sentence-final, i.e. when one sentence is demonstrably still open, and ne
             index += 1
             continue
         indices = [index]
-        joined_stub = bridged = False
+        joined_stub = bridged = one_voice = False
         while indices[-1] + 1 < len(raw):
             previous, following = raw[indices[-1]], raw[indices[-1] + 1]
-            if stop_join(previous, following):
+            if stop_join(previous, following) or another_voice(previous, following):
                 break
             stub = fragment_seconds > 0 and min(_span(previous)[1] - _span(previous)[0],
                                                 _span(following)[1] - _span(following)[0]) < fragment_seconds
@@ -327,14 +397,19 @@ is NOT sentence-final, i.e. when one sentence is demonstrably still open, and ne
             open_head = stub and not _sentence_final(previous['text'])
             # A refined-label flip inside a sentence that is still open is no speaker change when the RAW diarization
             # labels of both cues are equal; _safe(raw_only) below still checks one raw speaker over the whole span.
-            bridge = (open_head and not unresolved and following.get('speaker') != previous.get('speaker')
+            continued = continues_sentence(previous, following)
+            # "Из-за женщины" - "Что, тонула?": the recognizer heard one sentence, but the labels AND the pitch say two people.
+            two_voices = (not unresolved and following.get('speaker') != previous.get('speaker')
+                          and (_pitch_apart(previous, following) or 0) > VOICE_CHANGE_SEMITONES)
+            bridge = (open_head and not unresolved and not two_voices and following.get('speaker') != previous.get('speaker')
                       and _same_raw_speaker(previous, following, turns)
                       and (_bare_diarizer_label(previous, turns) or _bare_diarizer_label(following, turns)))
-            conflict = following.get('speaker') != previous.get('speaker') and not (stub and unresolved) and not bridge
+            conflict = (following.get('speaker') != previous.get('speaker') and not (stub and unresolved) and not bridge
+                        and not continued)
             # The later cue completes the open sentence: it may follow a longer silent hole and the unit may use the
             # ordinary 12 s ceiling instead of the stub ceiling.
             completes = open_head and _completes_sentence(following['text'])
-            gap_limit = (max(fragment_gap, fragment_unit_seconds) if completes else fragment_gap) if stub else .6
+            gap_limit = (max(fragment_gap, fragment_unit_seconds) if completes else fragment_gap) if stub else SENTENCE_BREATH_SECONDS if continued else .6
             span_limit = (12 if completes else fragment_unit_seconds) if stub else 12
             if (_caption_key(following) is not None or conflict
                     or following.get('unclear') or previous.get('unclear')
@@ -344,15 +419,17 @@ is NOT sentence-final, i.e. when one sentence is demonstrably still open, and ne
                 break
             candidate = [raw[i] for i in indices + [indices[-1] + 1]]
             if _safe(candidate, turns, merged_labels, origin, end, render_start, render_end, raw_only=stub) is None:
-                break
+                if not continued or _safe(candidate, turns, merged_labels, origin, end, render_start, render_end, one_voice=True) is None:
+                    break
+                one_voice = True
             indices.append(indices[-1] + 1)
             joined_stub = joined_stub or stub
             bridged = bridged or bridge
         members = [raw[i] for i in indices]
-        label = _safe(members, turns, merged_labels, origin, end, render_start, render_end, raw_only=joined_stub)
+        label = _safe(members, turns, merged_labels, origin, end, render_start, render_end, raw_only=joined_stub, one_voice=one_voice)
         if (label is not None and not any(c.get('unclear') for c in members)
                 and float(members[-1]['end']) - float(members[0]['start']) <= 12):
-            if bridged:
+            if bridged or one_voice:
                 refined = sorted({c['speaker'] for c in members if c.get('speaker') is not None})
                 commit(indices, _unit(members, 'transcript-utterance', label, speaker=_dominant_refined_label(members),
                                       evidence={'refined_labels_bridged': refined}))

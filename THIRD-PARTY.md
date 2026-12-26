@@ -8,6 +8,10 @@ KevFLIX uses the following upstream components. Their names and licenses remain 
 | Whisper small conversion | 536b0662742c02347bc0e980a01041f333bce120 | [Model card, MIT](https://huggingface.co/Systran/faster-whisper-small) |
 | Whisper (OpenAI) | original model family behind the Systran conversion above; original weights not used or shipped | [OpenAI, MIT](https://github.com/openai/whisper) |
 | Qwen3-8B (optional translator, translation_engine "qwen3") | b968826d9c46dd6066d109eabc6255188de91218 (the revision recorded by the huggingface-hub download metadata of the reference copy) | [Qwen team, Alibaba Cloud; Apache-2.0](https://huggingface.co/Qwen/Qwen3-8B); weights are linked, not shipped: you supply the folder (about 16.4 GB, bf16 safetensors) |
+| Hy-MT3-7B (optional translator, 8-bit GGUF file) | revision 4447cb3fa1, Hy-MT3-7B-Q8_0.gguf | [Tencent, Apache-2.0](https://huggingface.co/tencent/Hy-MT3-7B-GGUF); weights are linked, not shipped: you supply the folder |
+| GigaAM-v4 (optional Russian speech recognizer, setting russian_asr_model) | revision 180301a192 | [ai-sage / Giga, MIT](https://huggingface.co/ai-sage/GigaAM-v4); model code and weights are linked, not shipped: you supply the folder |
+| llama.cpp (optional, runs the translator on the processor while another program holds the graphics card; setting translation_cpu_server) | your own llama-server build | [ggml-org, MIT](https://github.com/ggml-org/llama.cpp); linked, not shipped. The 4-bit file used in our tests was made with its llama-quantize from Hy-MT3-7B-Q8_0.gguf |
+| diart (optional speaker detector, setting actor_beta.diart_python) | 0.9.2 | [Juan Manuel Coria, MIT](https://github.com/juanmc2005/diart); installed by the user in its own Python environment |
 | CTranslate2 | 4.7.1 (4.6.0 accepted as the legacy route) | [OpenNMT, MIT](https://github.com/OpenNMT/CTranslate2) |
 | M2M100 418M | 55c2e61bbf05dfb8d7abccdc3fae6fc8512fd636 | [Meta card, MIT](https://huggingface.co/facebook/m2m100_418M) |
 | Transformers | 4.57.1 | [Hugging Face, Apache-2.0](https://github.com/huggingface/transformers) |

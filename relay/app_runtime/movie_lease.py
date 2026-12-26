@@ -47,7 +47,7 @@ import time
 from pathlib import Path
 
 from ..movie_faults import MovieConfigurationError, MovieFault, MovieResourceWait
-from . import leasehold, winjob
+from . import leasehold, processor_lease, winjob
 from .paths import INSTALL_ROOT
 
 GUARD_SOURCE = Path(__file__).resolve().parent / 'guard-source'   # contains relay/<5 pinned guard files>
@@ -160,6 +160,8 @@ class Holder:
                                                   sem_mode=self.sem_mode, **options)
         except (TypeError, ValueError) as error:
             raise MovieConfigurationError('lease_invalid_config', str(error)) from error
+        # While Sem runs the dub prepares on the processor (processor_lease.py): the card is not even asked for.
+        self._processor_ready = self.sem_mode == 'keystone' and processor_lease.ready(data)
         self._lock = threading.Lock()
         self._held = {}                  # id(lease) -> {'lease', 'stop': Event, 'thread', 'budget'}
         self._pending_drain = None       # the owned entry of a released lease whose drain is NOT yet confirmed
@@ -194,9 +196,10 @@ class Holder:
             self.telemetry['refusals'] += 1
             raise MovieResourceWait(*block)
         try:
-            budget = self._budget_now()
-            lease = self.client.acquire(budget['budget_mib'], ttl_s=TTL_S, wait_s=0.0, holder=str(holder))
-            if self.sem_mode == 'keystone':
+            beside = self._beside_sem()
+            budget = {'mode': 'processor', 'budget_mib': 0} if beside else self._budget_now()
+            lease = processor_lease.ProcessorLease(self.lc, self._sem_present, holder=str(holder)) if beside else self.client.acquire(budget['budget_mib'], ttl_s=TTL_S, wait_s=0.0, holder=str(holder))
+            if self.sem_mode == 'keystone' and not beside:
                 budget.update(free_mib=lease.vram.free_mib, total_mib=lease.vram.total_mib)
         except Exception as error:  # noqa: BLE001 -- converted to an explicit fault
             self.telemetry['refusals'] += 1
@@ -231,6 +234,14 @@ class Holder:
         log.info('movie GPU lease granted (%s, %d MiB, %s, sem_mode %s)', getattr(lease, 'lease_id', '?'),
                  budget['budget_mib'], budget['mode'], self.sem_mode)
         return lease
+
+    def _sem_present(self):
+        from .keystone_lease import shared_required
+        return shared_required(self.client.engine.port)
+
+    def _beside_sem(self):
+        """True when this preparation belongs on the processor: she is running and the processor route is set up."""
+        return self._processor_ready and self._sem_present()
 
     def _budget_now(self):
         """The budget for this acquire, recorded in self.last_budget. 'auto' reads free VRAM once, read-only."""
@@ -313,6 +324,9 @@ class Holder:
         if block is not None:
             return refused(*block)
         if self.sem_mode == 'keystone':
+            if self._beside_sem():
+                record['route'] = 'processor'
+                return record
             try:
                 record.update(self.client.plan())
             except MovieResourceWait as error:

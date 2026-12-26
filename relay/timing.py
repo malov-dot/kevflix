@@ -6,7 +6,7 @@ OVERRUN_TOLERANCE_SECONDS=.0001   # the tolerance of the overrun decision below 
 _FIT_MATCH_SECONDS=.0005          # a fit receipt must describe THIS generated duration, to half a millisecond
 
 
-def schedule_lines(cues,durations,*,origin,end,max_early_seconds=.75,gap_seconds=.04,fits=None):
+def schedule_lines(cues,durations,*,origin,end,max_early_seconds=.75,gap_seconds=.04,fits=None,max_late_seconds=0.):
     """Place each generated line; a line that cannot fit before the next wall is reported, never moved across it.
 
     ``fits`` (optional, default None = exactly the previous behaviour): a sequence parallel to ``durations`` whose
@@ -14,25 +14,37 @@ def schedule_lines(cues,durations,*,origin,end,max_early_seconds=.75,gap_seconds
     an entry with a receipt the scheduler uses the receipt's fitted ``after_seconds`` for the overrun decision, so a
     take that the single atempo fit brings inside its slot is no longer an overrun, and one that still does not fit
     stays a ``speech_timing_overrun`` carrying the fit facts. Rows of fitted lines report the applied tempo in
-    ``speed`` (the audio is ALREADY fitted; ``speed`` is a record, not an instruction to stretch again)."""
+    ``speed`` (the audio is ALREADY fitted; ``speed`` is a record, not an instruction to stretch again).
+
+    ``max_late_seconds`` (default 0 = every take ends before the next original line starts): in a quick exchange a take may
+    run into the next line's time, which then starts at most this much late; the last line still ends before ``end``."""
     if len(cues)!=len(durations):raise ValueError('Each line needs its generated duration')
-    if not 0<=max_early_seconds<=2 or gap_seconds<0:raise ValueError('Invalid dialogue scheduling limits')
+    if not 0<=max_early_seconds<=2 or not 0<=max_late_seconds<=1.5 or gap_seconds<0:raise ValueError('Invalid dialogue scheduling limits')
     scheduled=durations if fits is None else fitted_durations(durations,fits)
     result,issues=[],[]
     previous=origin
+    # With a late allowance the whole exchange is planned from its end: the latest start of each line that still leaves room
+    # for every line after it. The first lines then begin a little early (max_early_seconds) instead of the last one failing.
+    latest=[math.inf]*len(cues)
+    if max_late_seconds:
+        following=math.inf
+        for index in range(len(cues)-1,-1,-1):
+            room=end-gap_seconds if index+1==len(cues) else min(end,cues[index+1]['start']+max_late_seconds-gap_seconds,following-gap_seconds)
+            following=latest[index]=min(cues[index]['start']+max_late_seconds,room-float(scheduled[index]))
     for index,(cue,duration) in enumerate(zip(cues,scheduled)):
         if not math.isfinite(duration) or duration<=0:raise ValueError('Generated duration must be positive')
         next_start=cues[index+1]['start'] if index+1<len(cues) else end
         limit=min(end,next_start-gap_seconds)
         earliest=max(origin,previous+(gap_seconds if result else 0),cue['start']-max_early_seconds)
-        target=max(earliest,min(cue['start'],limit-duration))
+        target=max(earliest,min(cue['start'],limit-duration,latest[index]))
         stop=target+duration
-        overrun=stop>limit+.0001
+        overrun=stop>(min(end,limit+max_late_seconds) if index+1<len(cues) else limit)+.0001
         if overrun:issues.append({'kind':'speech_timing_overrun','cue':cue['id'],
             'seconds':duration,'available_seconds':max(0,limit-earliest)})
         result.append({'start':target,'end':stop,'source_start':cue['start'],
                        'source_end':cue['end'],'early_seconds':max(0,cue['start']-target),
-                       'speed':1.0,'timing_overrun':overrun})
+                       'speed':1.0,'timing_overrun':overrun,
+                       **({'late_seconds':round(target-cue['start'],4)} if target>cue['start']+.0001 else {})})
         previous=stop
     if fits is not None:annotate_fits(result,issues,cues,fits)
     return result,issues

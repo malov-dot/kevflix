@@ -32,6 +32,31 @@ LOCK_MIN_SHARE = .80
 LOCKED_PROBABILITY = 1.0        # what report['language']['probability'] carries for a locked film (a decision, not a detection)
 
 
+DECLARED_WINDOWS = 2             # this many windows trust the track's own tag before the audio itself is asked
+
+
+def declared(audio_stream):
+    """The language the chosen audio track is tagged with ('ru', ...), or '' (Plex and YouTube both carry it)."""
+    tags = audio_stream.get('tags') if isinstance(audio_stream, dict) else None
+    code = str((tags or {}).get('language') or '').strip().lower().replace('_', '-').split('-')[0]
+    return {'rus': 'ru'}.get(code, code if len(code) == 2 else '')
+
+
+def note_declared(state, key):
+    """A NEW state remembering that this window trusted the tag (it is no vote for the film's language)."""
+    return {**state, 'declared': sorted(set((state or {}).get('declared') or ()) | {str(key)})}
+
+
+def declared_lock(state, audio_stream, available, key=''):
+    """A provisional lock for the first windows of a film tagged Russian while its own recognizer is installed (`available`): the
+    picture must not wait for a language detection that the later windows make anyway. None once DECLARED_WINDOWS others did."""
+    used = set((state or {}).get('declared') or ())
+    if not available or declared(audio_stream) != 'ru' or (state or {}).get('votes') or (
+            len(used) >= DECLARED_WINDOWS and str(key) not in used):
+        return None
+    return {'language': 'ru', 'votes': 0, 'share': 0.0, 'basis': 'declared'}
+
+
 def enabled(beta):
     """actor_beta.film_language_lock (default on with the beta lane; only an explicit false turns it off)."""
     return isinstance(beta, dict) and beta.get('enabled') is True and beta.get('film_language_lock') is not False
@@ -53,7 +78,9 @@ def load(path):
         return empty()
     if not isinstance(state, dict) or state.get('version') != VERSION or not isinstance(state.get('votes'), dict):
         return empty()
-    return {'version': VERSION, 'votes': {str(k): v for k, v in state['votes'].items() if isinstance(v, dict)}}
+    kept = state.get('declared')
+    return {'version': VERSION, 'votes': {str(k): v for k, v in state['votes'].items() if isinstance(v, dict)},
+            **({'declared': [str(k) for k in kept]} if isinstance(kept, list) and kept else {})}
 
 
 def clear_segments(segments):
@@ -89,7 +116,7 @@ def cast(state, window_key, detected, segments):
         votes.pop(str(window_key), None)
     else:
         votes[str(window_key)] = vote
-    return {'version': VERSION, 'votes': votes}
+    return {**{k: v for k, v in state.items() if k == 'declared'}, 'version': VERSION, 'votes': votes}
 
 
 def decide(state):

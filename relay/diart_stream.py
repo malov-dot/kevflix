@@ -202,9 +202,11 @@ def wsl_path(path):
 
 
 def build_command(config):
-    """The wsl.exe command line that starts the sidecar (defaults = the held speaker environment)."""
+    """The command line that starts the sidecar: actor_beta.diart_python (a Python on this PC with Diart installed, on the
+    processor unless actor_beta.diart_device says otherwise), else wsl.exe with the held speaker environment."""
     beta = _beta(config) or {}
     wsl = {**DEFAULT_WSL, **(beta.get('diart_wsl') if isinstance(beta.get('diart_wsl'), dict) else {})}
+    native = str(beta.get('diart_python') or '').strip()
     models = wsl.get('models')
     if not models:
         try:
@@ -214,6 +216,11 @@ def build_command(config):
         resolver = getattr(config, 'resolve', None)
         models = resolver(models) if callable(resolver) else models
     script = wsl.get('script') or SERVER
+    if native:
+        if not Path(native).is_file():
+            raise DiartStreamUnavailable('python_missing', native)
+        return [native, '-I', '-u', str(script), '--models', str(models), '--device', str(beta.get('diart_device') or 'cpu'),
+                '--params', json.dumps(effective_params(config), separators=(',', ':'))]
     return ['wsl.exe', '-d', str(wsl['distro']), '--exec', '/usr/bin/env', 'PYTHONPATH=' + str(wsl['site_packages']),
             'PYTHONUNBUFFERED=1', 'PYTHONDONTWRITEBYTECODE=1', 'HF_HUB_OFFLINE=1', 'TRANSFORMERS_OFFLINE=1',
             str(wsl['python']), '-u', wsl_path(script), '--models', wsl_path(models),
@@ -448,6 +455,13 @@ class DiartStream:
                     pass
                 self._kill(proc)
             self._streams.clear()
+
+    def start(self):
+        """Start the sidecar without waiting for it, so that it loads beside the other models. The first window still waits for
+        whatever is left of its load."""
+        with self._lock:
+            if not self._closed and not self._disabled and self._proc is None and not self._spawns:
+                self._spawn()
 
     def ping(self):
         """The sidecar's own report (streams held, torch memory); waits like any other call."""

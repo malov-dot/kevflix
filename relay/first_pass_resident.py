@@ -54,6 +54,7 @@ class LeaseGuard:
     EXIT_CODE = EXIT_RESOURCE
 
     def __init__(self, lease, demucs_bed, lease_client):
+        self.max_working_set = None                  # a worker with several models sets its own bound
         self.bed, self.lc = demucs_bed, lease_client
         self.cancel_event_name = lease.get('cancel_event_name')
         self.sem_mode = lease.get('sem_mode')
@@ -94,7 +95,7 @@ class LeaseGuard:
         t['guard_checks'] += 1
         t['peak_working_set'] = max(t['peak_working_set'], rss)
         t['min_ram_available'] = min(avail, t['min_ram_available'] or avail)
-        if rss > bed.MAX_WORKING_SET or avail < bed.MIN_AVAILABLE:
+        if rss > (self.max_working_set or bed.MAX_WORKING_SET) or avail < bed.MIN_AVAILABLE:
             raise bed.ResourceAbort('RAM reserve bound')
 
     def _run(self):

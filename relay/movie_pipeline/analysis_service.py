@@ -106,6 +106,7 @@ OP_TIMEOUTS = {'text_language': 300.0, 'speech': 900.0, 'english': 300.0, 'engli
                'scout_feed': 60.0, 'scout_centers': 30.0}
 SLOW_OP_LOG_S = 3.0               # a request that took at least this long is logged with its queued and running seconds
 PREWARM_RETRY_S = 15.0            # after a warm-up stopped (resource hold, fault) the next claim may try again after this
+PREWARM_REST_WAIT_S = 60.0        # the second half of a staged warm-up waits this long for a gap between real requests
 # A request that ran past its limit costs that worker only: the next request starts a fresh one. MAX_CONSECUTIVE_DEATHS in a row
 # (no request answered in between) still stop the service until close(), like every other fatal fault.
 RECOVERABLE_STOPS = frozenset({'analysis_timeout'})
@@ -232,6 +233,11 @@ class AnalysisService:
         self.last_used = time.monotonic()
 
     # ---- clients ------------------------------------------------------------------------------------------------
+    def on_processor(self):
+        """True while the warm worker runs on the processor (Sem is running)."""
+        gen = self._gen
+        return gen is not None and getattr(gen.view, 'device', None) == 'cpu'
+
     def language(self, owner):
         return LanguageClient(self, owner)
 
@@ -339,6 +345,7 @@ class AnalysisService:
                                             'worker started: %s' % error) from error
                 raise MovieConfigurationError('analysis_lease_check_failed',      # invalid config / programming fault
                                               '%s: %s' % (type(error).__name__, error)) from error
+            device = getattr(view, 'device', None) or 'cuda'         # 'cpu' while Sem is running
             budget = getattr(view, 'budget_mib', None)
             others = getattr(view, 'other_residents_mib', None)
             if budget is not None and others is not None and self.peak_mib is not None \
@@ -350,7 +357,8 @@ class AnalysisService:
             flags = {'creationflags': CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS} if os.name == 'nt' else {}
             try:
                 popen = view.spawn([self.python, '-I', '-B', str(self.script)], stdin=subprocess.PIPE,
-                                   stdout=subprocess.PIPE, stderr=log, cwd=str(self.script.parent), env=self._env(),
+                                   stdout=subprocess.PIPE, stderr=log, cwd=str(self.script.parent),
+                                   env=self._env() if device == 'cuda' else dict(self._env(), CUDA_VISIBLE_DEVICES=''),
                                    text=True, encoding='utf-8', bufsize=1, **flags)
             except Exception as error:  # noqa: BLE001
                 if _ended(view) or type(error).__name__ in _ENDED_ERRORS:
@@ -374,12 +382,12 @@ class AnalysisService:
             threading.Thread(target=self._read, args=(gen,), name='analysis-service-reader', daemon=True).start()
             threading.Thread(target=self._watch, args=(gen,), name='analysis-service-watchdog', daemon=True).start()
             self._send(gen, {'id': 0, 'op': 'init', 'protocol': _proto.PROTOCOL, 'config_file': self.config_file,
-                             'io_dir': str(self.io_dir), 'cache_root': str(self.cache_root),
+                             'io_dir': str(self.io_dir), 'cache_root': str(self.cache_root), 'device': device,
                              'load_deadline_s': READY_TIMEOUT_S + CHILD_DEADLINE_MARGIN_S,
                              'lease': {'cancel_event_name': getattr(view, 'cancel_event_name', None),
                                        'sem_mode': getattr(view, 'sem_mode', None)},
                              'budget': {'budget_mib': budget, 'other_residents_mib': others}})
-            self.emit('analysis_worker_started', pid=popen.pid, lease_id=getattr(view, 'lease_id', None),
+            self.emit('analysis_worker_started', pid=popen.pid, device=device, lease_id=getattr(view, 'lease_id', None),
                       budget_mib=budget, other_residents_mib=others)
         except BaseException as error:
             # ANY post-spawn failure stops THIS generation with the original fault (idempotent _stop_gen): the init
@@ -703,7 +711,7 @@ class AnalysisService:
                       devices=info.get('devices'), memory=info.get('memory'), vram_mib=self.vram_mib)
 
     # ---- start-up -------------------------------------------------------------------------------------------------
-    def prewarm(self, translation=False):
+    def prewarm(self, translation=False, language=None):
         """Start the worker now and warm its models in the background, so the first real request of a dub does not pay the
         start (about 13 s) and the first call of every step (about 20 s of analysis, about 25 s more for the translator) while
         the TV shows 'Preparing'. Never blocks and never raises; real requests queue behind the warm-up in the worker's order.
@@ -715,10 +723,10 @@ class AnalysisService:
             if gen is not None and getattr(gen, 'warmed', False) and self._live(gen):
                 return False                         # the live worker was already warmed
             self._warming = True
-        threading.Thread(target=self._prewarm, args=(bool(translation),), name='analysis-service-prewarm', daemon=True).start()
+        threading.Thread(target=self._prewarm, args=(bool(translation), language), name='analysis-service-prewarm', daemon=True).start()
         return True
 
-    def _prewarm(self, translation):
+    def _prewarm(self, translation, language=None):
         began = time.monotonic()
         try:
             owner = _NoOwner()
@@ -727,9 +735,21 @@ class AnalysisService:
             if getattr(gen, 'warmed', False):
                 return
             gen.warmed = True
-            result = self.call('warmup', {'translation': translation}, owner) or {}
+            # A video marked Russian needs three small loads for its first window; Whisper (18-37 s on 2026-11-25 and 12-18) is only
+            # wanted for later checks and must not stand in front of that window.
+            settings = getattr(self.config, 'data', self.config)
+            staged = language == 'ru' and bool(str(settings.get('russian_asr_model') or '').strip())
+            result = self.call('warmup', {'translation': translation, 'part': 'first' if staged else 'all'}, owner) or {}
             self.emit('analysis_prewarmed', seconds=round(time.monotonic() - began, 1), steps=result.get('steps'),
                       translation=translation)
+            if staged:
+                quiet, until = 0, time.monotonic() + PREWARM_REST_WAIT_S
+                while quiet < 4 and time.monotonic() < until and self._live(gen):
+                    quiet = 0 if gen.pending else quiet + 1
+                    time.sleep(.25)
+                if self._live(gen):
+                    result = self.call('warmup', {'translation': False, 'part': 'rest'}, owner) or {}
+                    self.emit('analysis_prewarmed_rest', seconds=round(time.monotonic() - began, 1), steps=result.get('steps'))
         except Exception as error:  # noqa: BLE001 - a warm-up is an optimisation: whatever stops it, real requests go on
             record = fault_record(error)
             self._prewarm_not_before = time.monotonic() + PREWARM_RETRY_S
@@ -955,6 +975,8 @@ class AnalysisService:
     def _measure(self, gen, *, force=False):
         """Report the child's GPU memory to its view (LeaseView.report_resident; read by Vox admission). WDDM per-
         process reader first, then nvidia-smi; None (active-unknown) when neither gives a usable value."""
+        if not force and getattr(gen.view, 'device', None) == 'cpu':
+            return                                       # it holds nothing of the card, and asking costs a third of a second
         now = time.monotonic()
         if gen.dead.is_set() or (not force and now - gen.last_measure < MEASURE_INTERVAL_S):
             return
@@ -1111,10 +1133,11 @@ class LanguageClient(_Client):
         code, confidence, basis = self._call('text_language', {'text': str(text), 'declared': declared})
         return str(code), float(confidence), str(basis)
 
-    def speech(self, wav, language=None, *, vad=True, beam_size=5, task='transcribe', spoken_numbers=False):
+    def speech(self, wav, language=None, *, vad=True, beam_size=5, task='transcribe', spoken_numbers=False, finished_line=False):
         segments, info = self._call('speech', {'wav': _FileArg(wav), 'language': language, 'vad': bool(vad),
                                                 'beam_size': int(beam_size), 'task': task,
-                                                **({'spoken_numbers': True} if spoken_numbers else {})})
+                                                **({'spoken_numbers': True} if spoken_numbers else {}),
+                                                **({'finished_line': True} if finished_line else {})})
         return list(segments), dict(info)
 
     def generic_vad(self, wav):
@@ -1182,7 +1205,7 @@ class LanguageClient(_Client):
         for row in rows:
             if isinstance(row, dict):
                 payload.append({'text': row.get('text'), 'language': row.get('language'),
-                                **({'context': row['context']} if row.get('context') else {}),
+                                **{k: row[k] for k in ('context', 'before', 'after') if row.get(k)},
                                 **({'max_words': row['max_words']} if row.get('max_words') is not None else {}),
                                 **({'min_words': row['min_words']} if row.get('min_words') is not None else {})})
             elif isinstance(row, (list, tuple)) and len(row) in (2, 3):

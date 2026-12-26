@@ -45,6 +45,11 @@ DEFAULTS = {
     "translation_engine": "m2m100", "translation_llm_model": "",
     # AudioSet event classifier folder (relay/audio_events.py); "" = no classifier, the nonverbal rules use text and pitch only.
     "audio_event_model": "",
+    # Russian recognizer folder (GigaAM-v4, relay/russian_speech.py); "" = Whisper does Russian too. Device: "cpu" or "cuda".
+    "russian_asr_model": "", "russian_asr_device": "cpu",
+    # While Sem runs, preparation runs on the processor (app_runtime/processor_lease.py): the translator as a GGUF file, the
+    # llama-server that runs it, and a small recognizer that listens to finished lines first. Empty = wait for the card.
+    "translation_cpu_server": "", "translation_cpu_model": "", "asr_cpu_check_model": "",
     # qwen3 only: 'none' keeps the bf16 weights (default, ~16.4 GB resident); 'int8' quantizes the decoder linears to
     # weight-only INT8 while the same local bf16 safetensors are loaded (~9.4 GB resident). Ignored with m2m100.
     "translation_quantization": "none",
@@ -424,6 +429,8 @@ class Config:
             self.data["translation_engine"] = "m2m100"
         if self.data["translation_llm_model"] is None:
             self.data["translation_llm_model"] = ""
+        if not isinstance(self.data["russian_asr_model"], str) or self.data["russian_asr_device"] not in ("cpu", "cuda"):
+            raise ValueError("russian_asr_model must be a folder path and russian_asr_device cpu or cuda")
         if self.data["audio_event_model"] is None:
             self.data["audio_event_model"] = ""
         if not isinstance(self.data["audio_event_model"], str):
@@ -646,6 +653,7 @@ class Config:
         if self['translation_ct2_model']:roots.append(self.resolve(self['translation_ct2_model']))
         if qwen3:roots.append(self.resolve(self['translation_llm_model']))
         if self['audio_event_model']:roots.append(self.resolve(self['audio_event_model']))
+        if self['russian_asr_model']:roots.append(Path(self['russian_asr_model']))
         if self['speaker_onnx_model']:roots.append(self.resolve(self['speaker_onnx_model']))
         if self['overlap_checkpoint']:roots.append(self.resolve(self['overlap_checkpoint']))
         for root in roots:
@@ -673,7 +681,7 @@ class Config:
                    # owner decision 2026-10-21: live streaming Diart sidecar (actor_beta.diart_stream, default on with the beta)
                    'diart_stream',
                    # F02 (2026-11-11): the film's language is decided once from its confident windows (relay/film_language.py)
-                   'film_language')
+                   'film_language','russian_speech','hymt')
             values['actor_implementation']={name:hashlib.sha256(Path(__file__).with_name(name+'.py').read_bytes()).hexdigest()
                                             for name in names}
             from . import slot_fill as _slot_fill        # stdlib-only; the EFFECTIVE slot-fill / fuller settings (defaults filled in)
