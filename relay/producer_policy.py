@@ -723,6 +723,34 @@ def choose_codec(setting, *, encoder, hevc_nvenc_listed, device_ok, device_faile
     return "hevc", "this TV passed the HEVC Main10 test and hevc_nvenc is usable"
 
 
+FIRST_WINDOW_WAIT, NEXT_WINDOW_WAIT, WINDOW_WAIT_MARGIN = 60.0, 50.0, 3.0      # s: cold start, a window after that, spare
+
+
+def next_window_wait(session, states, rows, now):
+    """Seconds until the first dubbed window that is still missing after the playhead is expected. Plex and YouTube start on
+    a few short pieces; starting with less than this in hand plays them and then stands still until that window arrives.
+    It counts down with the clock, so a window that never comes holds nobody."""
+    if not (session.get("plex_window_seconds") and session.get("job_id") and session.get("dub")):
+        return 0.0
+    seg = audio_seconds(session)
+    index, total = int(session["position"] // seg), int(math.ceil(session["duration"] / seg))
+    while index < total and states.get(index) in READY:
+        index += 1
+    if index >= total:
+        return 0.0
+    attached = float(session.get("job_attached_at") or 0.0)
+    done = sorted(float(r["updated"]) for r in rows if r["state"] in READY and float(r.get("updated") or 0) >= attached)
+    if done:
+        gaps = [b - a for a, b in zip(done, done[1:])][-3:]
+        takes, begun = max(20.0, sum(gaps) / len(gaps)) if gaps else NEXT_WINDOW_WAIT, done[-1]
+    else:
+        takes, begun = FIRST_WINDOW_WAIT, attached
+    latch = session.get("seek_latch") or {}
+    if latch.get("epoch") == session.get("epoch", 0):
+        begun = max(begun, float(latch.get("at") or 0.0))                 # a seek: its window is asked for only now
+    return max(0.0, takes + WINDOW_WAIT_MARGIN - max(0.0, now - begun))
+
+
 def status_fields(session, store, cfg, now):
     """Exact BACKEND-CONTRACT.json keys (unchanged) plus the run-ahead keys (additive). Playable lead = muxed
     segments of this generation, not store audio."""
@@ -731,6 +759,8 @@ def status_fields(session, store, cfg, now):
     remaining = max(0.0, duration - position)
     lead = max(0.0, playable_through(session) - position)
     base_required, base_rule = required_seconds(session, cfg)
+    if base_rule != "seek_ready_target":
+        base_required = min(remaining, max(base_required, next_window_wait(session, states, rows, now)))
     audio_through = contiguous_ready_through(session, states, position) if session.get("job_id") else duration
     total = int(math.ceil(duration / seg))
     tput = _throughput(rows, seg, duration)
