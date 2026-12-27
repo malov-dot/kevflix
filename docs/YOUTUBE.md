@@ -134,3 +134,23 @@ Third-party scripts are NOT part of this repository. TizenTube (`@foxreis/tizent
 blocking and SponsorBlock by rewriting the page's own data; download its `dist/userScript.js` from npm yourself, keep it with its LICENSE outside the
 repository (the reference install uses `C:/KevFLIX-Runtime/youtube-mods/tizentube/`), and list its path in `youtube.userscripts`. Running a GPL
 script privately on your own PC does not change KevFLIX's own licence; do not redistribute it inside a KevFLIX release.
+
+## Local Russian speech corrections
+
+When you hear the wrong name or word in a streaming YouTube dub, you can supply the Russian words you heard. Save a UTF-8 JSON file next to the server configuration under `russian-corrections/<video_id>.json`. Use the 11-character YouTube video ID with its original capitalization. This example is for a fictional upload.
+
+```json
+{
+  "video_id": "Fiction_123",
+  "corrections": [
+    {"at": 21.2, "heard": "Марина", "intended": "Карина"}
+  ]
+}
+```
+
+- `at` is the time of the word in seconds from the beginning of the upload. The time must fall inside the speech cue or within half a second of it.
+- `heard` is the recognizer's literal Russian wording. `intended` is the corrected Russian wording. Use up to eight Russian words per field, separated by spaces or hyphens. Leave out punctuation. Only one whole-word match, ignoring case, qualifies. Conflicting edits are skipped.
+- Restart the video after editing to create a fresh stream. Removing the file disables the corrections on the next play.
+- Corrections affect translation, surrounding dialogue context and shorter takes. The original recognition, source timing and speaker references remain unchanged. Applied changes appear under `russian_corrections` in the local actor receipt. There is no extra recognition pass or subtitle lookup.
+
+These local files stay in your profile. Other uploads of the same film have different IDs and require separate files.

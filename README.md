@@ -2,10 +2,12 @@
 
 A separate TV player for local movies, with PC-assisted English dubbing and optional upscaling.
 
-**Development version 0.4.94** · [Windows and TV installation](docs/INSTALL.md)
+**Development version 0.4.95** · [Windows and TV installation](docs/INSTALL.md)
 
 ### Playback changes
 
+- YouTube streaming can use [local Russian speech corrections](docs/YOUTUBE.md#local-russian-speech-corrections) for a specific upload and scene. The original audio, recognition transcript and timings stay intact.
+- Quoted marriage proposals stay together with the speaker who reports them during translation.
 - Russian dubbing protects who likes whom and common marriage proposals during shortening. It can keep the original performance for phonetic French dialogue and brief sung phrases surrounded by singing.
 - A missed short line can use the speaker detector’s boundaries for a second voice match. The usual voice similarity and clean reference requirements still apply.
 - When the streaming speaker detector starts, KevFLIX skips the separate offline detector warmup. The offline fallback remains available.
@@ -38,7 +40,7 @@ KevFLIX keeps the original files intact and uses the PC for source decoding, aud
 
 ### Windows PC
 
-Download **KevFLIX-Setup-0.4.94.exe** from [Releases](https://github.com/malov-dot/kevflix/releases). This unsigned development installer supplies the control panel and a private Python runtime. It starts in setup-only mode. Use PC settings to connect Plex, add folders, install video/dubbing components and generate the TV pairing code. Tools and models download separately; setup does not play media or run inference. See [installation](docs/INSTALL.md).
+Download **KevFLIX-Setup-0.4.95.exe** from [Releases](https://github.com/malov-dot/kevflix/releases). This unsigned development installer supplies the control panel and a private Python runtime. It starts in setup-only mode. Use PC settings to connect Plex, add folders, install video/dubbing components and generate the TV pairing code. Tools and models download separately; setup does not play media or run inference. See [installation](docs/INSTALL.md).
 
 ### TizenBrew GitHub module
 

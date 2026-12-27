@@ -2963,6 +2963,11 @@ class ActorPipeline:
             else:
                 translation_rows.append({'id':cue['id'],'text':cue['text'],'language':cue.get('language') or language['language']})
         if translation_rows:
+            from . import russian_corrections
+            rules = russian_corrections.load(self.config, source_channel_layout)
+            changes = russian_corrections.apply(translation_rows, active, rules)
+            if changes:
+                report['russian_corrections'] = changes
             russian.add_context(translation_rows,active)
             russian.add_neighbours(translation_rows,active)
             # Timing retries during render must see the same boundaries and

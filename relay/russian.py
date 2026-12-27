@@ -638,7 +638,7 @@ _LIKED = {
 _WHO_LIKES = re.compile(
     r'(?:а |ну )?кому (?:же |ж )?(?:(я|ты|мы|вы) )?(не )?(по)?(нравлюсь|нравишься|нравимся|нравитесь)\s*[?!]*', re.I)
 _PROPOSAL = re.compile(
-    r'(?:(?P<lead>.+?)[,;:!…—.]\s*)?(?:я\s+)?'
+    r'(?:(?P<lead>.+?)(?P<separator>[,;:!…—.])\s*)?(?:я\s+)?'
     r'(?:прошу (?:у (?:тебя|вас) |(?:вас|тебя) )?(?:(?:вашей|твоей) руки|руки|руку) и сердц[ае]'
     r'|предлагаю (?:вам |тебе )?(?:свою )?руку и сердце)[.!…]*', re.I)
 
@@ -658,7 +658,11 @@ def spoken_clause(source):
     proposal = _PROPOSAL.fullmatch(text)
     if proposal:
         prefix = (proposal['lead'] or '').strip()
-        if re.search(r'\b(?:не|ни|если|что|будто|якобы|никогда|сказал[аи]?|повторил[аи]?)\b', prefix, re.I):
+        # A quoted proposal belongs to the person being quoted. Let the
+        # translator handle the complete utterance and its reporting verb.
+        if (proposal['separator'] in (':', '—') or
+                re.search(r'\b(?:не|ни|если|что|будто|якобы|никогда|говор\w*|сказ\w*|спрос\w*|'
+                          r'ответ\w*|повтор\w*|крикн\w*|шепн\w*)\b', prefix, re.I)):
             return None
         return prefix, 'Will you marry me?'
     return None

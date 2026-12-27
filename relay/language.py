@@ -1528,7 +1528,10 @@ class LanguageTools:
             if isinstance(results[index], tuple):
                 lead, basis = results[index]
                 lead = lead.strip().rstrip(' ,;:—')
-                if lead and lead[-1] not in '.?!…':
+                if not lead:
+                    results[index] = MovieContentFallback('translation_empty', 'Missing lead before the proposal')
+                    continue
+                if lead[-1] not in '.?!…':
                     lead += '.'
                 results[index] = (lead + ' ' + ending, basis + '+ru-spoken-clause')
         return results

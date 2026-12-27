@@ -588,6 +588,9 @@ class TVService:
         source = self.youtube_source()
         streams = self._yt_stream_dicts(info["formats"])
         metadata = {"streams": streams, "audio": streams[1:], "duration": float(info["duration"])}
+        # The session path changes on every play. Carry the stable upload ID
+        # on the selected audio stream for local, time-scoped ASR corrections.
+        streams[1]["kevflix_youtube_id"] = info["video_id"]
         route = _ystream.RangeSession(source.media_dir, source.range_inputs(info["video_id"]), metadata)
         try:
             spec = {"compatibility": True, "yt_range": True, "yt_stream": True,
