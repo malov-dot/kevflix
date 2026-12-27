@@ -77,21 +77,21 @@ plus the scheduler interval. Range sessions cannot be queued for background comp
   for this video. With the shared E1 service installed, dubbing also works with Sem closed.
 * Original mode prepares short segments. The defaults require six seconds of contiguous
   playable media, normally two four-second segments.
-* The actor pipeline prepares the current audio window and up to two more.
-  Standard 30-second windows are delivered as five-second TV pieces.
-  During the first two minutes a CPU speech detector can clear the opening
-  pieces for immediate playback while translation warms up. A short read or
-  suspected speech ends that shortcut. A pause does not move the range limit.
+* The actor pipeline prepares the current 30-second window and up to two more.
+  If all three opening windows are confirmed to contain no dialogue, the PC
+  can prepare one additional audio window during playback or startup.
+  The video range stays bounded. Pausing never advances that limit.
+* The PC checks each audio channel before playing an opening with the original
+  soundtrack. A short read, missing speech scores or possible speech stops
+  the check. A fast encoder and enough checked audio to cover the estimated
+  wait can allow playback with two contiguous five-second pieces. Otherwise
+  the player builds a longer buffer.
 * Late translation waits for English by default. Setting
   `tv.original_when_dub_late` to `true` allows original segments during holds.
   Individual lines can still retain their source audio when recognition,
   speaker matching, readback or timing fails.
-* At the beginning of an actor dub, the PC can check the first three windows for speech
-  while the dub is being prepared. All channels of mono, stereo and 5.1 must pass.
-  If a window is clear, its original soundtrack can play. Partial audio, uncertain
-  speech or an unavailable detector disables this shortcut. The first potential speech
-  window waits for the dub even during a resource hold. Later windows can temporarily
-  use original audio if processing falls behind.
+* The initial stream lookup times out after 15 seconds. This limit only covers
+  finding the video and audio streams. Preparing the dub takes additional time.
 * Actual live broadcasts use a sliding HLS playlist with original audio. Live broadcasts
   cannot be dubbed or sought. Upcoming and still-processing broadcasts report their state.
   Sign-in-only content is unsupported.

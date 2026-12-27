@@ -28,8 +28,8 @@ PROGRESS_TEMPLATE = ("download:KFPROG|%(progress.status)s|%(progress.downloaded_
                      "%(progress.total_bytes)s|%(progress.total_bytes_estimate)s")
 LIVE_STATES = {"is_live", "is_upcoming", "post_live"}
 MEDIA_SUFFIXES = (".mkv", ".mp4", ".webm", ".m4v", ".mov")
-SIGN_IN = ("YouTube needs a sign-in to play this video. KevFLIX does not sign in to YouTube yet, "
-           "so only public videos can be played.")
+SIGN_IN = "YouTube requires sign-in for this video. Choose another upload for dubbing."
+RESOLVE_TIMEOUT = 15
 # Fast-start settings. They live here (not in config.DEFAULTS / youtube_host.DEFAULT_SETTINGS, which must stay equal to each other) and
 # a youtube.<key> in relay-config.json overrides them; relay/config.py validates the ranges of the ones that are present.
 CAPTION_CODE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,15}")
@@ -83,8 +83,13 @@ def explain(text):
     """A short viewer-facing reason from yt-dlp's error output."""
     lines = [line.strip() for line in str(text).splitlines() if line.strip()]
     blob = " ".join(lines).lower()
-    if any(word in blob for word in ("sign in", "log in", "login required", "confirm your age", "age-restricted",
-                                     "members-only", "private video", "cookies")):
+    if "private video" in blob or "members-only" in blob:
+        return "This video is private or members-only. Choose a public upload."
+    if "confirm your age" in blob or "age-restricted" in blob:
+        return "YouTube requires age verification for this video. Choose another upload."
+    if "not a bot" in blob or "not a robot" in blob:
+        return "YouTube requires account verification. Try another video or try again later."
+    if any(word in blob for word in ("sign in", "log in", "login required")):
         return SIGN_IN
     if "node" in blob and ("runtime" in blob or "not found" in blob or "no such file" in blob):
         return "Node.js was not found; yt-dlp needs it to read YouTube (install Node.js or set youtube.node_path)."
@@ -549,7 +554,7 @@ class YouTubeSource:
             job.state, job.text = "error", job.error
         self.notify()
 
-    def _metadata(self, job, timeout=180):
+    def _metadata(self, job, timeout=RESOLVE_TIMEOUT):
         url = "https://www.youtube.com/watch?v=" + job.id
         # Resolve only. The selector can also return live HLS inputs.
         proc = self._spawn(job, self.prefix + self._common() + [
@@ -558,7 +563,7 @@ class YouTubeSource:
             out, err = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             _kill_tree(proc)
-            raise SourceError("YouTube did not answer in time")
+            raise SourceError("YouTube took too long to open. Try again or choose another upload.")
         if job.cancelled:
             raise SourceError("Download cancelled")
         if proc.returncode != 0:
@@ -599,9 +604,22 @@ class YouTubeSource:
                                                  if isinstance(f, dict) and f.get("language")), "")
         if not language:
             language = next((str(key)[:-5] for key in (info.get("automatic_captions") or {}) if str(key).endswith("-orig")), "")
+        formats = stream_formats(info)
+        # Some original Russian tracks lack a tag even when the video and
+        # original caption language agree. Carry that hint through to staged
+        # recognition. Never relabel a tagged track or assume a dubbed track.
+        audio = next((f for f in formats if f["kind"] == "audio"), None)
+        original = {str(k).lower()[:-5].split("-")[0] for k in (info.get("automatic_captions") or {})
+                    if str(k).endswith("-orig")}
+        tracks = info.get("requested_formats") or [info]
+        dubbed = any("dubbed" in str(t.get("format_note") or "").lower() for t in tracks if isinstance(t, dict))
+        if (audio and str(audio["language"]).lower() in ("", "und") and not dubbed
+                and str(info.get("language") or "").lower().replace("_", "-").split("-")[0] in ("ru", "rus")
+                and original in ({"ru"}, {"rus"})):
+            audio["language"] = "ru"
         meta = {"id": job.id, "title": title, "duration": duration, "language": str(language or "")[:16], "uploader": uploader,
                 "channel": channel, "captions": caption_list(info),
-                "streams": max(1, len(info.get("requested_formats") or [])), "formats": stream_formats(info)}
+                "streams": max(1, len(info.get("requested_formats") or [])), "formats": formats}
         inputs = stream_inputs(info)
         if inputs:
             job.inputs = inputs

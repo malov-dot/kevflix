@@ -399,6 +399,23 @@ def mux_production_limit(session, total):
     return min(total, pieces * production_limit(session, math.ceil(total / pieces)))
 
 
+def _quiet_intro_complete(session, store, states, rows):
+    """An audio-only exception for the first speaking window after long credits."""
+    if (not session.get("yt_range") or not session.get("plex_window_seconds") or not session.get("dub")
+            or session.get("start_index") or session.get("seek_latch") or session.get("paused_intent")
+            or session.get("state") == "paused" or 3 in states
+            or not all(states.get(i) in READY for i in range(3))):
+        return False
+    opening = {int(r["idx"]): r for r in rows if int(r["idx"]) < 3}
+    for i in range(3):
+        row = opening.get(i) or {}
+        if "payload" not in row:
+            row = store.chunk(session["job_id"], i) or {}
+        if row.get("state") not in READY or (row.get("payload") or {}).get("mode") != "no-dialogue":
+            return False
+    return True
+
+
 def produce(session, store, jobs, cfg, now, lookahead=0):
     """Bounded production toward EOF, independent of viewer pause. Each coordinator.request also queues
     `lookahead` following chunks; in-flight is re-read from the store after every request so the real
@@ -414,6 +431,10 @@ def produce(session, store, jobs, cfg, now, lookahead=0):
     start = int(session["position"] // seg)
     requested = []
     states, rows = chunk_states(store, session["job_id"])
+    # When all three opening windows contain no dialogue, prepare the next
+    # audio window during credits. Keep the video range limit unchanged.
+    if start == 0 and total == 3 and _n(session) > 3 and _quiet_intro_complete(session, store, states, rows):
+        total = 4
     parked = parked_indexes(rows)                            # requested for a position the viewer left (on_seek): not in flight for this one
     for index in range(start, total):
         if states.get(index) in READY or (states.get(index) in INFLIGHT and index not in parked):
@@ -751,6 +772,46 @@ def next_window_wait(session, states, rows, now):
     return max(0.0, takes + WINDOW_WAIT_MARGIN - max(0.0, now - begun))
 
 
+def opening_requirement(session, states, lead, wait, base):
+    """Credit contiguous checked audio only when the TV encoder is keeping up.
+
+    Checked pieces are not playable files. Require two real consecutive pieces
+    and evidence that the remaining audio can be muxed faster than playback.
+    A short quiet prefix alone must never release a cold start.
+    """
+    normal = max(base, wait)
+    if (not session.get("plex_window_seconds") or not session.get("dub") or not session.get("job_id")
+            or session.get("start_index") or session.get("seek_latch") or session["position"] > 1e-6
+            or session.get("_mux_parked_at") is not None):
+        return normal
+    piece = session["segment_seconds"]
+    minimum = max(base, 2 * piece)
+    normal = max(normal, minimum)
+    ahead = session.get("_mux_ahead") or {}
+    if (ahead.get("generation") != session.get("generation") or ahead.get("failed")
+            or ahead.get("disk", "ok") != "ok" or session.get("resource_wait")):
+        return normal
+    if lead < minimum or wait <= minimum:
+        return normal
+    quiet = int(ahead.get("quiet_windows", 0))
+    # The prefix can end mid-window. Only a complete actor result can
+    # authorize anything else in that same window.
+    i = quiet // pieces_per_window(session)
+    while states.get(i) in READY:
+        i += 1
+    covered = min(session["duration"], max(quiet * piece, i * audio_seconds(session)))
+    if covered < wait and covered < session["duration"]:
+        return normal
+    samples = mux_samples([row for row in session.get("_mux_log", ())
+                           if 0 <= row[3] < int(lead // piece)])
+    if len({i for i, _, _ in samples}) < 2:
+        return normal
+    recent = samples[-4:]
+    if sum(wall for _, _, wall in recent) * FAST_RHO > sum(media for _, media, _ in recent):
+        return normal
+    return minimum
+
+
 def status_fields(session, store, cfg, now):
     """Exact BACKEND-CONTRACT.json keys (unchanged) plus the run-ahead keys (additive). Playable lead = muxed
     segments of this generation, not store audio."""
@@ -760,7 +821,8 @@ def status_fields(session, store, cfg, now):
     lead = max(0.0, playable_through(session) - position)
     base_required, base_rule = required_seconds(session, cfg)
     if base_rule != "seek_ready_target":
-        base_required = min(remaining, max(base_required, next_window_wait(session, states, rows, now)))
+        wait = next_window_wait(session, states, rows, now)
+        base_required = min(remaining, opening_requirement(session, states, lead, wait, base_required))
     audio_through = contiguous_ready_through(session, states, position) if session.get("job_id") else duration
     total = int(math.ceil(duration / seg))
     tput = _throughput(rows, seg, duration)

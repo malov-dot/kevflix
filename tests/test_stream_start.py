@@ -39,14 +39,14 @@ class RangeSelection(unittest.TestCase):
         self.assertFalse(tv.video_probe_needed("tv"))
         self.assertFalse(policy.probe_passes_av1(probe,1080,False))
 
-    def resolve(self, folder, lang, protocol="https"):
+    def resolve(self, folder, lang, protocol="https", **metadata):
         source = yt.YouTubeSource({"media_dir": folder, "stream_foreign": False})
         job = source._job = yt._Job("abcDEF12345")
         def track(video):
             return dict(protocol=protocol, url="https://test.googlevideo.com/media?clen=300000&sig=secret",
                         height=1080 if video else None, vcodec="avc1" if video else "none",
                         acodec="none" if video else "mp4a", language=lang)
-        info = dict(duration=5198, requested_formats=[track(True), track(False)])
+        info = dict(duration=5198, requested_formats=[track(True), track(False)], **metadata)
         child = Mock(returncode=0)
         child.communicate.return_value = (json.dumps(info), "")
         with patch.object(source, "_spawn", return_value=child) as spawn, patch.object(source, "_download") as download:
@@ -57,6 +57,24 @@ class RangeSelection(unittest.TestCase):
         self.assertFalse(list(Path(folder).iterdir()))
         self.assertNotIn("secret", json.dumps(job.view()))
         return source, job
+
+    def test_open_is_bounded_and_age_verification_is_distinct(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = yt.YouTubeSource({"media_dir":folder})
+            child = Mock(returncode=1)
+            child.communicate.return_value = ("", "Sign in to confirm your age")
+            job = source._job = yt._Job("abcDEF12345")
+            with patch.object(source, "_spawn", return_value=child):
+                source._run(job)
+            child.communicate.assert_called_once_with(timeout=15)
+            self.assertIn("age verification", job.error)
+
+    def test_missing_russian_tag_requires_agreement_and_never_overrides_track(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for track, orig, expect in [("", "ru", "ru"), ("en", "ru", "en"), ("", "de", "")]:
+                _, job = self.resolve(folder, track, language="ru", automatic_captions={orig+"-orig":[]})
+                audio = next(t for t in job.view()["formats"] if t["kind"] == "audio")
+                self.assertEqual(audio["language"], expect)
 
     def test_no_whole_file_for_any_language(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -344,9 +362,14 @@ class Opening(unittest.TestCase):
             def check():
                 return opening.quiet_window({"ffmpeg": "unused"}, owner, s, 0)
             vad.return_value = np.array([.01, .02])
+            self.assertFalse(check())  # incomplete score sequence
+            quiet = np.full((31 * 16000 + 511) // 512, .02)
+            vad.return_value = quiet
             self.assertTrue(check())
             for score in (.1997, .06, float("nan")):
-                vad.side_effect = [np.array([.02])] * 5 + [np.array([score])]
+                hit = quiet.copy()
+                hit[-1] = score
+                vad.side_effect = [quiet] * 5 + [hit]
                 self.assertFalse(check())
             owner.run.return_value = bytes(16000 * 6 * 4)
             self.assertFalse(check())

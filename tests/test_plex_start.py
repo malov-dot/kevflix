@@ -33,6 +33,38 @@ class PlexStart(unittest.TestCase):
         self.assertEqual(result["producer_progress"]["total_chunks"],200)
         self.assertEqual(result["contiguous_lead_seconds"],15)
 
+    def test_checked_credit_requires_contiguous_playable_pieces_and_fast_mux(self):
+        self.s.update(yt_range=True, _mux_ahead={"generation":3, "quiet_windows":14},
+                      _mux_log=[(2,3,5,0), (3,4,5,1)], job_attached_at=5)
+        self.ready.clear()
+        self.s["segments"] = {0:"start", 2:"gap"}
+        self.assertFalse(self.status()["startable"])
+        self.s["segments"][1] = "middle"
+        self.assertTrue(self.status()["startable"])
+        self.s["_mux_ahead"]["quiet_windows"] = 1
+        self.assertFalse(self.status()["startable"])
+        self.s["_mux_ahead"]["quiet_windows"] = 14
+        self.s["_mux_ahead"]["generation"] = 2
+        self.assertFalse(self.status()["startable"])
+        self.s["_mux_ahead"]["generation"] = 3
+        self.s["_mux_log"] = [(2,10,5,0), (10,18,5,1)]
+        self.assertFalse(self.status()["startable"])
+
+    def test_only_one_more_audio_window_after_confirmed_quiet_credits(self):
+        self.s.update(yt_range=True)
+        self.ready[:] = [dict(idx=i, state="ready", payload={"mode":"no-dialogue"}, updated=1) for i in range(3)]
+        jobs = Mock()
+        self.s["paused_intent"] = True
+        self.assertEqual(policy.produce(self.s,self.store,jobs,{},100), [])
+        self.s["paused_intent"] = False
+        self.ready[1]["payload"]["mode"] = "original-unverified"
+        self.assertEqual(policy.produce(self.s,self.store,jobs,{},120), [])
+        self.ready[1]["payload"]["mode"] = "no-dialogue"
+        self.assertEqual(policy.produce(self.s,self.store,jobs,{},140), [3])
+        self.ready.append(dict(idx=3, state="ready", payload={"mode":"no-dialogue"}, updated=141))
+        self.assertEqual(policy.produce(self.s,self.store,jobs,{},160), [])
+        self.assertEqual(policy.mux_production_limit(self.s,100), 18)
+
     def test_resume_does_not_need_a_minute(self):
         self.s.update(position=41.5, start_index=8)
         jobs=Mock()

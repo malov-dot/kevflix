@@ -46,14 +46,12 @@ def quiet_pieces(config, owner, value, index, count, *, strict=False):
         owner.check()
         samples = np.pad(pcm[:, channel], (0, -len(pcm) % 512))
         scores = np.asarray(detect(samples)).reshape(-1)
-        if not scores.size or not np.isfinite(scores).all():
+        if not scores.size or scores.size != len(samples) // 512 or not np.isfinite(scores).all():
             return 0
         if strict:
             if scores.max() >= .06:
                 return 0
             continue
-        if scores.size != len(samples) // 512:
-            return 0
         # A lone weak 32 ms spike in the score is common on a music attack.
         # Keep isolated stronger evidence and even two nearby weak frames.
         weak = (scores >= .06).astype(np.int32)

@@ -2236,6 +2236,7 @@ class TVService:
                      "disk": "ok", "launched": 0, "completed": 0, "snapshot": None, "request": None,
                      "original": set()}     # segments of this generation muxed with the film's own audio
             value["_mux_ahead"] = state
+            value.pop("_mux_log", None)  # A previous generation cannot prove the new encoder is fast.
         return state
 
     def _cancel_encodes(self, ident):
@@ -2276,14 +2277,16 @@ class TVService:
 
     def _check_opening(self, ident, value, state, index):
         pieces = _producer.pieces_per_window(value)
-        if index != state.get("quiet_windows", 0) or index >= 4 * pieces or state.get("checking_intro") or state.get("intro_done"):
+        # Scan ahead independently of encoding. Stay inside the same bounded
+        # range horizon as the producer, even when the TV is paused.
+        limit = _producer.mux_production_limit(value, min(4 * pieces, math.ceil(value["duration"] / value["segment_seconds"])))
+        if index != state.get("quiet_windows", 0) or index >= limit or state.get("checking_intro") or state.get("intro_done"):
             return
         if value["start_index"] or value.get("seek_latch") or not _actor_beta_on(self.config):
             return
         owner = ProcessOwner()
         snapshot = dict(value)
-        batch = min(4 * pieces - index, max(1, 15 // value["segment_seconds"]),
-                    math.ceil(value["duration"] / value["segment_seconds"]) - index)
+        batch = min(limit - index, max(1, (30 if index == 0 else 60) // value["segment_seconds"]))
         with self.lock:
             if self.sessions.get(ident) is not value or state["generation"] != value["generation"]:
                 return
@@ -2349,8 +2352,8 @@ class TVService:
             return
         if first not in ready:
             ready = chunk_ready(0.25)       # the playback segment's audio is awaited: look again promptly
-            if job["state"] not in KEEP_READY_STATES:
-                self._check_opening(ident, value, state, first)
+            if job["state"] not in KEEP_READY_STATES and (first == 0 or state.get("quiet_windows")):
+                self._check_opening(ident, value, state, state.get("quiet_windows", 0))
         # 2. The chunk playback needs next is requested ahead of the far-ahead producer (buffer_policy convention).
         gap = next((i for i in range(current, total) if i not in ready), None)
         last = state["request"]
@@ -2411,8 +2414,11 @@ class TVService:
             logging.info("tv original audio for segment %d (%s, %.0f s before it is needed, lead bonus %.0f s)", first,
                          reason, max(0.0, first * seg - position), float(value.get("original_lead_bonus") or 0.0))
         dubbing = gap is not None           # the job still has windows to dub from the playhead to the end
+        # Once checked, quiet pieces can use spare mux slots in order. Never
+        # treat them as translated chunks or override a ready actor mix.
+        checked = set(range(current, min(total, state.get("quiet_windows", 0)))) - ready if quiet else set()
         picks = _producer.plan_mux(current=current, total=total, muxed=muxed, inflight=inflight,
-                                   ready=ready - parked, workers=_producer.mux_workers(cfg, dubbing=dubbing),
+                                   ready=(ready | checked) - parked, workers=_producer.mux_workers(cfg, dubbing=dubbing),
                                    active=self._encode_total(), ahead_allowed=gate == "ok")
         low_priority = dubbing and _producer._flag(cfg, "mux_ahead_low_priority", True)
         if first not in ready and not inflight:
@@ -2420,6 +2426,7 @@ class TVService:
         for index in picks:
             # nobody waits for a segment URGENT_SPAN or more ahead yet: its ffmpeg yields the CPU to the dub (F25)
             if not self._start_encode(ident, value, index, generation, state,
+                                      original=index in checked,
                                       low_priority=low_priority and index - current >= _producer.URGENT_SPAN):
                 return
 
