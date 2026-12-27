@@ -44,8 +44,9 @@ def run(worker, translation, io_dir, part='all'):
     def step(name, call):
         begun = time.perf_counter()
         try:
-            call()
+            result = call()
             steps[name] = round(time.perf_counter() - begun, 2)
+            return result
         except Exception as error:  # noqa: BLE001 - one cold step is not a failure of the worker
             steps[name] = '%s: %s' % (type(error).__name__, str(error)[:160])
 
@@ -58,8 +59,9 @@ def run(worker, translation, io_dir, part='all'):
             step('text_language', lambda: language.text_language(SAMPLE_ROW[0], None))     # only the older engine asks for it
             steps['speech'] = steps['language_id'] = steps['audio_events'] = steps['speakers'] = 'skipped'
         else:
+            streaming = False
             if worker.speakers is not None and part != 'rest' and callable(getattr(worker.speakers, 'start_diart', None)):
-                step('diart_start', worker.speakers.start_diart)      # loads in its own process beside the steps below
+                streaming = step('diart_start', worker.speakers.start_diart) is True
             if part in ('first', 'all') and language._russian_recognizer() is not None:
                 step('russian', lambda: list(language.speech(str(path), 'ru', vad=False)))
             if part == 'rest' and callable(getattr(language, '_first_listener', None)) and language._first_listener() is not None:
@@ -72,7 +74,11 @@ def run(worker, translation, io_dir, part='all'):
                     step('audio_events', lambda: worker.audio_events.classify_spans(str(path), spans))
                 else:
                     steps['audio_events'] = 'skipped'
-            if worker.speakers is not None and part != 'rest':
+            # Streaming Diart is already loading in parallel. The offline
+            # diarizer remains available on demand if the sidecar fails.
+            if streaming:
+                steps['speakers'] = 'diart-started'
+            elif worker.speakers is not None and part != 'rest':
                 from relay.speakers import diarize
                 speakers = worker.speakers
                 step('speakers', lambda: diarize(speakers.config, str(path), 0, pipeline=speakers.pipeline, device=speakers.device))

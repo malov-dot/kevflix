@@ -628,8 +628,80 @@ def _number_problem(source, english):
     return None
 
 
+# In Russian the person feeling affection is dative. The verb agrees with
+# the person being liked. Restrict deterministic wording to complete clauses
+# with unambiguous agreement. Modifiers and compound sentences stay neural.
+_LIKED = {
+    'нравлюсь': ('я', 'me'), 'нравишься': ('ты', 'you'),
+    'нравимся': ('мы', 'us'), 'нравитесь': ('вы', 'you'),
+}
+_WHO_LIKES = re.compile(
+    r'(?:а |ну )?кому (?:же |ж )?(?:(я|ты|мы|вы) )?(не )?(по)?(нравлюсь|нравишься|нравимся|нравитесь)\s*[?!]*', re.I)
+_PROPOSAL = re.compile(
+    r'(?:(?P<lead>.+?)[,;:!…—.]\s*)?(?:я\s+)?'
+    r'(?:прошу (?:у (?:тебя|вас) |(?:вас|тебя) )?(?:(?:вашей|твоей) руки|руки|руку) и сердц[ае]'
+    r'|предлагаю (?:вам |тебе )?(?:свою )?руку и сердце)[.!…]*', re.I)
+
+
+def spoken_clause(source):
+    """Return (text still needing translation, protected English ending) or None."""
+    text = ' '.join(source.split())
+    match = _WHO_LIKES.fullmatch(text.lower())
+    if match:
+        subject, negative, future, verb = match.groups()
+        expected, obj = _LIKED[verb]
+        if subject and subject != expected:
+            return None
+        phrase = ("Who wouldn't like " if negative else "Who will like ") if future else (
+            "Who doesn't like " if negative else "Who likes ")
+        return '', phrase + obj + '?'
+    proposal = _PROPOSAL.fullmatch(text)
+    if proposal:
+        prefix = (proposal['lead'] or '').strip()
+        if re.search(r'\b(?:не|ни|если|что|будто|якобы|никогда|сказал[аи]?|повторил[аи]?)\b', prefix, re.I):
+            return None
+        return prefix, 'Will you marry me?'
+    return None
+
+
+def spoken_problem(source, english):
+    clause = spoken_clause(source)
+    if not clause:
+        return None
+    _, ending = clause
+    if ending == 'Will you marry me?':
+        if not re.search(r'\b(?:marry me|hand in marriage|marriage proposal|propose to you)\b', english, re.I):
+            return 'lost_marriage_proposal'
+    else:
+        if bool(_NEGATIVE.search(ending)) != bool(_NEGATIVE.search(english)):
+            return 'changed_polarity'
+        obj = ending.split()[-1].rstrip('?')
+        if not re.search(r'\blikes?\s+' + obj + r'\b', english, re.I):
+            return 'reversed_liking'
+    return None
+
+
+def performed_french(text):
+    """Protect a performed French passage transcribed phonetically in Cyrillic.
+
+    Require three different French anchors, including an address or greeting.
+    Normal Russian conversation containing an occasional loanword stays eligible.
+    """
+    words = set(re.findall(r'[а-яё]+', text.lower()))
+    greeting = words & {'мадемуазель','мадмуазель','мамзель','манмазель','месье','мадам','бонжур','бонжюр','манжур'}
+    markers = words & {'мерси','пардон','муа','боку','месье','мадемуазель','мадмуазель','манмазель',
+                       'мадам','мамзель','бонжур','бонжюр','манжур','сильвупле','оревуар'}
+    if not greeting or len(markers) < 3 or len(words) > 16:
+        return False
+    return not (words & {'я','ты','вы','мы','он','она','они','не','нет','мне','вам','вас','что','как','это','и','но','да',
+                         'говорит','сказал','сказала','перевод','означает','значит','будет','только','по','за','на','для'})
+
+
 def problem(source, english):
     """Reject definite errors before budgeting a second take or speaking it."""
+    issue = spoken_problem(source, english)
+    if issue:
+        return issue
     # A single spoken turn should never contain a separate explanatory paragraph.
     # Reject instead of splitting it and guessing which part is the dialogue.
     if re.search(r'\n\s*\n', english) and '\n' not in source:

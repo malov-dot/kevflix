@@ -1800,6 +1800,48 @@ def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow
             'seconds':checked['seconds'],'channel':channel,'line_reference':plan}
 
 
+def short_turn_probe(cue, turns, cues, label):
+    """Recover the onset recognized by the speaker detector for matching only.
+
+    The renderer still gets an independently admitted full-length reference.
+    Do not extend across another cue, another turn or a competing label.
+    """
+    a,b=cue['start'],cue['end']
+    if not label or b-a>=1 or cue.get('overlap_relaxed') or cue.get('overlap_intervals'):
+        return a,b
+    inside=[t for t in turns if t['start']<b and t['end']>a]
+    if len(inside)!=1 or inside[0]['speaker']!=label:return a,b
+    t=inside[0]
+    if min(b,t['end'])-max(a,t['start']) < .6*(b-a):return a,b
+    lo,hi=min(a,t['start']),max(b,t['end'])
+    if hi-lo>1.25 or a-lo>.25 or hi-b>.25:return a,b
+    if any(lo<t['end'] and t['start']<hi and t is not inside[0] for t in turns):return a,b
+    if any(lo<c['end'] and c['start']<hi and c['id']!=cue['id'] for c in cues):return a,b
+    return lo,hi
+
+
+def protect_song_phrases(cues, evidence):
+    """Bridge short weak singing detections between two strong ones.
+
+    Sparse detector gaps are allowed. A clear speaking voice or missing
+    evidence on a translatable line prevents bridging.
+    """
+    anchors=[i for i,c in enumerate(cues) if c.get('nonverbal')=='singing_label']
+    for left,right in zip(anchors,anchors[1:]):
+        if cues[right]['start']-cues[left]['end']>9:continue
+        block=cues[left:right+1]
+        if any(b['start']-a['end']>3.5 for a,b in zip(block,block[1:])):continue
+        candidates=[c for c in block[1:-1] if not c.get('unclear')]
+        def likely_sung(c):
+            ev=(evidence.get(c['id']) or {}).get('events') or {}
+            return (ev.get('Speech',0)<=.2 and ev.get('Music',0)>=.2 and
+                    max((v for k,v in ev.items() if 'singing' in k.lower() or k=='Choir'),default=0)>=.04)
+        if candidates and all(likely_sung(c) for c in candidates):
+            for c in candidates:
+                c.update(unclear=True,nonverbal='singing_continuation')
+                evidence[c['id']]['reason']='singing_continuation'
+
+
 def recover_short_references(cues, refused, picks, turns, line_voices, speech, origin, rate, embed):
     """Compare a short turn to already admitted clean references in this window.
 
@@ -1851,22 +1893,28 @@ def recover_short_references(cues, refused, picks, turns, line_voices, speech, o
             if delta is not None and delta>5:continue
             candidates.append((gap,donor))
         if not candidates:continue
-        probe=vector(cue['start'],cue['end'])
-        if not probe:continue
-        matches=[]
-        for gap,donor in sorted(candidates,key=lambda row:row[0])[:3]:
-            reference=vector(*donor['line_reference']['source_interval'])
-            if reference:matches.append((cosine(probe,reference),gap,donor))
-        if not matches:continue
-        matches.sort(key=lambda row:(-row[0],row[1]))
-        score,gap,donor=matches[0]
-        if score<(.72 if tied else .64):continue
+        original=(cue['start'],cue['end'])
+        # Keep an existing confident match. Retry a weak or missing probe
+        # with the clean turn boundary, within the same embedding budget.
+        for interval in dict.fromkeys((original,short_turn_probe(cue,turns,cues,raw))):
+            probe=vector(*interval)
+            if not probe:continue
+            matches=[]
+            for gap,donor in sorted(candidates,key=lambda row:row[0])[:3]:
+                reference=vector(*donor['line_reference']['source_interval'])
+                if reference:matches.append((cosine(probe,reference),gap,donor))
+            if not matches:continue
+            matches.sort(key=lambda row:(-row[0],row[1]))
+            score,gap,donor=matches[0]
+            if score>=(.72 if tied else .64):break
+        else:
+            continue
         other=donor.get('local_speaker')
         if any(score-alt<.12 and (not other or d.get('local_speaker')!=other) for alt,_,d in matches[1:]):continue
         picks[cue['id']]=dict(donor=donor,same_raw_label=not tied,gap_seconds=round(gap,3),pitch_mismatch=False,
             label_relation='same' if label and label==other else 'unknown',adjacent=gap<=2,
             borrower_local_speaker=label,donor_local_speaker=other)
-        proof[cue['id']]=dict(donor=donor['id'],similarity=round(score,3),raw_tie=tied)
+        proof[cue['id']]=dict(donor=donor['id'],similarity=round(score,3),raw_tie=tied,probe_span=list(interval))
     return proof
 
 
@@ -2545,6 +2593,7 @@ class ActorPipeline:
                 cue['unclear']=True;cue['nonverbal']='english_audio'      # English spoken in a foreign film: it stays as it is
         if policy_knobs['nonverbal_audio']:
             nonverbal_record=self._nonverbal_audio(owner,speech,rate,origin,cues,folder)
+            protect_song_phrases(cues,nonverbal_record)
         raw_source_cues=None
         if line_voice_mode:
             cues,overlap_issues=_units.annotate_overlaps(cues,turns,span_seconds=policy_knobs['span_seconds'],span_fraction=policy_knobs['span_fraction'])
@@ -2572,6 +2621,12 @@ class ActorPipeline:
                 render_start=render_start,render_end=render_end,
                 issues=issues,merged_labels={i['speaker'] for i in issues if i.get('kind')=='possible_merged_speakers'},
                 caption_edge_pause=CAPTION_EDGE_PAUSE_SECONDS,fragment_seconds=policy_knobs['fragment_seconds'])
+        # A performed foreign phrase can span several Russian ASR fragments.
+        # Preserve the actor's delivery instead of synthesizing guessed words.
+        for cue in cues:
+            if (not cue.get('unclear') and cue.get('language') in ('ru','rus')
+                    and russian.performed_french(cue.get('text',''))):
+                cue.update(unclear=True,nonverbal='performed_foreign_phrase')
         all_cues=cues
         ownership=None
         if caption_rules:

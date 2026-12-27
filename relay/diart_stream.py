@@ -462,6 +462,7 @@ class DiartStream:
         with self._lock:
             if not self._closed and not self._disabled and self._proc is None and not self._spawns:
                 self._spawn()
+            return self._alive() and not self._disabled and not self._closed
 
     def ping(self):
         """The sidecar's own report (streams held, torch memory); waits like any other call."""

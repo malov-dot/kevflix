@@ -1481,6 +1481,7 @@ class LanguageTools:
         through as (text, 'already-English'). With translation_engine 'm2m100' rows are translated one by one."""
         rows = list(rows)
         results, pending = [None] * len(rows), []
+        endings = {}
         for index, row in enumerate(rows):
             try:
                 text, language = _batch_row(row)
@@ -1493,7 +1494,20 @@ class LanguageTools:
             elif not code or code in ('und', 'unknown'):
                 results[index] = MovieContentFallback('source_language_unresolved', 'The source language has not been resolved')
             else:
-                pending.append((index, text, language, _batch_max_words(row), _batch_min_words(row)))
+                maximum, minimum = _batch_max_words(row), _batch_min_words(row)
+                clause = russian.spoken_clause(text) if code == 'ru' else None
+                if clause:
+                    text, ending = clause
+                    if not text:
+                        results[index] = (ending, 'ru-spoken-clause')
+                        continue
+                    # Translate only the free part in the existing batch. Reserve
+                    # time for the idiom, including on a shorter wording retry.
+                    endings[index] = ending
+                    cost = len(ending.split())
+                    maximum = max(2, maximum - cost) if maximum else None
+                    minimum = None
+                pending.append((index, text, language, maximum, minimum))
         if not pending:
             return results
         if self.translation_engine() == 'qwen3':
@@ -1510,6 +1524,13 @@ class LanguageTools:
                     results[index] = self.english(text, language)
                 except MovieContentFallback as error:
                     results[index] = error
+        for index, ending in endings.items():
+            if isinstance(results[index], tuple):
+                lead, basis = results[index]
+                lead = lead.strip().rstrip(' ,;:—')
+                if lead and lead[-1] not in '.?!…':
+                    lead += '.'
+                results[index] = (lead + ' ' + ending, basis + '+ru-spoken-clause')
         return results
 
 

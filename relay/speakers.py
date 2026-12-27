@@ -292,7 +292,8 @@ class SpeakerAnalyzer:
     def start_diart(self):
         """Start the Diart sidecar without waiting for it (the worker's warm-up)."""
         if self._diart_stream is not None:
-            self._diart_stream.start()
+            return self._diart_stream.start()
+        return False
 
     def close(self):
         """Release what this analyzer started outside the process (the Diart sidecar)."""
