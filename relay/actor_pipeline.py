@@ -2031,26 +2031,263 @@ def short_turn_probe(cue, turns, cues, label):
     return lo,hi
 
 
-def protect_song_phrases(cues, evidence):
-    """Bridge short weak singing detections between two strong ones.
+def _song_bed_levels(background, rate, origin, start, end):
+    """Lower quintile and median energy of the existing bed in 100 ms blocks."""
+    import numpy as np
+    step = max(1, round(rate * .1))
+    audio = background[max(0, round((start-origin)*rate)):max(0, round((end-origin)*rate))]
+    count = len(audio) // step
+    if not count:
+        return None
+    blocks = np.asarray(audio[:count*step], dtype=np.float32).reshape(count, -1)
+    power = np.mean(blocks * blocks, axis=1)
+    return tuple(round(float(db), 1) for db in 10*np.log10(1e-12 + np.percentile(power, [20, 50])))
 
-    Sparse detector gaps are allowed. A clear speaking voice or missing
-    evidence on a translatable line prevents bridging.
+
+def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0., phrase_events=None):
+    """Keep a sung phrase intact across fragmented recognition results.
+
+    The event model hears isolated vocals. Inspect the already separated bed
+    only near singing. A loud bed alone never identifies a song.
     """
-    anchors=[i for i,c in enumerate(cues) if c.get('nonverbal')=='singing_label']
-    for left,right in zip(anchors,anchors[1:]):
-        if cues[right]['start']-cues[left]['end']>9:continue
-        block=cues[left:right+1]
-        if any(b['start']-a['end']>3.5 for a,b in zip(block,block[1:])):continue
-        candidates=[c for c in block[1:-1] if not c.get('unclear')]
-        def likely_sung(c):
-            ev=(evidence.get(c['id']) or {}).get('events') or {}
-            return (ev.get('Speech',0)<=.2 and ev.get('Music',0)>=.2 and
-                    max((v for k,v in ev.items() if 'singing' in k.lower() or k=='Choir'),default=0)>=.04)
-        if candidates and all(likely_sung(c) for c in candidates):
-            for c in candidates:
-                c.update(unclear=True,nonverbal='singing_continuation')
-                evidence[c['id']]['reason']='singing_continuation'
+    from functools import lru_cache
+    from .nonverbal import SING_LABELS, SING_LABEL_MIN, _events_dict
+
+    anchors = [i for i, c in enumerate(cues)
+               if c.get('nonverbal') in ('singing_label', 'singing_held_note', 'chant_monotone')]
+    if not anchors:
+        return
+
+    def record(i):
+        return evidence.get(cues[i]['id']) or {}
+
+    def features(i):
+        return record(i).get('features') or {}
+
+    @lru_cache(maxsize=None)
+    def labels(i):
+        ev, _ = _events_dict(record(i).get('events'))
+        return ev.get('Speech'), max(ev.get(k, 0.) for k in SING_LABELS), ev.get('Music', 0.)
+
+    def eligible(i):
+        speech, song, _ = labels(i)
+        return (not cues[i].get('unclear') and speech is not None and speech < .65
+                and not (song >= SING_LABEL_MIN and speech >= .46))  # foreground speech over choir
+
+    def backed(i):
+        if background is None:
+            return False
+        row, c = record(i), cues[i]
+        if 'song_bed_db' not in row:
+            row['song_bed_db'] = _song_bed_levels(background, rate, origin, c['start'], c['end'])
+        levels = row['song_bed_db']
+        voice = features(i).get('rms_active_db')
+        return (levels is not None and voice is not None and levels[0] >= voice - 26
+                and levels[1] >= voice - 20)
+
+    def melodic(i):
+        # Most syllables have a steady portion. Require individual acoustic
+        # support even between two confident singers, especially for speech.
+        f = features(i)
+        s, v, _ = labels(i)
+        share = f.get('tone_share') or 0.
+        run = f.get('tone_run_s') or 0.
+        if s >= .45:
+            return ((share >= .6 and run >= .2) or
+                    (share >= .45 and run >= .3 and (f.get('longest_held_note_s') or 0) >= .16
+                     and (f.get('voiced_fraction') or 0) >= .55))
+        if s >= .35 and cues[i]['end'] - cues[i]['start'] > .35 and run < .2:
+            return False
+        return (v >= .05 or (share >= .5 and run >= .2)
+                or (v >= .02 and cues[i]['end'] - cues[i]['start'] <= .35))
+
+    def keep(indices, rule):
+        for i in indices:
+            cues[i].update(unclear=True, nonverbal='singing_continuation')
+            record(i).update(reason='singing_continuation', song_rule=rule)
+
+    def bridge(left, right, limit):
+        if (cues[right]['start'] - cues[left]['end'] > limit
+                or any(cues[i+1]['start'] - cues[i]['end'] > 3.5 for i in range(left, right))):
+            return None
+        return [i for i in range(left+1, right) if not cues[i].get('unclear')]
+
+    # Retain the original label-to-label bridge even when a held note
+    # or a chant splits the sequence into smaller pairs below.
+    strong = [i for i in anchors if cues[i].get('nonverbal') == 'singing_label']
+    for left, right in zip(strong, strong[1:]):
+        middle = bridge(left, right, 9)
+        if middle and all((s is None or s <= .2) and m >= .2 and v >= .04
+                          for s, v, m in map(labels, middle)):
+            keep(middle, 'music_labels')
+
+    def supported(i):
+        s, v, m = labels(i)
+        # Some music is still audible in the vocal channel, particularly
+        # where the accompaniment drops out or the separation is imperfect.
+        return ((s < .45 and v >= .08) or (s <= .25 and m >= .1 and v >= .02)
+                or (s < .45 and v >= .05 and cues[i]['end'] - cues[i]['start'] <= .35)
+                or backed(i))
+
+    # A long verse can have no confident per-cue labels for several
+    # seconds. Recheck only the uncertain interior, WITHOUT its anchors,
+    # so the surrounding singers cannot drown out a spoken interruption.
+    # Reuse the resident event model in one bounded batch. No new audio.
+    probes = []
+    if phrase_events is not None:
+        for left, right in zip(strong, strong[1:]):
+            middle = bridge(left, right, 20)
+            if (not middle or len(middle) < 2 or len(middle) != right-left-1
+                    or not all(eligible(i) for i in middle)):
+                continue
+            if (cues[right]['start'] - cues[left]['end'] <= 12
+                    and all(melodic(i) and supported(i) for i in middle)):
+                continue
+            groups = []
+            for i in middle:
+                if (not groups or cues[i]['start'] - cues[i-1]['end'] > 1.5
+                        or cues[i]['end'] - cues[groups[-1][0]]['start'] > 9):
+                    groups.append([])
+                groups[-1].append(i)
+            for group in groups:
+                if len(group) < 2 or not any(labels(i)[1] >= .05 for i in group):
+                    continue
+                if all(melodic(i) or (labels(i)[1] >= .02 and (features(i).get('tone_run_s') or 0) >= .2
+                                      and backed(i)) for i in group):
+                    probes.append(group)
+        probes = probes[:4]
+        if probes:
+            spans = [[cues[g[0]]['start']-origin, cues[g[-1]]['end']-origin] for g in probes]
+            for group, events in zip(probes, phrase_events(spans)):
+                ev, _ = _events_dict(events)
+                song = max(ev.get(k, 0.) for k in SING_LABELS)
+                if song >= .2 and song > ev.get('Speech', 1.):
+                    keep(group, 'phrase_classifier')
+
+    # Never use a newly protected fragment to establish another song.
+    paired = set()
+    for left, right in zip(anchors, anchors[1:]):
+        if not any(cues[j].get('nonverbal') == 'singing_label' for j in (left, right)):
+            continue
+        # Longer spans require positive phrase classification throughout.
+        limit = 20 if any(record(j).get('song_rule') == 'phrase_classifier'
+                          for j in range(left+1, right)) else 12
+        middle = bridge(left, right, limit)
+        if limit > 12 and middle:
+            continue
+        if middle is None or not all(eligible(i) for i in middle):
+            continue
+        # A chorus in unison can lose its pitch track entirely. Accept
+        # only a short response tightly surrounded by low-speech singers.
+        if (len(middle) == 1 and right == left + 2 and cues[right]['start'] - cues[left]['end'] <= 2.5
+                and all(labels(i)[0] is not None and labels(i)[0] < .12 and labels(i)[1] >= .2
+                        for i in (left, right))
+                and labels(left+1)[0] <= .2 and features(left+1).get('voiced_fraction') is not None
+                and features(left+1)['voiced_fraction'] < .1):
+            keep(middle, 'chorus_response')
+            paired.update((left, right))
+            continue
+        if not all(melodic(i) and supported(i) for i in middle):
+            continue
+        if middle:
+            if not any(labels(i)[0] < .45 and (labels(i)[1] >= .05 or
+                       (labels(i)[1] >= .02 and (features(i).get('tone_share') or 0) >= .7))
+                       for i in middle):
+                continue
+            keep(middle, 'verse')
+        paired.update((left, right))
+
+    def pickup(j):
+        return (j >= 0 and eligible(j) and cues[j+1]['start'] - cues[j]['end'] <= 1
+                and cues[j]['end'] - cues[j]['start'] <= .8
+                and (features(j).get('tone_share') or 0) >= .8 and backed(j))
+
+    for anchor in sorted(paired):
+        # A cappella pickup or response: allow one brief low-speech stub
+        # only when the outer syllable itself has a near-threshold label.
+        for step in (-1, 1):
+            edge = []
+            for offset in (1, 2):
+                i = anchor + step * offset
+                if not 0 <= i < len(cues) or not eligible(i):
+                    break
+                left = min(i, i - step)
+                if (cues[left+1]['start'] - cues[left]['end'] > 1 or labels(i)[0] > .25
+                        or cues[i]['end'] - cues[i]['start'] > 1.25):
+                    break
+                edge.append(i)
+                if labels(i)[1] >= .10 or (labels(i)[1] >= .05 and labels(i)[2] >= .2):
+                    keep(edge, 'short_response')
+                    break
+                if labels(i)[0] > .10:
+                    break
+
+        # A reprise can begin as a run of short, strongly voiced syllables
+        # before the first confident singing label. Stop at a speech break.
+        lead = []
+        for i in range(anchor-1, max(-1, anchor-6), -1):
+            c = cues[i]
+            if (cues[i+1]['start'] - c['end'] > 1.5 or cues[anchor]['start'] - c['start'] > 8
+                    or not eligible(i) or not backed(i)):
+                break
+            s, v, _ = labels(i)
+            if v >= .10 and s <= .25 and (features(i).get('tone_run_s') or 0) >= 1.:
+                keep([i, *lead], 'sustained_note')
+                # A short pickup immediately before a sustained sung note.
+                j = i - 1
+                if pickup(j):
+                    keep([j], 'pickup')
+                break
+            if c['end'] - c['start'] > 2 or (features(i).get('voiced_fraction') or 0) < .45:
+                break
+            if not melodic(i) or (features(i).get('tone_share') or 0) < .4:
+                break
+            lead.append(i)
+        # Two brief pitched syllables leading directly into a sustained note.
+        if (len(lead) == 1 and (features(anchor).get('tone_run_s') or 0) >= 1.
+                and (features(lead[0]).get('tone_share') or 0) >= .65
+                and cues[lead[0]]['end'] - cues[lead[0]]['start'] <= 1.):
+            j = lead[0] - 1
+            if pickup(j):
+                keep([j, *lead], 'pickup')
+        if (len(lead) >= 3 and sum(labels(i)[1] >= .02 and labels(i)[0] < .45 and
+                                    (features(i).get('tone_share') or 0) >= .6 for i in lead) >= 2):
+            keep(lead, 'voiced_lead')
+
+    # Recognize a clipped tail from either side of an overlapping window.
+    # Use only local pre-roll, since seeks and parallel preparation mean
+    # the previous window may not have run. Never propagate inferred labels.
+    if background is None or not paired:
+        return
+    for anchor in anchors:
+        i = anchor + 1
+        if i >= len(cues) or not eligible(i) or cues[i]['start'] - cues[anchor]['end'] > .8:
+            continue
+        c, f = cues[i], features(i)
+        run = f.get('tone_run_s') or 0.
+        if run < .25:
+            continue
+        clear_bed = all([backed(i), backed(anchor)])
+        levels = [record(k).get('song_bed_db') for k in (i, anchor)]
+        if not all(levels) or abs(levels[0][1] - levels[1][1]) > 6:
+            continue
+        a, b = features(anchor).get('f0_median_hz'), f.get('f0_median_hz')
+        if not a or not b:
+            continue
+        distance = abs(12 * math.log2(b/a))
+        trailing = (anchor in paired and c['end'] >= origin + len(background)/rate - .1
+                    and c['end'] - c['start'] <= 4 and distance <= 1.5)
+        leading = (cues[anchor]['start'] <= origin + .1 and labels(anchor)[1] >= .25
+                   and c['end'] - c['start'] <= 2 and distance <= 6
+                   and labels(i)[0] < .5 and labels(i)[1] >= .03 and run >= .35)
+        # Fading accompaniment at the close of a long verse. Require
+        # three consecutive labels and a continuing, pitch-matched voice.
+        fading = (i == len(cues)-1 and anchor >= 2 and all(j in strong for j in range(anchor-2, anchor+1))
+                  and all(j in paired for j in range(anchor-2, anchor+1))
+                  and labels(i)[0] < .4 and labels(i)[1] >= .02 and distance <= 1.5
+                  and min(level[1] for level in levels) >= -60 and c['end'] - c['start'] <= 4)
+        if fading or (clear_bed and (trailing or leading)):
+            keep([i], 'verse_tail')
 
 
 def recover_short_references(cues, refused, picks, turns, line_voices, speech, origin, rate, embed):
@@ -2431,7 +2668,7 @@ class ActorPipeline:
                     if min(float(item['end']),float(segment['end'])+.1)>max(float(item['start']),float(segment['start'])-.1)]
         return apply_second_readings(segments,picks,redecode)
 
-    def _nonverbal_audio(self,owner,speech,rate,origin,cues,folder):
+    def _nonverbal_audio(self,owner,speech,rate,origin,cues,folder,*,background=None):
         """Marks cues whose ORIGINAL audio is not speech to dub: singing or chant, coughs, sneezes, sighs, screams without
         words, silence the recognizer invented text over, and audio that is English in a foreign film. Evidence: the
         language of the audio (cue['language']), pitch and level measured on the separated vocals, and AudioSet labels from
@@ -2456,6 +2693,13 @@ class ActorPipeline:
             if reason:
                 cue['unclear']=True;cue['nonverbal']=reason;record['reason']=reason
             decided[cue['id']]=record
+        def phrase_events(intervals):
+            try:
+                return self._language_client(owner).audio_events(wav, intervals)
+            except (MovieConfigurationError, MovieContentFallback):
+                return []
+        protect_song_phrases(cues, decided, rate=rate, origin=origin, background=background,
+                             phrase_events=phrase_events)
         return decided
 
     def _english(self,owner,text,language):
@@ -2826,8 +3070,8 @@ class ActorPipeline:
             if cue['language_from_audio'] and cue['language']=='en' and window_language!='en' and not cue.get('unclear'):
                 cue['unclear']=True;cue['nonverbal']='english_audio'      # English spoken in a foreign film: it stays as it is
         if policy_knobs['nonverbal_audio']:
-            nonverbal_record=self._nonverbal_audio(owner,speech,rate,origin,cues,folder)
-            protect_song_phrases(cues,nonverbal_record)
+            nonverbal_record=self._nonverbal_audio(owner,speech,rate,origin,cues,folder,
+                background=fp_arrays['background'] if first_pass is not None else None)
             edits = russian_corrections.classify(review_doc, cues, nonverbal_record)
         raw_source_cues=None
         if line_voice_mode:
