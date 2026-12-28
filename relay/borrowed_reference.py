@@ -124,13 +124,57 @@ def choose_reference_donors(cues, refused_ids, usable, speech_regions, *, max_ga
     return picks
 
 
-def stabilize_scene(cues, voices, picks, turns, reviewed_ids, measure_pitch, similarity, refused):
+def check_reply_donors(cues, picks, turns, refused, reviewed, evidence, similarity, usable):
+    """Recheck an isolated reply against the audio that will actually condition it.
+
+    A clean-probe match already carries acoustic proof. For label-only or
+    pitch-based picks, try up to three strict candidates before retaining
+    the original. Never use a reply being checked as another reply's donor.
+    """
+    decisions = {}
+    for cue in cues:
+        cid = cue['id']
+        if not cue.get('isolated_reply') or cid in reviewed or cid not in refused:
+            continue
+        first = picks.get(cid)
+        if first and evidence.get(cid, {}).get('donor') == first['donor']['id']:
+            decisions[cid] = dict(result='verified-probe', donor=first['donor']['id'])
+            continue
+        checked = {}
+        picks.pop(cid, None)
+        def eligible(d):
+            return (d['id'] not in checked and d['id'] not in refused and d['id'] not in picks
+                    and not d.get('isolated_reply') and not d.get('unclear') and not d.get('overlap_relaxed')
+                    and d.get('line_reference') and usable(d))
+        for i in range(3):
+            if i == 0 and first and eligible(first['donor']):
+                candidate = first
+            else:
+                candidate = choose_reference_donors(cues, {cid}, eligible, turns,
+                                                     strict=True, max_gap=12.).get(cid)
+            if not candidate:
+                break
+            donor = candidate['donor']
+            score = similarity(cue, donor)
+            checked[donor['id']] = round(float(score), 4) if score is not None and math.isfinite(score) else None
+            if score is not None and .64 <= score <= 1.00001:
+                picks[cid] = candidate
+                break
+        decisions[cid] = dict(result='matched' if cid in picks else 'original', similarities=checked,
+                              donor=picks[cid]['donor']['id'] if cid in picks else None)
+    return decisions
+
+
+def stabilize_scene(cues, voices, picks, turns, reviewed_ids, measure_pitch, similarity, refused, diagnostics=None):
     """Keep short replies on one clean, admitted voice within a scene.
 
     Local speaker IDs are recycled across windows. Never retain one across
     calls or follow a borrowed voice to another donor.
     """
     groups = {}
+    def count(reason):
+        if diagnostics is not None:
+            diagnostics[reason] = diagnostics.get(reason, 0)+1
     lending = {p['donor']['id'] for p in picks.values()}
     for cue in cues:
         cid = cue['id']
@@ -144,6 +188,7 @@ def stabilize_scene(cues, voices, picks, turns, reviewed_ids, measure_pitch, sim
                 or any(cue.get(k) for k in ('unclear', 'overlapped', 'turn_overlap', 'overlap_relaxed',
                                              'overlap_intervals', 'singing', 'nonverbal'))
                 or cue.get('speaker') != 'line-' + cid):
+            count('unbound_or_excluded')
             continue
         if cid in refused:
             if refused[cid] != 'reference_too_short' or cue['end']-cue['start'] < .5:
@@ -163,29 +208,37 @@ def stabilize_scene(cues, voices, picks, turns, reviewed_ids, measure_pitch, sim
     for (_, label, _), group in groups.items():
         if len(group) < 2:
             continue
-        length, donor = max(group, key=lambda pair: min(pair[0], 5.))
-        if length < 1.6:
-            continue
-        hz = measure_pitch(donor)
-        if not hz:
-            continue
-        for seconds, cue in group:
+        # Longest first so that a line can never lend a borrowed reference.
+        ranked = sorted(group, key=lambda pair: -pair[0])
+        for seconds, cue in ranked:
             key = cue['id']
-            if cue is donor or key in lending or seconds >= min(2.5, length):
+            if key in lending or seconds >= 2.5:
                 continue
-            gap = max(0., donor['start']-cue['end'], cue['start']-donor['end'])
-            if gap > 12:
-                continue
-            pitch = measure_pitch(cue)
-            if not pitch or abs(12*math.log2(pitch/hz)) > 3:
-                continue
-            score = similarity(cue, donor)
-            if score is None or not .64 <= score <= 1.00001:
+            options = []
+            for length, other in ranked:
+                if (length < 1.6 or length <= seconds or other['id'] in picks
+                        or other.get('isolated_reply') or (cue.get('film_speaker') and other.get('film_speaker')
+                            and cue['film_speaker'] != other['film_speaker'])):
+                    continue
+                gap = max(0., other['start']-cue['end'], cue['start']-other['end'])
+                if gap <= 12:
+                    options.append((gap,other))
+            for gap,donor in sorted(options,key=lambda p:(p[1]['id'] not in lending,p[0]))[:3]:
+                pitch,hz = measure_pitch(cue),measure_pitch(donor)
+                if not pitch or not hz or abs(12*math.log2(pitch/hz)) > 3:
+                    count('pitch')
+                    continue
+                score = similarity(cue, donor)
+                if score is not None and .64 <= score <= 1.00001:
+                    break
+                count('embedding')
+            else:
                 continue
             picks[key] = dict(donor=donor, same_raw_label=True, gap_seconds=round(gap, 3),
                               pitch_mismatch=False, label_relation='scene', adjacent=gap <= 2,
                               borrower_local_speaker=label, donor_local_speaker=label)
             matched[key] = dict(donor=donor['id'], source_hz=pitch, donor_hz=hz, cosine=round(score,4))
+            lending.add(donor['id'])
     return matched
 
 

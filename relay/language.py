@@ -1052,6 +1052,7 @@ class LanguageTools:
         self.ct2_loaded_runtime = None
         self.asr = self.first_listener = None
         self.loading = threading.RLock()
+        self._listener_loading = threading.Lock()
         self.asr_parked = False
         self.share_vram = shared_preparation(config) and self.device == 'cuda'
         self.translator = None
@@ -1139,10 +1140,14 @@ class LanguageTools:
     def _first_listener(self):
         """The small recognizer (settings asr_cpu_check_model) that listens to finished English lines (actor_pipeline.readback_of).
         Always on the processor: on the card the large one takes turns with the translator there, a swap of seconds per line."""
+        # A constructed listener stays resident. Never queue CPU readbacks behind
+        # the unrelated GPU model's load or its translator parking lock.
+        if self.first_listener is not None:
+            return self.first_listener
         path = str((getattr(self.config, 'data', self.config)).get('asr_cpu_check_model') or '').strip()
         if not path or not Path(path).is_dir():
             return None
-        with self.loading:
+        with self._listener_loading:
             if self.first_listener is None:
                 from faster_whisper import WhisperModel
                 self.first_listener = WhisperModel(path, device='cpu', compute_type=ct2_compute_type('cpu'), cpu_threads=4,
@@ -1176,7 +1181,7 @@ class LanguageTools:
                                                         condition_on_previous_text=False)
         return ([{'start': float(x.start), 'end': float(x.end), 'text': x.text.strip(), 'log_probability': float(x.avg_logprob),
                   'no_speech_probability': float(x.no_speech_prob), 'words': []} for x in segments if x.text.strip()],
-                {'language': 'en', 'probability': 1.0})
+                {'language': 'en', 'probability': 1.0, 'readback_beam_size': 5})
 
     def _language_first(self, samples, sure=.9):
         """The language of a long stretch when the small recognizer is sure of it, else None. No card and no swap: the large

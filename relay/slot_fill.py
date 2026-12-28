@@ -135,7 +135,7 @@ def fingerprint(beta):
 
 def count_words(text):
     """Words of an English line, counted like actor_pipeline.concise_budget does."""
-    return len(re.findall(r"[\w']+", str(text or '')))
+    return len(re.findall(r"\w+(?:['’]\w+)*", str(text or '')))
 
 
 def _round(value):

@@ -340,6 +340,43 @@ def another_voice(previous, following):
     return abs(12 * math.log2(float(f1) / float(f2))) > VOICE_CHANGE_SEMITONES
 
 
+def _isolated_reply(previous, following, turns):
+    """A short answer can have its own onset even if both turns share a label.
+
+    Require a pause in both the words and the raw speech. A gap in word
+    alignment alone is common inside a sentence. This is timing evidence,
+    not a claim that the speaker has been identified.
+    """
+    a, b = _span(previous)
+    c, d = _span(following)
+    if (c - b <= SENTENCE_BREATH_SECONDS + 1e-9 or b - a < 1.0 or not .4 <= d - c <= 1.25
+            or not non_english_source(previous.get('language'))
+            or not non_english_source(following.get('language'))
+            or not previous.get('words') or not following.get('words')
+            or any(cue.get('caption_index') is not None or cue.get('caption_fallback')
+                   or cue.get('nonverbal') or cue.get('overlap_intervals') or cue.get('split_parent')
+                   for cue in (previous, following))):
+        return False
+    left = max(float(w['end']) for w in previous['words'])
+    right = min(float(w['start']) for w in following['words'])
+    if right - left <= SENTENCE_BREATH_SECONDS + 1e-9:
+        return False
+    # An open phrase may end with a number or a capitalized name.
+    # Without pitch evidence, keep a lowercase continuation together.
+    pitch = _pitch_apart(previous, following)
+    lowercase = _opens_lowercase(following['text'])
+    if pitch is None and lowercase:
+        return False
+    if pitch is not None and pitch <= SAME_VOICE_SEMITONES and (lowercase or not _sentence_final(previous['text'])):
+        return False
+    regions = sorted((x, y) for x, y in map(_span, turns) if y > a and x < d)
+    if len(regions) != 2:
+        return False
+    (_, stop), (onset, end) = regions
+    return (onset - stop >= .5 and abs(stop - left) <= .25 and abs(onset - right) <= .25
+            and abs(end - d) <= .25 and _intersect(c, d, onset, end) >= .5 * (d - c))
+
+
 def group_units(cues, captions, turns, *, origin, end, render_start, render_end, issues=(), merged_labels=(),
                 caption_edge_pause=.25, fragment_seconds=0.0, fragment_gap=1.0, fragment_unit_seconds=6.0):
     """Return replacement cues and remapped issues before ownership is assigned.
@@ -453,7 +490,7 @@ is NOT sentence-final, i.e. when one sentence is demonstrably still open, and ne
         joined_stub = bridged = one_voice = False
         while indices[-1] + 1 < len(raw):
             previous, following = raw[indices[-1]], raw[indices[-1] + 1]
-            if stop_join(previous, following) or another_voice(previous, following):
+            if previous.get('isolated_reply') or stop_join(previous, following) or another_voice(previous, following):
                 break
             stub = fragment_seconds > 0 and min(_span(previous)[1] - _span(previous)[0],
                                                 _span(following)[1] - _span(following)[0]) < fragment_seconds
@@ -495,6 +532,9 @@ is NOT sentence-final, i.e. when one sentence is demonstrably still open, and ne
                 if not continued or _safe(candidate, turns, merged_labels, origin, end, render_start, render_end, one_voice=True) is None:
                     break
                 one_voice = True
+            if stub and _isolated_reply(previous, following, turns):
+                following['isolated_reply'] = True
+                break
             indices.append(indices[-1] + 1)
             joined_stub = joined_stub or stub
             bridged = bridged or bridge

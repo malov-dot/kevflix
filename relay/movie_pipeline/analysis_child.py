@@ -857,47 +857,9 @@ def serve(stdin, stdout):
             out.send({'id': 0, 'result': worker.ready(started)})
             ready_sent = True
             requests, cancelled = queue.Queue(), set()
-            beside = ThreadPoolExecutor(6, 'analysis-child-beside')
-            in_order = ThreadPoolExecutor(1, 'analysis-child-window')
-
-            def window_op(rid, op, message, deadline):
-                if rid in cancelled:
-                    out.send(_cancelled_reply(rid))
-                else:
-                    _answer(worker, out, guard, rid, op, message, deadline)
-                cancelled.discard(rid)
             threading.Thread(target=_reader, args=(stdin, requests, cancelled), name='analysis-child-reader',
                              daemon=True).start()
-            while True:
-                item = requests.get()
-                if item is None:
-                    return EXIT_OK
-                kind, message = item
-                if kind == 'violation':
-                    sys.stderr.write('analysis worker protocol violation: %s\n' % message)
-                    return EXIT_REFUSED
-                rid, op = message.get('id'), message.get('op')
-                if not isinstance(rid, int) or rid <= 0:
-                    sys.stderr.write('analysis worker request without a valid id\n')
-                    return EXIT_REFUSED
-                if rid in cancelled:
-                    cancelled.discard(rid)
-                    out.send(_cancelled_reply(rid))
-                    continue
-                deadline = message.get('deadline_s')
-                deadline = float(deadline) if isinstance(deadline, (int, float)) and deadline > 0 else 900.0
-                finished = op == 'speech' and (message.get('args') or {}).get('finished_line') is True
-                if worker.device == 'cpu' or finished:
-                    # The lines being voiced are translated and listened to while the next window is analysed, one step after
-                    # the other. The caller's own time limit covers the lines (analysis_timeout), the guard's deadline the window.
-                    # On the card only the listening runs beside: its small recognizer is on the processor.
-                    if finished or op == 'english_batch':
-                        beside.submit(_answer, worker, out, None, rid, op, message, deadline)
-                    else:
-                        in_order.submit(window_op, rid, op, message, deadline)
-                    continue
-                _answer(worker, out, guard, rid, op, message, deadline)
-                cancelled.discard(rid)
+            return _dispatch(worker, out, guard, requests, cancelled)
     except (demucs_bed.ResourceAbort, MemoryError) as error:  # admission: lease cancel, Sem present, RAM bound
         text = '%s: %s' % (type(error).__name__, error)
         sys.stderr.write('analysis worker yielded: %s\n' % text)
@@ -909,6 +871,91 @@ def serve(stdin, stdout):
             out.send({'id': 0, 'failure': {'kind': 'fatal', 'code': 'analysis_guard_failure',
                                            'detail': str(error)[:4000]}})
         return EXIT_REFUSED
+
+
+def _dispatch(worker, out, guard, requests, cancelled):
+    """Keep dispatch available to the CPU listener while one guarded window operation runs."""
+    stopping = threading.Event()
+    failures = queue.SimpleQueue()
+
+    def fail(error):
+        # The reader may already have queued EOF. Retain the error separately
+        # until both executors finish, and wake dispatch if it is still waiting.
+        failures.put(error)
+        stopping.set()
+        requests.put(None)
+
+    initializer = None
+    if worker.device == 'cuda':
+        torch = worker.torch
+        device, grad_enabled = torch.cuda.current_device(), torch.is_grad_enabled()
+
+        def initializer():
+            # Both settings are thread-local. Use the model loader's context
+            # for all windows without changing how inference itself is run.
+            try:
+                torch.cuda.set_device(device)
+                torch.set_grad_enabled(grad_enabled)
+            except BaseException as error:
+                fail(error)
+
+    def run(rid, op, message, deadline, active_guard):
+        try:
+            if stopping.is_set():
+                return
+            if rid in cancelled:
+                out.send(_cancelled_reply(rid))
+            else:
+                _answer(worker, out, active_guard, rid, op, message, deadline)
+        except BaseException as error:
+            # _answer reports model faults itself. Surface a broken pipe or guard
+            # failure on the serving thread instead of losing it in a Future.
+            fail(error)
+        finally:
+            cancelled.discard(rid)
+
+    beside = ThreadPoolExecutor(6, 'analysis-child-beside')
+    in_order = ThreadPoolExecutor(1, 'analysis-child-window', initializer=initializer)
+    try:
+        while True:
+            item = requests.get()
+            if item is None:
+                break
+            kind, message = item
+            if kind == 'violation':
+                sys.stderr.write('analysis worker protocol violation: %s\n' % message)
+                return EXIT_REFUSED
+            rid, op = message.get('id'), message.get('op')
+            if not isinstance(rid, int) or rid <= 0:
+                sys.stderr.write('analysis worker request without a valid id\n')
+                return EXIT_REFUSED
+            if rid in cancelled:
+                cancelled.discard(rid)
+                out.send(_cancelled_reply(rid))
+                continue
+            deadline = message.get('deadline_s')
+            deadline = float(deadline) if isinstance(deadline, (int, float)) and deadline > 0 else 900.0
+            args = message.get('args')
+            finished = (op == 'speech' and 'args_file' not in message and isinstance(args, dict)
+                        and args.get('finished_line') is True)
+            # Only a resident CPU listener guarantees that an English readback
+            # cannot fall through to GPU ASR. Cold loads run in order too.
+            if worker.device == 'cpu':
+                parallel = finished or op == 'english_batch'
+            else:
+                parallel = (finished and args.get('language') == 'en' and args.get('task', 'transcribe') == 'transcribe'
+                            and worker.language.first_listener is not None)
+            pool = beside if parallel else in_order
+            pool.submit(run, rid, op, message, deadline, None if parallel else guard)
+    finally:
+        # End both pools before leaving the lease guard. After EOF queued work
+        # has no consumer, but running work still owns the worker and its files.
+        stopping.set()
+        in_order.shutdown(wait=True, cancel_futures=True)
+        beside.shutdown(wait=True, cancel_futures=True)
+    if not failures.empty():
+        raise failures.get()
+    return EXIT_OK
 
 
 def _cancelled_reply(rid):

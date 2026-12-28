@@ -18,6 +18,47 @@ class AutomaticDialogue(unittest.TestCase):
         self.voices={c['speaker']:dict(line_reference=c['line_reference']) for c in self.cues}
         self.turns=[dict(start=0, end=9, speaker='A')]
 
+    def reply(self, similarity, evidence=None):
+        a,b,c=self.cues
+        b.update(isolated_reply=True)
+        b.pop('line_reference')
+        picks={'b':dict(donor=a)}
+        result=br.check_reply_donors(self.cues,picks,self.turns,{'b':'reference_too_short'},set(),
+                                    evidence or {},similarity,lambda d:True)
+        return picks,result['b']
+
+    def test_preserve_existing_clean_probe(self):
+        picks,result=self.reply(Mock(side_effect=AssertionError),{'b':dict(donor='a',similarity=.72)})
+        self.assertEqual(result['result'],'verified-probe')
+        self.assertEqual(picks['b']['donor']['id'],'a')
+
+    def test_pace_uses_the_same_word_count_for_spoken_contractions(self):
+        self.assertEqual(ap.english_word_count("I don’t think he’s home."),5)
+        self.assertEqual(ap.english_word_count("I don't think he's home."),5)
+        self.assertIsNotNone(ap.overlong_translation("I don't think he's home.",1.6))
+        self.assertIsNone(ap.overlong_translation("I don't think he's home.",1.7))
+
+    def test_next_strict_donor_on_conflict(self):
+        picks,result=self.reply(Mock(side_effect=[.018,.78]))
+        self.assertEqual(result['result'],'matched')
+        self.assertEqual(picks['b']['donor']['id'],'c')
+
+    def test_unmatched_reply_keeps_original(self):
+        picks,result=self.reply(Mock(side_effect=[.018,None]))
+        self.assertEqual(result['result'],'original')
+        self.assertNotIn('b',picks)
+
+    def test_scene_uses_next_nearest_voice_without_chaining(self):
+        self.cues[2].update(end=9.,line_reference=dict(source_interval=[7.,9.],cue_id='c'))
+        picks={}
+        matched=br.stabilize_scene(self.cues,self.voices,picks,self.turns,[],lambda c:190.,
+            lambda c,d: .81 if c['id']=='b' and d['id']=='a' else .2,{})
+        self.assertEqual(matched['b']['donor'],'a')
+        self.cues[1]['film_speaker']='first'
+        self.cues[0]['film_speaker']='second'
+        self.assertFalse(br.stabilize_scene(self.cues,self.voices,{},self.turns,[],lambda c:190.,
+            lambda c,d:.81 if c['id']=='b' and d['id']=='a' else .2,{}))
+
     def match(self, pitches=None, reviewed=(), existing=None, score=.72, refused=None):
         picks={} if existing is None else existing
         matched=br.stabilize_scene(self.cues,self.voices,picks,self.turns,reviewed,

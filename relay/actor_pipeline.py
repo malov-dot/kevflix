@@ -48,7 +48,7 @@ from .movie_faults import MovieConfigurationError,MovieContentFallback
 from .timing import schedule_lines
 from .resource_budget import ResourceYield
 from .actor_reference import make_reference,make_pure_reference,validate_reference_file,validate_reference_audio
-from .borrowed_reference import choose_reference_donors as choose_pure_reference_donors, stabilize_scene
+from .borrowed_reference import choose_reference_donors as choose_pure_reference_donors, stabilize_scene, check_reply_donors
 from .dialogue_ledger import (DialogueLedger,ProtectionLedger,add_utterance,merge_spans,
                               persisted_protection_issues,protection_rows,protection_scope,take_span)
 from .verified_speech import critical_readback_changes
@@ -527,7 +527,7 @@ def overlong_translation(english, seconds):
     """(fewest, most) words to ask for when a complete translation cannot be said in the line's own time, else None. The first
     request never carries a limit: told to be quick, the translator cut far below it and answered questions instead of asking them."""
     words=english_word_count(english)
-    if seconds<=0 or words<=max(3, round(seconds*3.3)):return None
+    if seconds<=0 or words<=max(3, seconds*3.1):return None
     most=spoken_word_target(seconds)
     return (max(2,round(most*.8)),most) if most<words else None
 
@@ -585,7 +585,7 @@ TIMED_OVERSHOOT_WORDS=2         # an answer more than this many words over the r
 
 
 def english_word_count(text):
-    return len(re.findall(r"[\w']+",str(text or '')))
+    return _slot.count_words(text)
 
 
 def predicted_take_seconds(words):
@@ -621,7 +621,7 @@ def timed_adoptable(plain,timed,high):
 def concise_budget(english,window):
     """Words an English line may use to fit `window` seconds (about 2.6 words/s natural pace plus the tempo fit), or None when the
     line already fits that budget or the slot is unusable."""
-    count=len(re.findall(r"[\w']+",str(english)))
+    count=english_word_count(english)
     budget=int(window*CONCISE_WORDS_PER_SECOND)
     return budget if window>0 and 1<=budget<count else None
 
@@ -736,12 +736,13 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
                 if clear_but_word_limited(attempts[-1][0],shorter):break
     def clear_but_word_limited(entry,text):
         # A second seed cannot get this many words below the rate limit even
-        # using the entire window. Only skip it for an exact, unsped readback.
+        # using the entire window. Only skip it for an exact readback at
+        # a tempo that already meets our preferred limit.
         if not shorten_first or not text:return False
         words=english_word_count(text)
         return (words>=5 and words>3.1*window and
                 entry.get('tail_ok') is True and not entry['overrun'] and
-                not entry['critical'] and entry['error']==0 and entry['factor']<=1.)
+                not entry['critical'] and entry['error']==0 and entry['factor']<=PREFERRED_FIT_FACTOR)
     initial=attempts[0][0]
     tried_shorter=shorten_first and concise is not None and (initial['fast'] or initial['overrun'])
     if tried_shorter:try_shorter()
@@ -1602,6 +1603,44 @@ def schedule_with_silence_slack(schedule,*,report,all_cues,analysis_origin,analy
     def bounded(cues,durations,*,origin,end,protected):
         placements,issues=schedule(cues,durations,origin=origin,end=end,protected=protected)
         canonical_ids={item.get('cue',item.get('id')) for item in canonical}
+        scheduled_ids={c['id'] for c in cues}
+        unscheduled=[c for c in all_cues if c.get('id') not in scheduled_ids]
+
+        def covers_original(row,prev):
+            # Unclear or refused speech may not yet have a protection wall.
+            return row['start']<prev['start'] and any(
+                c['start']<prev['start'] and c['end']>row['start'] for c in unscheduled)
+
+        def retry_exchange(last,allowed):
+            # The original backward pass knows about walls and late starts, but
+            # not the measured tail deadline. Give it that deadline on the
+            # shortest possible run of movable takes. Commit the run atomically.
+            for first in range(last-1,-1,-1):
+                prior=cues[first]
+                if (prior['id'] in canonical_ids or prior.get('language')!=cues[last].get('language')
+                        or prior.get('unclear') or placements[first].get('timing_overrun')
+                        or 'exchange_tail_seconds' in placements[first]['timing_slack']):
+                    break
+                floor=origin if not first else max(origin,placements[first-1]['end']+PROTECTION_SCHEDULE_GAP_SECONDS)
+                try:
+                    rows,problems=schedule(cues[first:last+1],durations[first:last+1],origin=floor,
+                        end=min(end,allowed+PROTECTION_SCHEDULE_GAP_SECONDS),protected=protected)
+                except ValueError:
+                    break
+                old=placements[first:last+1]
+                if problems or len(rows)!=len(old):continue
+                if any(covers_original(row,prev) or row['end']>min(prev['end'],prev['timing_slack']['allowed_end'])+.0001
+                       for row,prev in zip(rows,old)):
+                    continue
+                # A carried take may not be a member of this schedule. Check
+                # the whole interval swept by every move, including its gap.
+                if any(t['start']<prev['end'] and t['end']+PROTECTION_SCHEDULE_GAP_SECONDS>row['start']+.0001
+                       for row,prev in zip(rows,old) for t in canonical):
+                    continue
+                placements[first:last+1]=[dict(row,timing_slack=prev['timing_slack']) for row,prev in zip(rows,old)]
+                return True
+            return False
+
         for index,(cue,duration) in enumerate(zip(cues,durations)):
             placement=placements[index]
             # New takes already have a scheduling gap. A provisional take
@@ -1618,24 +1657,26 @@ def schedule_with_silence_slack(schedule,*,report,all_cues,analysis_origin,analy
             if placement['end']<=allowed+.0001:continue
             # Preserve the existing early-start allowance and prior-take gap.
             # A narrower slot can move a take earlier; it never crosses a wall.
-            gap=.04
-            if (index and cues[index-1]['id'] not in canonical_ids
+            exchange=(index>0 and cues[index-1]['id'] not in canonical_ids
                     and all(_units.non_english_source(c.get('language')) and not c.get('unclear')
-                            for c in (cues[index-1],cue))):
-                gap=TIGHT_GAP_SECONDS
+                            for c in (cues[index-1],cue)))
+            gap=TIGHT_GAP_SECONDS if exchange else PROTECTION_SCHEDULE_GAP_SECONDS
             floor=max(origin,placements[index-1]['end']+gap) if index else origin
             if not any(i.get('cue')==cue['id'] for i in issues):
                 try:
-                    retry,problems=schedule([cue],[duration],origin=floor,end=min(end,allowed+.04),protected=protected)
+                    retry,problems=schedule([cue],[duration],origin=floor,
+                        end=min(end,allowed+PROTECTION_SCHEDULE_GAP_SECONDS),protected=protected)
                 except ValueError:
                     retry,problems=[],[{'kind':'speech_timing_overrun'}]
-                if retry and not problems and retry[0]['end']<=allowed+.0001:
+                if retry and not problems and retry[0]['end']<=allowed+.0001 and not covers_original(retry[0],placement):
                     placements[index]={**retry[0],'timing_slack':metadata}
                     continue
                 if index+1<len(cues) and exchange_tail(cue,cues[index+1],placement,placements[index+1],metadata,
                         all_cues=all_cues,protected=protected,canonical=canonical,limit=min(end,window_limit)):
                     metadata.update(exchange_tail_seconds=round(placement['end']-cue['end'],4),
                                     silence_limit=allowed,allowed_end=placement['end'])
+                    continue
+                if exchange and retry_exchange(index,allowed):
                     continue
             placement['timing_overrun']=True
             if not any(i.get('cue')==cue['id'] for i in issues):
@@ -2085,11 +2126,11 @@ def recover_short_references(cues, refused, picks, turns, line_voices, speech, o
         # with the clean turn boundary, within the same embedding budget.
         for interval in dict.fromkeys((original,short_turn_probe(cue,turns,cues,raw))):
             probe=vector(*interval)
-            if not probe:continue
+            if probe is None:continue
             matches=[]
             for gap,donor in sorted(candidates,key=lambda row:row[0])[:3]:
                 reference=vector(*donor['line_reference']['source_interval'])
-                if reference:matches.append((cosine(probe,reference),gap,donor))
+                if reference is not None:matches.append((cosine(probe,reference),gap,donor))
             if not matches:continue
             matches.sort(key=lambda row:(-row[0],row[1]))
             score,gap,donor=matches[0]
@@ -3153,13 +3194,16 @@ class ActorPipeline:
                 if periodic:report['second_pitch_matches']=periodic
                 if evidence:report['short_reference_matches']=evidence
                 if youtube_scene:
+                    pitch_cache={}
                     def scene_pitch(c):
+                        if c['id'] in pitch_cache:return pitch_cache[c['id']]
                         a,b=(c.get('line_reference') or {}).get('source_interval') or (c['start'],c['end'])
                         lo=max(0,round((a-origin)*rate))
-                        return _periodic_pitch(speech[lo:min(lo+6*rate,round((b-origin)*rate))],rate)
+                        pitch_cache[c['id']]=_periodic_pitch(speech[lo:min(lo+6*rate,round((b-origin)*rate))],rate)
+                        return pitch_cache[c['id']]
                     def scene_similarity(c,donor):
                         def features(row):
-                            a,b=row['start'],row['end']
+                            a,b=(row.get('line_reference') or {}).get('source_interval') or (row['start'],row['end'])
                             key=(round((a-origin)*16000),round((b-origin)*16000))
                             if key not in segment_vectors:
                                 segment_vectors[key]=self._embedding(owner,recognition[max(0,key[0]):key[1]])
@@ -3167,8 +3211,20 @@ class ActorPipeline:
                         left,right=features(c),features(donor)
                         return cosine(left,right) if left is not None and right is not None else None
                     reviewed_ids={k for k,r in russian_corrections.reviewed(review_doc,active).items() if r.get('actor')}
-                    stable=stabilize_scene(active,line_voices,picks,turns,reviewed_ids,scene_pitch,scene_similarity,refused)
-                    if stable:report['scene_voice_matches']=stable
+                    # A short answer may share an unreliable raw label with the
+                    # preceding speaker. Require actual acoustic corroboration.
+                    decisions=check_reply_donors(active,picks,turns,refused,reviewed_ids,evidence,scene_similarity,has_voice)
+                    if decisions:
+                        report['reply_voice_checks']=decisions
+                        for cid,decision in decisions.items():
+                            if periodic.get(cid,{}).get('donor')!=decision.get('donor'):
+                                periodic.pop(cid,None)
+                    stable=stabilize_scene(active,line_voices,picks,turns,reviewed_ids,scene_pitch,scene_similarity,refused,
+                                           report.setdefault('scene_voice_checks',{}))
+                    if stable:
+                        report['scene_voice_matches']=stable
+                        for cid in decisions.keys() & stable.keys():
+                            decisions[cid].update(result='scene',donor=stable[cid]['donor'])
                 borrowed={}
                 for cue in active:
                     pick=picks.get(cue['id'])
@@ -3280,6 +3336,7 @@ class ActorPipeline:
                 if len(second)!=len(overlong):
                     raise MovieConfigurationError('translation_batch_mismatch',
                         'Translator answered %d overlong rows for %d'%(len(second),len(overlong)))
+                report['translation_budgets']={row['id']:high for row,(low,high) in overlong}
                 for (row,_),answer in zip(overlong,second):
                     if isinstance(answer,MovieContentFallback):continue
                     if isinstance(answer,Exception):raise answer
@@ -3569,10 +3626,13 @@ class ActorPipeline:
         def readback_of(english,audio,seconds):
             """What an English take sounds like to the recognizer (no VAD trimming of short clips) and whether it changed a
             number or a negation. Shared by the seed search and the final verification, so both read the same result."""
-            heard,_=self._speech(owner,str(audio),'en',vad=seconds>=2,beam_size=1,finished_line=True)
+            heard,info=self._speech(owner,str(audio),'en',vad=seconds>=2,beam_size=1,finished_line=True)
             text=' '.join(x['text'] for x in heard)
-            fast_error=word_error(english,text);beam=1
-            if fast_error>.25 or critical_readback_changes(english,text):        # a second, closer listen before any verdict
+            fast_error=word_error(english,text)
+            # An empty or repetitive fast pass already ran the full check
+            # inside the CPU listener. Do not submit that identical job again.
+            beam=5 if isinstance(info,dict) and info.get('readback_beam_size')==5 else 1
+            if beam==1 and (fast_error>.25 or critical_readback_changes(english,text)):
                 heard,_=self._speech(owner,str(audio),'en',vad=seconds>=2,beam_size=5,finished_line=True)
                 text=' '.join(x['text'] for x in heard);beam=5
             return {'readback':text,'readback_word_error':word_error(english,text),
@@ -3652,9 +3712,14 @@ class ActorPipeline:
                 if not ru:return concise_english(cue,window)
                 budget=shorter_spoken_budget(cue['english'],_slot.unfitted_seconds(first[1]),window)
                 if budget is None:return None
+                # Keep the measured budget unless it would repeat the exact
+                # translation request made in preparation.
+                prior=report.get('translation_budgets',{}).get(cue['id'])
+                if prior==budget:
+                    if budget<=2:return None
+                    budget-=1
                 asked_shorter=True
-                # A retry must be tighter than the first request or the translator can just replay its cache.
-                return concise_english(cue,window,min(budget,max(2,spoken_word_target(line_span)-1)))
+                return concise_english(cue,window,budget)
             source_pitch=[]
             def pitch_distance(audio):
                 if not source_pitch:
