@@ -242,7 +242,7 @@ class RangeSession:
 
     def __init__(self, folder, inputs, metadata, proxy=None):
         self.metadata = metadata
-        self.proxy = proxy or RangeProxy(chunk=512 * 1024)
+        self.proxy = proxy or RangeProxy(chunk=512 * 1024, reuse=True)
         self.renewal = inputs[0].get("renewal") if inputs else None
         folder = Path(folder)
         folder.mkdir(parents=True, exist_ok=True)
@@ -274,13 +274,89 @@ class RangeSession:
         self.path.unlink(missing_ok=True)
 
 
+class _RangeBuffer:
+    """Short-lived, shared FFmpeg reads for one selection. Never fetch ahead.
+
+    The opening check and the first dub often ask for the same bytes together.
+    Later FFmpeg processes re-read the track header and overlapping seek ranges.
+    Keep at most 128 validated 64 KiB pieces (8 MiB across all tracks).
+    """
+    LIMIT = 128
+
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.pieces = collections.OrderedDict()
+        self.reading = {}
+
+    def clear(self):
+        with self.changed:
+            self.pieces.clear()
+            self.changed.notify_all()
+
+    def _lookup(self, key, start, end):
+        for slot, (_, data) in reversed(self.pieces.items()):
+            identity, offset = slot
+            if identity == key and offset <= start < offset + len(data):
+                self.pieces.move_to_end(slot)
+                return data[start - offset:end - offset + 1]
+        return None
+
+    def read(self, upstream, source, total, start, end, closed):
+        # A signed URL refresh replaces the track object. Keep the object
+        # itself alongside its id so a stale entry cannot match a later track.
+        track = getattr(upstream, "track", source)
+        key = id(track), total
+        ticket = object()
+        until = time.monotonic() + .25
+        with self.changed:
+            while not closed.is_set():
+                data = self._lookup(key, start, end)
+                if data is not None:
+                    break
+                # Follow an in-flight read briefly. If it stalls, use our
+                # own connection and the normal first-unsent-byte retries.
+                left = until - time.monotonic()
+                if left > 0 and any(k == key and a <= start <= b for k, a, b in self.reading.values()):
+                    self.changed.wait(left)
+                    continue
+                self.reading[ticket] = (key, start, end)
+                break
+            else:
+                return
+        if data is not None:
+            yield data
+            return
+        try:
+            for piece in upstream.range(start, end):
+                with self.changed:
+                    if closed.is_set():
+                        return
+                    track = getattr(upstream, "track", source)
+                    key = id(track), total
+                    if 0 < len(piece) <= 65536:
+                        slot = key, start
+                        self.pieces[slot] = (track, piece)
+                        self.pieces.move_to_end(slot)
+                        if len(self.pieces) > self.LIMIT:
+                            self.pieces.popitem(last=False)
+                    start += len(piece)
+                    self.reading[ticket] = (key, start, end)
+                    self.changed.notify_all()
+                yield piece
+        finally:
+            with self.changed:
+                self.reading.pop(ticket, None)
+                self.changed.notify_all()
+
+
 class RangeProxy:
     """See the module doc. `upstream` builds the connection object (tests pass a fake with `range(a, b)`, `size()` and `close()`)."""
 
-    def __init__(self, upstream=Upstream, chunk=CHUNK_BYTES):
+    def __init__(self, upstream=Upstream, chunk=CHUNK_BYTES, *, reuse=False):
         self.token = secrets.token_urlsafe(12)
         self.sources, self._upstream, self.chunk = {}, upstream, int(chunk)
         self.closed = threading.Event()
+        self._buffer = _RangeBuffer() if reuse else None
         self._active, self._lock = set(), threading.Lock()
         self.server, self.port, self.bytes_served = None, 0, 0
 
@@ -316,6 +392,8 @@ class RangeProxy:
 
     def stop(self):
         self.closed.set()
+        if self._buffer is not None:
+            self._buffer.clear()
         with self._lock:
             for upstream in self._active:
                 getattr(upstream, "cancel", upstream.close)()
@@ -372,15 +450,22 @@ class RangeProxy:
                 stop = min(position + self.chunk - 1, end)
                 before = position
                 try:
-                    for piece in upstream.range(position, stop):
-                        if self.closed.is_set():
-                            return
-                        try:
-                            handler.wfile.write(piece)
-                        except OSError:                       # ffmpeg went away (stopped, or finished): nothing more to do
-                            return
-                        position += len(piece)
-                        self.bytes_served += len(piece)
+                    pieces = (self._buffer.read(upstream, source, total, position, stop, self.closed)
+                              if self._buffer is not None else upstream.range(position, stop))
+                    try:
+                        for piece in pieces:
+                            if self.closed.is_set():
+                                return
+                            try:
+                                handler.wfile.write(piece)
+                            except OSError:                   # ffmpeg went away (stopped, or finished)
+                                return
+                            position += len(piece)
+                            self.bytes_served += len(piece)
+                    finally:
+                        close = getattr(pieces, 'close', None)
+                        if close:
+                            close()
                     failures = 0
                 except OSError as error:
                     upstream.close()

@@ -552,7 +552,8 @@ def keeps_the_line(source,english,shorter,language='ru'):
     if any(not re.search(r'\b'+name+r'\b',shorter,re.I) for name in names):return False
     return (0<english_word_count(shorter)<english_word_count(english) and not translation_artifact_reason(shorter,source)
             and ('?' not in english or '?' in shorter) and not rewording_changes(english,shorter)
-            and (language not in ('ru','rus') or not russian.problem(source,shorter)))
+            and (language not in ('ru','rus') or
+                 (not russian.problem(source,shorter) and not russian.lost_detail(english,shorter))))
 
 
 def shorter_spoken_budget(english,seconds,window):
@@ -677,6 +678,50 @@ def missing_tail_words(intended,heard):
         if best>=TAIL_MATCH_SIMILARITY:free.pop(index)
         else:missing.append(word)
     return missing[::-1]
+
+
+def fit_clear_fast_speech(path, receipt, *, text, span, window, lead, cfg, check, pitch_distance, ffmpeg, runner=None):
+    """Use one verified, pitch-preserving stretch before spending another synthesis.
+
+    The render window may include an optimistic early start. Use only time
+    available from the real onset. Never stretch a take that was sped up.
+    """
+    words = english_word_count(text)
+    seconds = float(receipt.get('seconds') or 0.)
+    available = window - max(0., lead)
+    if (words < 5 or not cfg.get('dubbed') or not cfg.get('enabled')
+            or not 0 < seconds < words / 3.1 <= available
+            or (receipt.get('fit') or {}).get('applied') or receipt.get('slot_fill')):
+        return None
+    target = min(available, max(span, min(span + LINE_FIT_TOLERANCE_SECONDS, words / 3.0)))
+    plan = _slot.plan(seconds, target, available, words=words, cfg=cfg)
+    if not plan['applied'] or seconds * plan['duration_factor'] < words / 3.1:
+        return None
+    # Preserve the ordinary second-seed comparison for uncertain pitch or
+    # deviations large enough for choose_take to prefer a different voice.
+    if pitch_distance is None:
+        return None
+    delta = pitch_distance(path)
+    if delta is None or not 0 <= delta < 3:
+        return None
+    original = check(path, receipt)
+    before = _slot.summarize(original, receipt, missing_tail_words)
+    if not _slot.readback_accepted(before, READBACK_ORDINARY_ERROR) or before['tail_ok'] is not True:
+        return None
+    take = _slot.slot_fill_rendered_take(path, receipt, span_seconds=target, window=available,
+        cfg=cfg, ffmpeg=ffmpeg, runner=runner, words=words,
+        check=lambda p, r: original if p == path and r is receipt else check(p, r),
+        ordinary_error=READBACK_ORDINARY_ERROR, tail_missing=missing_tail_words)
+    result = take[1].get('slot_fill') or {}
+    if not result.get('applied') or take[1]['seconds'] < words / 3.1:
+        return None
+    after = result['readback']['after']
+    if after['tail_ok'] is not True or after['error'] > before['error'] or after['critical']:
+        return None
+    final_delta = pitch_distance(take[0])
+    if final_delta is None or not 0 <= final_delta < 3:
+        return None
+    return take[0], dict(take[1], paced_before_retry=True, paced_pitch_delta_st=final_delta)
 
 
 def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS,shorten_first=False,pitch_distance=None):
@@ -1819,7 +1864,7 @@ def clip_speech_span_to_turn(cue,turns,tolerance=None):
     return record
 
 
-def line_reference_plan(cue,speech_regions,*,origin,end,rate,limit,allow_extension=True):
+def line_reference_plan(cue,speech_regions,*,origin,end,rate,limit,allow_extension=True,neighbor_cues=()):
     """A source-only span plan; labels describe raw turns, never accepted actor identity.
 
     The cue's word span bounds its own speech and selects its dominant raw label.
@@ -1894,6 +1939,26 @@ def line_reference_plan(cue,speech_regions,*,origin,end,rate,limit,allow_extensi
             need=minimum-(b-a)
             x=max(low,a-need//2);y=min(high,x+minimum)
             x=max(low,y-minimum)
+            # One raw label can span a rapid exchange. When the same solo
+            # turn has room, put the extra audio on the side away from
+            # neighboring words. Never shorten the line or leave the turn.
+            if neighbor_cues:
+                clean_low,clean_high=low,high
+                for neighbor in neighbor_cues:
+                    if neighbor['id']==cue['id']:continue
+                    if neighbor['end']<=begin:
+                        clean_low=max(clean_low,math.ceil((neighbor['end']-origin)*rate-1e-7))
+                    elif neighbor['start']>=stop:
+                        clean_high=min(clean_high,math.floor((neighbor['start']-origin)*rate+1e-7))
+                    else:
+                        clean_high=clean_low
+                        break
+                if clean_high-clean_low>=minimum:
+                    left=max(clean_low,min(x,clean_high-minimum))
+                    right=left+minimum
+                    if left!=x and left<=a and right>=b and not any(start<origin+right/rate and origin+left/rate<stop_at
+                            for row in neighbor_cues for start,stop_at in row.get('overlap_intervals') or ()):
+                        x,y=left,right
             if x<=a and y>=b and y-x>=minimum:
                 candidates.append((a-x+y-b,x,y,turn))
         if not candidates:raise ValueError('reference_too_short')
@@ -1912,12 +1977,12 @@ def line_reference_plan(cue,speech_regions,*,origin,end,rate,limit,allow_extensi
             'reference_text':cue['text'] if basis=='exact-cue-asr' else '', 'sample_span':[a,b]}
 
 
-def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow_extension=True):
+def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow_extension=True,neighbor_cues=()):
     """Write one untouched channel from this cue's isolated speech stem."""
     import numpy as np
     import soundfile as sf
     plan=line_reference_plan(cue,speech_regions,origin=origin,end=origin+len(speech)/rate,rate=rate,limit=limit,
-                             allow_extension=allow_extension)
+                             allow_extension=allow_extension,neighbor_cues=neighbor_cues)
     a,b=plan['sample_span'];excerpt=speech[a:b]
     if not np.all(np.isfinite(excerpt)):raise ValueError('reference_nonfinite_audio')
     channel=int(np.argmax(np.sum(np.square(excerpt,dtype=np.float64),axis=0)))
@@ -3043,6 +3108,21 @@ class ActorPipeline:
         second_readings=[]
         if overlap_policy(self.config)['second_reading']:
             segments,second_readings=self._second_readings(owner,recognition,segments,turns,origin,language,folder,whisper_rule)
+        if (first_pass is not None and prepare_only and not origin and not render_start and not canonical
+                and isinstance(source_channel_layout, dict) and source_channel_layout.get('kevflix_youtube_id')
+                and source_identity and not review_doc):
+            from . import opening
+            def music_events(pcm, spans):
+                import tempfile
+                try:
+                    with tempfile.TemporaryDirectory(dir=folder) as scratch:
+                        mix = Path(scratch) / 'music.wav'
+                        sf.write(mix, pcm, 16000, subtype='FLOAT')
+                        return self._language_client(owner).audio_events(mix, spans)
+                except (MovieConfigurationError, MovieContentFallback):
+                    return []
+            opening.check_music(owner, job_id, revision, source_identity, original, speech,
+                                rate, segments, captions, music_events)
         identity_units=speaker_units(segments,aligned,captions,origin,whisper_no_speech=whisper_rule)
         owner.check()
         refined,refined_vectors,speaker_evidence=self._speaker_client(owner).refine_utterances(recognition,16000,identity_units,vectors,origin,speech_regions=turns,known_speakers=known_speakers,
@@ -3389,6 +3469,7 @@ class ActorPipeline:
                 bank_reference_failed(ident,refused);continue
             bank.attach_reference(ident,reference,choice['text'],source_intervals=choice['intervals'])
         if line_voice_mode:
+            youtube_scene=isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
             for cue in active:
                 ident=cue['speaker']
                 if not ident.startswith('line-'):continue
@@ -3397,6 +3478,7 @@ class ActorPipeline:
                 try:
                     choice=make_line_reference(speech,cue,turns,origin,rate,reference,
                         limit=self.config['actor_reference_seconds'],
+                        neighbor_cues=all_cues if youtube_scene else (),
                         allow_extension=overlap_policy(self.config)['extend_merged'] or cue['id'] not in merged_cue_ids)
                     voice={'engine':'actor','actor_id':ident,'reference':str(reference.resolve()),
                            'reference_sha256':file_hash(reference),'reference_text':choice['text'],
@@ -3419,7 +3501,6 @@ class ActorPipeline:
                 report['film_speakers']={'state':film_state,'map':film_map,'lines':_film_speakers.annotate(cues,film_map),
                                          'covered_until':(film_artifact or {}).get('covered_until')}
             refused=report.get('line_reference_refusals') or {}
-            youtube_scene=isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
             if (refused or review_doc or youtube_scene) and overlap_policy(self.config)['borrow_reference']:
                 def has_voice(other):
                     ident=other.get('speaker')
@@ -3584,7 +3665,7 @@ class ActorPipeline:
                 for (row,_),answer in zip(overlong,second):
                     if isinstance(answer,MovieContentFallback):continue
                     if isinstance(answer,Exception):raise answer
-                    shorter=str(answer[0]).strip()
+                    shorter=russian.short_question(sources[row['id']]['text'],row['english'],str(answer[0]).strip())
                     if keeps_the_line(sources[row['id']]['text'],row['english'],shorter):
                         row.update(english=shorter,translation=answer[1],english_plain=row['english'])
             if policy_knobs['timed_translation']:
@@ -3902,6 +3983,8 @@ class ActorPipeline:
             english=str(answer[0]).strip()
             if translation_artifact_reason(english,source['text']):return None
             if _units.non_english_source(code):
+                if code in ('ru','rus'):
+                    english=russian.short_question(source['text'],cue['english'],english)
                 if not keeps_the_line(source['text'],cue['english'],english,code):return None
             return english if english and english!=cue['english'] else None
         def fuller_english(cue,minimum):
@@ -3944,11 +4027,12 @@ class ActorPipeline:
                                            line_fit={'target_seconds':round(target,4),'window_seconds':round(window,4),
                                                      'line_seconds':round(line_span,4)}))
                 return deess_rendered_take(*fitted) if policy['deess_takes'] else fitted
+            source_language=cue.get('language') or (report.get('language') or {}).get('language')
+            ru=source_language in ('ru','rus')
+            cfg=dict(policy['slot_fill'],dubbed=_units.non_english_source(source_language))
             first=fit(path,receipt)
             # Cadence admits only the primary take and retry 7.
             vox = _beta.actor_engine(self.config)=='vox'
-            source_language=cue.get('language') or (report.get('language') or {}).get('language')
-            ru=source_language in ('ru','rus')
             asked_shorter=False
             def shorten():
                 nonlocal asked_shorter
@@ -3978,6 +4062,14 @@ class ActorPipeline:
                 return round(abs(12*math.log2(hz/source_pitch[0])),2) if hz else None
             compare_pitch=(speech is not None and _units.non_english_source(source_language) and line_span>=.8
                            and not any(cue.get(k) for k in ('overlapped','turn_overlap','overlap_relaxed','singing')))
+            if (again is not None and ru and compare_pitch and policy['concise_retranslation']
+                    and (self._audio_stream or {}).get('kevflix_youtube_id')):
+                slack=report.get('render_silence_slack',{}).get(cue['id'],{})
+                paced=fit_clear_fast_speech(*first,text=first[1].get('requested_text') or cue['english'],
+                    span=line_span,window=window,lead=slack.get('available_lead_seconds',0.),
+                    cfg=cfg,check=lambda p,r:take_check(cue,p,r),pitch_distance=pitch_distance,
+                    ffmpeg=self.config['ffmpeg'],runner=owner.run)
+                if paced is not None:return paced
             chosen=first if again is None else choose_take(*first,window,render=again,fit=fit,check=lambda p,r:take_check(cue,p,r),
                                pitch_distance=pitch_distance if compare_pitch else None,
                                seeds=(7,) if vox else TAKE_RETRY_SEEDS,
@@ -3991,7 +4083,6 @@ class ActorPipeline:
             # line), shorter when it ends more than 0.5 s late. One of the two at most, each line once, and all of a window's
             # measured re-translations together within retranslation_budget_seconds. Either way the published take is this result.
             span=float(cue['end'])-float(cue['start'])
-            cfg=dict(policy['slot_fill'],dubbed=_units.non_english_source(source_language))
             if ru:
                 cfg.update(fuller=False,shorter=cfg['shorter'] and not asked_shorter)
             if again is not None and (cfg['fuller'] or cfg['shorter']):

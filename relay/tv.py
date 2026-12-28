@@ -2312,7 +2312,7 @@ class TVService:
             with self.lock:
                 if self.sessions.get(ident) is value and value["generation"] == snapshot["generation"]:
                     state["checking_intro"] = None
-                    state["quiet_windows"] = index + quiet
+                    state["quiet_windows"] = max(state.get("quiet_windows", 0), index + quiet)
                     state["intro_done"] = quiet < batch
                     logging.info("tv opening segment %d: %d/%d pieces clear", index, quiet, batch)
                     self.wake.set()
@@ -2350,6 +2350,12 @@ class TVService:
                     for part in range(i * pieces, min(total, (i + 1) * pieces))}
 
         ready = chunk_ready(self.SNAPSHOT_TTL)
+        if value.get("yt_range") and current == 0 and 0 not in ready:
+            from .opening import music_pieces
+            prefix = music_pieces(value, job)
+            if prefix > state.get("quiet_windows", 0):
+                state["quiet_windows"] = prefix
+                logging.info("tv corroborated instrumental opening: %d pieces", prefix)
         self._note_dub_blocked(value, job, state["snapshot"][1], now)
         first = next((i for i in range(current, total) if i not in muxed), None)
         if first is None:

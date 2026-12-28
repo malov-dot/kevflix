@@ -551,6 +551,52 @@ def says_more(source, english):
     return count(english) > 2 * count(source) + 6
 
 
+_LOCATION = re.compile(
+    r"\b(?:in|into|on|onto|at|under|behind|beside|inside|outside|across|near|past|through) "
+    r"(?:the|my|your|his|her|our|their|its) ([a-z]+)\b(?=\s*(?:[.!?…—]|$))")
+
+
+def lost_detail(english, shorter):
+    """Catch a clipped clause in a timing retry. Leave genuine rephrasings alone."""
+    full, brief = (' '.join(s.lower().replace('’', "'").split()) for s in (english, shorter))
+    # A whole location or target vanished after the same lead-in. Compare
+    # through the clause boundary so a moved object or paraphrase can pass.
+    for match in _LOCATION.finditer(full):
+        lead = full[:match.start()].rstrip()
+        if (lead and match[1] not in ('end', 'meantime', 'moment', 'time', 'way')
+                and re.match(re.escape(lead) + r'(?=[.!?…—]|$)', brief)
+                and not re.search(r'\b' + match[1] + r'\b', brief)):
+            return True
+    # "Everyone needs it" -> "Everyone needs." is an unfinished thought.
+    original = re.fullmatch(r"(.+\b(?:need|needs|needed|want|wants|wanted)) "
+                            r"(?:it|them|one|something|someone)[.!?…]*", full)
+    return bool(original and brief.rstrip('.!?…') == original[1])
+
+
+def short_question(source, english, shorter):
+    """Repair a literal fragment only when the full question supplies the grammar."""
+    ru, full, brief = (' '.join(s.replace('’', "'").split()) for s in (source, english, shorter))
+    # A negative echo repeats the speaker's auxiliary. Do not turn a
+    # how-to question, a named object or a second clause into an echo.
+    if (brief.lower() == 'how not?' and re.fullmatch(
+            r'(?:а |ну )?как(?: же)?,? не (?:надо|нужно|[а-яё]+(?:ешь|ёшь|ишь|ете|ёте|ите)(?:ся|сь)?)\?',
+            ru, re.I)):
+        echo = re.fullmatch(
+            r"How come (you (?:don't|won't|can't|couldn't|wouldn't)) "
+            r"[a-z]+(?: (?:it|that|this))?\?", full)
+        if echo:
+            return echo[1].capitalize() + '?'
+    # A first-person question about purpose, with an implicit object.
+    # Keep third-party questions and explicit objects with the translator.
+    purpose = re.fullmatch(r'(?:а |ну )?(?:на что|зачем)(?: же)? (мне|нам)\?', ru.lower())
+    if purpose:
+        subject, obj = ('I', 'me') if purpose[1] == 'мне' else ('we', 'us')
+        if (brief.lower() == 'what for ' + obj + '?' and
+                re.fullmatch(r'What (?:do|would) ' + subject + r' (?:need|want) (?:it|that|this) for\?', full)):
+            return 'What for?'
+    return shorter
+
+
 def alone(row):
     """The request for a line without its neighbours: nothing to go on with."""
     return {k: row[k] for k in ('text', 'language') if k in row}

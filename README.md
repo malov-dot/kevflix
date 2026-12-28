@@ -2,10 +2,12 @@
 
 A separate TV player for local movies, with PC-assisted English dubbing and optional upscaling.
 
-**Development version 0.4.100** · [Windows and TV installation](docs/INSTALL.md)
+**Development version 0.4.101** · [Windows and TV installation](docs/INSTALL.md)
 
 ### Playback changes
 
+- YouTube playback reuses recent byte ranges within one session. The player can start verified instrumental credits while the first dub finishes. It still waits when the available audio cannot cover the expected preparation time.
+- Short voice samples can move away from neighboring speech within the same speaker turn. Russian dialogue gets additional checks for dropped details and awkward short questions. A clear take can use available time before KevFLIX tries a shorter translation.
 - KevFLIX checks nearby singing, pitch and accompaniment to keep short lyric fragments in the original soundtrack. Spoken dialogue over background music remains eligible for English dubbing. Songs can still be missed when the detector cannot recognize the singing.
 - The dub scheduler can move a few unplayed lines earlier to fit a fast reply. It keeps existing English takes and original dialogue out of the way. English playback checks can run on the CPU during analysis of the next scene.
 - The YouTube dub checks for a separate reply after a clear pause, even if the speaker detector reused the same label. When the voice match is uncertain, the original line can still play.
@@ -47,7 +49,7 @@ KevFLIX keeps the original files intact and uses the PC for source decoding, aud
 
 ### Windows PC
 
-Download **KevFLIX-Setup-0.4.100.exe** from [Releases](https://github.com/malov-dot/kevflix/releases). This unsigned development installer supplies the control panel and a private Python runtime. It starts in setup-only mode. Use PC settings to connect Plex, add folders, install video/dubbing components and generate the TV pairing code. Tools and models download separately; setup does not play media or run inference. See [installation](docs/INSTALL.md).
+Download **KevFLIX-Setup-0.4.101.exe** from [Releases](https://github.com/malov-dot/kevflix/releases). This unsigned development installer supplies the control panel and a private Python runtime. It starts in setup-only mode. Use PC settings to connect Plex, add folders, install video/dubbing components and generate the TV pairing code. Tools and models download separately; setup does not play media or run inference. See [installation](docs/INSTALL.md).
 
 ### TizenBrew GitHub module
 
