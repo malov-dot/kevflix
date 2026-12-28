@@ -160,3 +160,11 @@ These local files stay in your profile. Other uploads of the same film have diff
 The same local JSON file can include a `reviewed_lines` array. Each entry needs the cue start time in seconds as `at` and the whole recognized speech as `source`. Use `english` for a concise spoken translation, or `kind` set to `song` or `dialogue` to correct a song or speech classification. An entry can have both a dialogue classification and wording. These decisions apply only to one matching upload and one unambiguous cue within 0.55 seconds of the recorded start. If recognition or grouping changes, the entry may no longer match.
 
 English wording is checked for obvious meaning errors. It skips automatic rewording. Actor reference, pronunciation, timing and mix checks still apply. Removing an entry and reopening the video restores automatic handling. The file contains local review decisions only and is never used to train a model.
+
+### Rapid exchanges in Russian dialogue
+
+When listening confirms that recognition joined two speakers, set `split_at_word` to the number of words spoken by the first actor. The next word begins a separate cue. Each part keeps its measured word times and can have its own review entry. The split is skipped for uncertain or conflicting boundaries. When a line crosses into a new window, KevFLIX can also recognize an already dubbed prefix and translate the remaining words separately.
+
+To identify an actor in a particular upload, give the matching lines the same integer `actor` from 1 to 128. Set `sample` to `true` on a clean example. A short reply can reuse that example only within the current analysis window, after KevFLIX has verified the sample against the original recording. Set `use_sample` to `true` on a line where the reference contains a second actor and the reviewed example should be preferred. These fields never select an external voice file.
+
+Start a new playback session after editing. A matched English line can still fall back to the original when the spoken take runs long or fails verification.

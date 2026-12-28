@@ -6,6 +6,133 @@ from relay.nonverbal import nonverbal_audio_reason
 
 
 class DialogueRepair(unittest.TestCase):
+    def test_cross_window_tail_requires_the_same_spoken_prefix(self):
+        words = [dict(start=i, end=i+1, text=t) for i,t in enumerate('Я хочу сказать тебе правду'.split())]
+        for w in words:
+            w['text'] = ' ' + w['text']
+        cue = dict(id='a', start=0, end=5, words=words, language='ru', text='Я хочу сказать тебе правду',
+                   speaker='A', basis='audio')
+        take = dict(start=.1, end=2.8, source_start=0, source_end=3, source_text='Я хочу сказать.')
+        def split(*prior):
+            return rc.split_exchanges({}, [cue], [], prior, 1)
+        head, tail = split(take)
+        self.assertEqual((tail['start'], tail['text'], tail['speaker']), (3, 'тебе правду', 'A'))
+        self.assertEqual(head['words'] + tail['words'], words)
+        self.assertEqual(split(take, take), [cue])
+        self.assertEqual(split(dict(take, end=3.1)), [cue])
+        self.assertEqual(split(dict(take, source_text='Я хочу узнать.')), [cue])
+        self.assertEqual(split(dict(take, source_end=2)), [cue])
+
+    def test_reciprocal_courtship_phrase(self):
+        self.assertEqual(russian.normalize('Мы любимся с вашей дочь.'), 'мы с вашей дочерью любим друг друга.')
+        self.assertEqual(russian.normalize('Мы с вашей дочерью знакомы.'), 'Мы с вашей дочерью знакомы.')
+
+    def test_reviewed_speaker_change_keeps_source_word_times(self):
+        words = [dict(start=12, end=12.7, text=' Стой!'), dict(start=12.8, end=14, text=' Зачем?')]
+        cue = dict(id='pair', start=12, end=14, language='ru', text='Стой! Зачем?', basis='audio',
+                   words=words, speaker='merged', overlap_intervals=[[12, 12.1]], dialogue_unit={})
+        entry = dict(at=12, source=cue['text'], split_at_word=1)
+        doc = dict(reviewed_lines=[entry])
+        a, b = rc.split_exchanges(doc, [cue], [])
+        self.assertEqual((a['start'], a['end'], b['start'], b['end']), (12, 12.7, 12.8, 14))
+        self.assertEqual(a['words'] + b['words'], words)
+        self.assertEqual((a['text'], b['text']), ('Стой!', 'Зачем?'))
+        self.assertEqual((a['overlap_intervals'], b['overlap_intervals']), ([[12, 12.1]], []))
+        self.assertNotEqual(a['id'], b['id'])
+        self.assertNotIn('dialogue_unit', b)
+        self.assertEqual(cue['speaker'], 'merged')
+        for item in (dict(cue, unclear=True), dict(cue, text='Нет!'), dict(cue, caption_index=0),
+                     dict(cue, overlap_intervals=[[12.6, 12.9]]), dict(cue, overlapped=True)):
+            self.assertEqual(rc.split_exchanges(doc, [item], []), [item])
+        self.assertEqual(rc.split_exchanges(doc, [cue], [dict(cue='pair')]), [cue])
+        self.assertEqual(rc.split_exchanges(doc, [cue], [], [dict(start=11, end=13)]), [cue])
+        diagnostics = [dict(cue='pair', kind='speaker_unresolved')]
+        parts = rc.split_exchanges(doc, [cue], diagnostics)
+        self.assertEqual([d['cue'] for d in diagnostics], [part['id'] for part in parts])
+        for cut in (0, -1, 2, True, '1'):
+            entry['split_at_word'] = cut
+            self.assertEqual(rc.split_exchanges(doc, [cue], []), [cue])
+
+    def test_reviewed_actor_requires_admitted_sample_matching_both_lines(self):
+        a = dict(id='a', start=1, end=1.4, text='Да!', language='ru')
+        b = dict(id='b', start=5, end=7, text='Ну конечно!', language='ru', speaker='line-b',
+                 line_reference=dict(source_interval=[5.1, 7]))
+        doc = dict(reviewed_lines=[dict(at=1, source=a['text'], actor=1),
+                                   dict(at=5, source=b['text'], actor=1, sample=True)])
+        def check(cue=b, allowed=True):
+            picks = {}
+            rc.match_actors(doc, [a, cue], {'a':'reference_too_short'}, {'line-b':{}} if allowed else {}, picks)
+            return picks
+        self.assertIs(check()['a']['donor'], b)
+        self.assertFalse(check(allowed=False))
+        for item in (dict(b, start=7), dict(b, text='Нет.'), dict(b, overlapped=True),
+                     dict(b, overlap_intervals=[[5, 6]]), dict(b, language='en')):
+            self.assertFalse(check(item))
+        doc['reviewed_lines'][1]['actor'] = 2
+        self.assertFalse(check())
+
+    def test_overlap_requires_two_matching_reviewed_roles_and_real_reference(self):
+        from relay import borrowed_reference as refs
+        a = dict(id='a', start=11, end=12, speaker='line-b', language='ru', reviewed_actor=3,
+                 overlap_relaxed='no_second_transcribed_line', overlap_seconds=.7,
+                 voice_source=dict(mode=refs.MODE, donor_cue_id='b', label_relation='reviewed-actor'))
+        b = dict(id='b', start=13, end=15, speaker='line-b', language='ru', reviewed_actor=3, reviewed_sample=True)
+        voices = {'line-b': {'line_reference': {'cue_id': 'b'}}}
+        self.assertIs(refs.borrowed_voice(a, voices, {'b': b}), voices['line-b'])
+        for donor in (dict(b, reviewed_actor=2), dict(b, reviewed_sample=False), dict(b, overlapped=True),
+                      dict(b, language='uk'), dict(b, speaker='line-other')):
+            self.assertIsNone(refs.borrowed_voice(a, voices, {'b': donor}))
+        self.assertIsNone(refs.borrowed_voice(a, {}, {'b': b}))
+        self.assertIsNone(refs.borrowed_voice(dict(a, unclear=True), voices, {'b': b}))
+
+    def test_reviewed_mixed_reference_cannot_form_a_borrow_chain(self):
+        a = dict(id='a', start=1, end=2, language='ru', text='Зачем?', speaker='line-a')
+        b = dict(id='b', start=3, end=5, language='ru', text='Я знаю.', speaker='line-b',
+                 line_reference=dict(source_interval=[3, 5]))
+        voices = {'line-a':{},'line-b':{}}
+        doc = dict(reviewed_lines=[dict(at=1, source=a['text'], actor=2, use_sample=True),
+                                   dict(at=3, source=b['text'], actor=2, sample=True)])
+        self.assertFalse(rc.match_actors(doc, [a,b], {}, voices, {'another':dict(donor=a)}))
+        self.assertEqual(rc.match_actors(doc, [a,b], {}, voices, {}), {'a':'b'})
+        doc['reviewed_lines'][0].pop('use_sample')
+        self.assertFalse(rc.match_actors(doc, [a,b], {}, voices, {}))
+
+    def test_rapid_exchange_never_uses_uncommitted_space_across_a_wall(self):
+        a = dict(id='a', language='ru', start=1., end=2.)
+        b = dict(id='b', language='ru', start=2., end=3.)
+        def allowed(stop=2.1, start=2.15, finish=2.9, following=b, **kwargs):
+            params = dict(all_cues=[a,b], protected=[], canonical=[], limit=4.)
+            return ap.exchange_tail(a, following, dict(end=stop), dict(start=start, end=finish),
+                                    dict(onset_source='other_cue'), **{**params, **kwargs})
+        self.assertTrue(allowed())
+        self.assertFalse(allowed(stop=2.19, start=2.2))
+        self.assertFalse(allowed(finish=3.01))
+        self.assertFalse(allowed(start=2.09))
+        self.assertFalse(allowed(following=dict(b, start=2.03)))
+        self.assertFalse(allowed(following=dict(b, language='en')))
+        self.assertFalse(allowed(protected=[(2., 2.05)]))
+        self.assertFalse(allowed(limit=2.05))
+        self.assertFalse(allowed(canonical=[dict(id='b', start=2.2, end=2.9)]))
+        self.assertFalse(allowed(all_cues=[a,b,dict(id='c',start=2.02,end=2.03)]))
+
+    def test_missing_raw_turn_needs_nearby_matching_label_pitch_and_embedding(self):
+        import numpy as np
+        rate = 16000
+        a = dict(id='a', start=0, end=.6, probability=.98, local_speaker='A', words=[dict(start=0, end=.6)])
+        b = dict(id='b', start=1, end=2.8, local_speaker='A', speaker='line-b', words=[dict(start=1, end=2.8)],
+                 line_reference=dict(source_interval=[1, 2.8]))
+        turns = [dict(start=1, end=3, speaker='S')]
+        def match(hz=180, other=b, vectors=None):
+            audio = np.sin(np.arange(rate*3)*2*np.pi*180/rate)
+            audio[:rate] = np.sin(np.arange(rate)*2*np.pi*hz/rate)
+            embed = Mock(side_effect=vectors or [[1.,0.],[1.,0.]])
+            return ap.recover_short_references([a,other], {'a':'reference_not_one_raw_speaker'}, {}, turns,
+                                               {'line-b':{}}, np.column_stack([audio,audio]), 0, rate, embed)
+        self.assertTrue(match()['a']['no_raw_turn'])
+        self.assertFalse(match(270))
+        self.assertFalse(match(other=dict(b, local_speaker='B')))
+        self.assertFalse(match(vectors=[[1.,0.],[0.,1.]]))
+
     def test_intensifier_with_object_only(self):
         self.assertEqual(russian.normalize('Я смерть люблю книги.'), 'Я очень люблю книги.')
         self.assertEqual(russian.problem('Я смерть люблю книги.', 'I love death, books.'), 'literal_intensifier')

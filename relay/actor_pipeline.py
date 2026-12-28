@@ -1540,6 +1540,31 @@ def clear_committed_takes(protected,committed,*,keep=(),transition=PROTECTION_TR
     return merge_spans(out,list(keep)),cuts
 
 
+def exchange_tail(cue, following, placement, next_placement, metadata, *, all_cues, protected, canonical, limit):
+    """A rapid reply can share at most 180 ms with the preceding English line.
+
+    Both finished takes must already fit the scheduler without collisions.
+    Never use this for unrecognized speech in a gap, a protected original,
+    a committed take or a new window.
+    """
+    a, b = cue['end'], placement['end']
+    if (not 0 < b-a <= .1801 or b > limit or abs(following['start']-a) > .001
+            or any(c.get('language') not in ('ru','rus') or c.get('unclear') for c in (cue, following))
+            or placement.get('timing_overrun') or next_placement.get('timing_overrun')
+            or next_placement['start'] < b + TIGHT_GAP_SECONDS - .0001
+            or next_placement['start'] > following['start'] + .24
+            or next_placement['end'] > min(limit,following['end']) + .0001
+            or metadata.get('onset_source') not in ('raw_speech','transcript','other_cue')):
+        return False
+    if any(x < b and y > a for x,y in protected):
+        return False
+    if any(t['start'] < b and t['end'] > a or t.get('cue',t.get('id')) in (cue['id'],following['id'])
+           for t in canonical):
+        return False
+    return not any(c['id'] not in (cue['id'],following['id']) and c['start'] < b and c['end'] > a
+                   for c in all_cues)
+
+
 def schedule_with_silence_slack(schedule,*,report,all_cues,analysis_origin,analysis_end,window_limit,canonical,edge_blind=0.):
     """Apply measured tail bounds inside the existing protection/reschedule path."""
     def bounded(cues,durations,*,origin,end,protected):
@@ -1569,6 +1594,11 @@ def schedule_with_silence_slack(schedule,*,report,all_cues,analysis_origin,analy
                     retry,problems=[],[{'kind':'speech_timing_overrun'}]
                 if retry and not problems and retry[0]['end']<=allowed+.0001:
                     placements[index]={**retry[0],'timing_slack':metadata}
+                    continue
+                if index+1<len(cues) and exchange_tail(cue,cues[index+1],placement,placements[index+1],metadata,
+                        all_cues=all_cues,protected=protected,canonical=canonical,limit=min(end,window_limit)):
+                    metadata.update(exchange_tail_seconds=round(placement['end']-cue['end'],4),
+                                    silence_limit=allowed,allowed_end=placement['end'])
                     continue
             placement['timing_overrun']=True
             if not any(i.get('cue')==cue['id'] for i in issues):
@@ -1845,8 +1875,9 @@ def retry_pitch_donors(cues, refused, picks, usable, turns, speech, origin, rate
         return {}
     originals = {c['id']: c for c in cues}
     def measured(c):
-        a = max(0, round((c['start']-origin)*rate))
-        b = min(len(speech), round((c['end']-origin)*rate), a+rate*6)
+        start, stop = (c.get('line_reference') or {}).get('source_interval') or (c['start'], c['end'])
+        a = max(0, round((start-origin)*rate))
+        b = min(len(speech), round((stop-origin)*rate), a+rate*6)
         return dict(c, f0_median_hz=_periodic_pitch(speech[a:b], rate))
     donors = [c for c in cues if c['id'] not in refused and not c.get('unclear')
               and not c.get('overlap_relaxed') and usable(c)
@@ -1939,6 +1970,15 @@ def recover_short_references(cues, refused, picks, turns, line_voices, speech, o
             and d.get('line_reference') and not (d.get('unclear') or d.get('overlapped') or d.get('turn_overlap'))]
     if not donors:return {}
     vectors={}
+    pitches={}
+    def pitch(c):
+        key=c['id']
+        if key not in pitches:
+            a,b=(c.get('line_reference') or {}).get('source_interval') or (c['start'],c['end'])
+            lo=max(0,round((a-origin)*rate))
+            hi=min(len(speech),round((b-origin)*rate),lo+6*rate)
+            pitches[key]=_periodic_pitch(speech[lo:hi],rate)
+        return pitches[key]
     budget=min(24,8+2*len(targets))
     proof={}
     def vector(a,b):
@@ -1955,7 +1995,9 @@ def recover_short_references(cues, refused, picks, turns, line_voices, speech, o
         # A tied raw turn requires independent agreement on the refined
         # speaker, a nearby matching pitch and a strong embedding match.
         tied=raw is None
-        if tied and (not label or not cue.get('overlap_relaxed')):continue
+        unheard=tied and not any(t['start']<cue['end'] and t['end']>cue['start'] for t in turns)
+        if tied and (not label or not (cue.get('overlap_relaxed') or unheard)):continue
+        if unheard and cue['end']-cue['start']<.45:continue
         candidates=[]
         for donor in donors:
             other=donor.get('local_speaker')
@@ -1968,8 +2010,13 @@ def recover_short_references(cues, refused, picks, turns, line_voices, speech, o
             f1,f2=cue.get('f0_median_hz'),donor.get('f0_median_hz')
             delta=abs(12*math.log2(f1/f2)) if f1 and f2 and f1>0 and f2>0 else None
             if tied:
-                if other!=label or gap>3 or delta is None or delta>3:continue
-                if not any(t['speaker']==source and min(cue['end'],t['end'])>max(cue['start'],t['start']) for t in turns):continue
+                if other!=label or gap>(2 if unheard else 3):continue
+                if not unheard and not any(t['speaker']==source and min(cue['end'],t['end'])>max(cue['start'],t['start']) for t in turns):continue
+                if unheard or delta is None:
+                    f1,f2=pitch(cue),pitch(donor)
+                    if not f1 or not f2:continue
+                    delta=abs(12*math.log2(f1/f2))
+                if delta>3:continue
             elif source!=raw:continue
             if cue.get('overlap_relaxed') and (not label or label!=other):continue
             if delta is not None and delta>5:continue
@@ -1996,7 +2043,8 @@ def recover_short_references(cues, refused, picks, turns, line_voices, speech, o
         picks[cue['id']]=dict(donor=donor,same_raw_label=not tied,gap_seconds=round(gap,3),pitch_mismatch=False,
             label_relation='same' if label and label==other else 'unknown',adjacent=gap<=2,
             borrower_local_speaker=label,donor_local_speaker=other)
-        proof[cue['id']]=dict(donor=donor['id'],similarity=round(score,3),raw_tie=tied,probe_span=list(interval))
+        proof[cue['id']]=dict(donor=donor['id'],similarity=round(score,3),raw_tie=tied,
+                              no_raw_turn=unheard,probe_span=list(interval))
     return proof
 
 
@@ -2499,6 +2547,10 @@ class ActorPipeline:
              'analysis_backend':'analysis-service' if self.analysis_service is not None else 'local-cpu'}]
         if protection:key_parts.append(protection.key)
         if first_pass is not None:key_parts.append(_fpf.record(first_pass))
+        from . import russian_corrections
+        review_doc = russian_corrections.document(self.config, source_channel_layout)
+        if review_doc:
+            key_parts.append({'review_sha256':hashlib.sha256(json.dumps(review_doc,sort_keys=True).encode()).hexdigest()})
         if caption_inputs is not None:key_parts.append(_ctf.key_part(caption_inputs))
         if fix_record is not None:key_parts.append(fix_record)
         unit_policy=({'version':_units.POLICY_VERSION,'helper_sha256':file_hash(Path(_units.__file__)),
@@ -2669,9 +2721,7 @@ class ActorPipeline:
             if reason:cue['unclear']=True;cue['nonverbal']=reason
         window_language=language['language']
         nonverbal_record={}
-        from . import russian_corrections
         edits = {}
-        review_doc = russian_corrections.document(self.config, source_channel_layout)
         for cue in cues:
             cue['language'],cue['language_from_audio']=cue_language(cue,language_spans,origin,window_language)
             if cue['language_from_audio'] and cue['language']=='en' and window_language!='en' and not cue.get('unclear'):
@@ -2707,6 +2757,9 @@ class ActorPipeline:
                 render_start=render_start,render_end=render_end,
                 issues=issues,merged_labels={i['speaker'] for i in issues if i.get('kind')=='possible_merged_speakers'},
                 caption_edge_pause=CAPTION_EDGE_PAUSE_SECONDS,fragment_seconds=policy_knobs['fragment_seconds'])
+            if review_doc or (canonical and isinstance(source_channel_layout,dict)
+                              and source_channel_layout.get('kevflix_youtube_id')):
+                cues=russian_corrections.split_exchanges(review_doc,cues,issues,canonical,render_start)
         # A performed foreign phrase can span several Russian ASR fragments.
         # Preserve the actor's delivery instead of synthesizing guessed words.
         for cue in cues:
@@ -3010,7 +3063,7 @@ class ActorPipeline:
                 report['film_speakers']={'state':film_state,'map':film_map,'lines':_film_speakers.annotate(cues,film_map),
                                          'covered_until':(film_artifact or {}).get('covered_until')}
             refused=report.get('line_reference_refusals') or {}
-            if refused and overlap_policy(self.config)['borrow_reference']:
+            if (refused or review_doc) and overlap_policy(self.config)['borrow_reference']:
                 def has_voice(other):
                     ident=other.get('speaker')
                     return isinstance(ident,str) and (ident in line_voices or
@@ -3018,9 +3071,14 @@ class ActorPipeline:
                 picks=choose_pure_reference_donors(active,set(refused),has_voice,turns,strict=True,
                     unknown_pitch_needs_same_label=overlap_policy(self.config)['donor_pitch_rule'])   # last resort: a PURE donor (same raw label, no contradicting refined label, no far pitch) or the line keeps its original audio
                 periodic=retry_pitch_donors(active,refused,picks,has_voice,turns,speech,origin,rate)
-                if periodic:report['second_pitch_matches']=periodic
                 evidence=recover_short_references(active,refused,picks,turns,line_voices,speech,origin,rate,
                     lambda samples:self._embedding(owner,samples))
+                if review_doc:
+                    matches=russian_corrections.match_actors(review_doc,active,refused,line_voices,picks)
+                    if matches:report['reviewed_actor_matches']=matches
+                    periodic={k:v for k,v in periodic.items() if k in picks and k not in matches}
+                    evidence={k:v for k,v in evidence.items() if k in picks and k not in matches}
+                if periodic:report['second_pitch_matches']=periodic
                 if evidence:report['short_reference_matches']=evidence
                 borrowed={}
                 for cue in active:
@@ -3029,11 +3087,11 @@ class ActorPipeline:
                     donor=pick['donor']
                     cue['voice_source'].update(mode='borrowed-reference',donor_cue_id=donor['id'],donor_speaker=donor['speaker'],
                         same_raw_label=pick['same_raw_label'],gap_seconds=pick['gap_seconds'],pitch_mismatch=pick['pitch_mismatch'],
-                        refused_reason=refused[cue['id']],label_relation=pick['label_relation'],adjacent=pick['adjacent'])
+                        refused_reason=refused.get(cue['id'],'reviewed-mixed-voice'),label_relation=pick['label_relation'],adjacent=pick['adjacent'])
                     cue['speaker']=donor['speaker']
                     borrowed[cue['id']]={'donor_cue_id':donor['id'],'donor_speaker':donor['speaker'],
                         'same_raw_label':pick['same_raw_label'],'gap_seconds':pick['gap_seconds'],'pitch_mismatch':pick['pitch_mismatch'],
-                        'refused_reason':refused[cue['id']],'label_relation':pick['label_relation'],'adjacent':pick['adjacent'],
+                        'refused_reason':refused.get(cue['id'],'reviewed-mixed-voice'),'label_relation':pick['label_relation'],'adjacent':pick['adjacent'],
                         'borrower_local_speaker':pick['borrower_local_speaker'],'donor_local_speaker':pick['donor_local_speaker']}
                 if borrowed:
                     issues[:]=[i for i in issues if not (i.get('kind')=='actor_reference_unavailable' and i.get('cue') in borrowed)]

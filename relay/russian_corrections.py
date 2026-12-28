@@ -1,4 +1,5 @@
 """Apply local, time-scoped Russian speech recognition corrections to translation inputs."""
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -100,6 +101,136 @@ def reviewed(doc, cues):
             continue
         indexed.setdefault(matches[0]['id'], []).append(item)
     return {key: values[0] for key, values in indexed.items() if len(values) == 1}
+
+
+def _continuation(cue, prior, render_start):
+    """Find extra source words revealed after the preceding window cut off mid-line."""
+    if render_start is None or len(prior) != 1 or not cue['start'] < render_start < cue['end']:
+        return None
+    take = prior[0]
+    if abs(take.get('source_start', -1) - cue['start']) > .15:
+        return None
+    prefix = re.findall(r'\w+', (take.get('source_text') or '').casefold())
+    if len(prefix) < 3:
+        return None
+    words = cue.get('words') or []
+    heard = []
+    for i, word in enumerate(words[:-1]):
+        heard.extend(re.findall(r'\w+', word['text'].casefold()))
+        if heard != prefix:
+            continue
+        onset = words[i+1]['start']
+        boundary = take['source_end']
+        if (abs(word['end']-boundary) <= .3 and onset >= max(boundary, take['end'], render_start)
+                and cue['end']-onset >= .65 and len(words)-i-1 >= 2):
+            return i+1
+        break
+    return None
+
+
+def split_exchanges(doc, cues, issues, committed=(), render_start=None):
+    """Separate a reviewed speaker change at an existing source word boundary.
+
+    Leave protected audio, recognition issues and ambiguous matches alone.
+    All words retain their measured times. Never create audio from the review.
+    """
+    matches = reviewed(doc, cues)
+    blocked = {i.get('cue') for i in issues if i.get('kind') != 'speaker_unresolved'}
+    children = {}
+    result = []
+    for cue in cues:
+        cut = matches.get(cue['id'], {}).get('split_at_word')
+        words = cue.get('words') or []
+        prior = [t for t in committed if t.get('source_start', t.get('start')) < cue['end']
+                 and t.get('source_end', t.get('end')) > cue['start']]
+        if prior:
+            # Keep prior takes immutable. Only an exact prefix can be separated.
+            cut = _continuation(cue, prior, render_start)
+        if (type(cut) is not int or not 0 < cut < len(words) or cue['id'] in blocked
+                or cue.get('language') not in ('ru', 'rus') or cue.get('basis') != 'audio'
+                or cue.get('caption_index') is not None or any(cue.get(k) for k in
+                    ('caption', 'unclear', 'overlapped', 'turn_overlap', 'nonverbal'))
+                or any(a < words[cut]['start'] and b > words[cut-1]['end']
+                       for a, b in cue.get('overlap_intervals', ()))
+                or any(w['start'] >= w['end'] for w in words)
+                or any(a['end'] > b['start'] for a, b in zip(words, words[1:]))
+                or abs(words[0]['start'] - cue['start']) > .01 or abs(words[-1]['end'] - cue['end']) > .01
+                or min(words[cut-1]['end'] - cue['start'], cue['end'] - words[cut]['start']) < .35
+                or ''.join(w['text'] for w in words).strip() != cue['text'].strip()):
+            result.append(cue)
+            continue
+        for part in (words[:cut], words[cut:]):
+            a, b = part[0]['start'], part[-1]['end']
+            text = ''.join(w['text'] for w in part).strip()
+            key = hashlib.sha256(('%0.3f:%0.3f:%s' % (a, b, text)).encode()).hexdigest()[:24]
+            row = dict(cue, id=key, words=part, text=text, start=a, end=b, speech_start=a, speech_end=b,
+                       cue_seconds=b-a, split_parent=cue['id'], speaker=cue.get('speaker') if prior else None,
+                       split_reason='committed_prefix' if prior else 'reviewed_exchange', f0_median_hz=None)
+            overlaps = [[max(a, x), min(b, y)] for x, y in cue.get('overlap_intervals', ()) if x < b and a < y]
+            row.update(overlap_intervals=overlaps, overlap_seconds=sum(y-x for x, y in overlaps))
+            if not overlaps:
+                row.pop('overlap_relaxed', None)
+            for name in ('dialogue_unit', 'source_cue_ids', 'source_intervals', 'local_speaker',
+                         'voice_source', 'line_reference', 'film_speaker'):
+                row.pop(name, None)
+            result.append(row)
+            children.setdefault(cue['id'], []).append(key)
+    if children:
+        issues[:] = [dict(item, cue=child, reviewed_parent=item['cue']) if child else item
+                     for item in issues for child in children.get(item.get('cue'), [None])]
+    return result
+
+
+def match_actors(doc, cues, refused, voices, picks):
+    """A reviewed actor can reuse a clean line from the same analysis window.
+
+    Both entries must match this upload by time and source words. Only an
+    already admitted own-line sample is eligible, never a borrowed voice.
+    """
+    matches = reviewed(doc, cues)
+    roles = {k: r['actor'] for k, r in matches.items() if type(r.get('actor')) is int and 1 <= r['actor'] <= 128
+             and r.get('kind') != 'song'}
+    def clean(c):
+        span = c['line_reference'].get('source_interval')
+        if not span or len(span) != 2:
+            return False
+        a, b = span
+        return not any(x < b and a < y for x, y in c.get('overlap_intervals', ()))
+    donors = [c for c in cues if c['id'] in roles and matches[c['id']].get('sample') is True
+              and c['id'] not in refused and c.get('speaker') in voices and c.get('line_reference')
+              and not any(c.get(k) for k in ('unclear', 'overlapped', 'turn_overlap')) and clean(c)]
+    evidence = {}
+    already_lending = {p['donor']['id'] for p in picks.values()}
+    for cue in cues:
+        key = cue['id']
+        item = matches.get(key, {})
+        # A separately reviewed mixed take can have an approved own clip
+        # but contain the preceding actor at its edge. Never form a chain.
+        replace = (item.get('use_sample') is True and item.get('sample') is not True
+                   and key not in already_lending and key not in refused and cue.get('speaker') in voices)
+        if (key not in roles or not (replace or refused.get(key) in ('reference_too_short', 'reference_not_one_raw_speaker'))
+                or any(cue.get(k) for k in ('unclear', 'overlapped', 'turn_overlap'))):
+            continue
+        if key in picks and roles.get(picks[key]['donor']['id']) not in (None, roles[key]):
+            picks.pop(key)
+        choices = []
+        for other in donors:
+            if roles[other['id']] != roles[key]:
+                continue
+            gap = max(0., cue['start'] - other['end'], other['start'] - cue['end'])
+            if gap <= 25:
+                choices.append((gap, other))
+        if not choices:
+            continue
+        gap, donor = min(choices, key=lambda pair: pair[0])
+        cue['reviewed_actor'] = roles[key]
+        donor['reviewed_actor'] = roles[key]
+        donor['reviewed_sample'] = True
+        picks[key] = dict(donor=donor, same_raw_label=False, gap_seconds=round(gap, 3),
+                          pitch_mismatch=None, label_relation='reviewed-actor', adjacent=gap <= 2,
+                          borrower_local_speaker=cue.get('local_speaker'), donor_local_speaker=donor.get('local_speaker'))
+        evidence[key] = donor['id']
+    return evidence
 
 
 def classify(doc, cues, evidence):

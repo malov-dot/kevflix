@@ -139,7 +139,16 @@ def borrowed_voice(cue, voices, all_cues):
     donor = all_cues.get(donor_id)
     if not isinstance(donor, dict) or donor.get('speaker') != ident:
         return None
-    if _ambiguous_overlap(cue) and (not _refined_label(cue) or _refined_label(cue) != _refined_label(donor)):
+    if source.get('label_relation') == 'reviewed-actor':
+        # Both local annotations are matched against the Russian words and timestamp
+        # of this upload. The source voice still needs its original admission above.
+        role = cue.get('reviewed_actor')
+        if (type(role) is not int or not 1 <= role <= 128 or type(donor.get('reviewed_actor')) is not int
+                or donor['reviewed_actor'] != role or donor.get('reviewed_sample') is not True
+                or any(c.get('language') not in ('ru', 'rus') or c.get('turn_overlap')
+                       or c.get('unclear') or c.get('overlapped') for c in (cue, donor))):
+            return None
+    elif _ambiguous_overlap(cue) and (not _refined_label(cue) or _refined_label(cue) != _refined_label(donor)):
         return None
     return voice
 

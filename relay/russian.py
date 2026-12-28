@@ -788,6 +788,10 @@ _CALLED_NAME = re.compile(r'(?<![\w-])(%s)(?=\s*(?:[,!?.…]|$))' % '|'.join(_CA
 
 def normalize(text):
     """Normalize spoken quantities and polite address for the translator."""
+    # Older courtship dialogue. Recognition sometimes drops the ending of
+    # "дочерью". Spell out the reciprocal sense for the English translator.
+    text = re.sub(r'\bмы\s+любимся\s+с\s+вашей\s+(?:дочерью|дочкой|дочь)\b',
+                  'мы с вашей дочерью любим друг друга', text, flags=re.I)
     # A colloquial intensifier before love + its object. Literal love of
     # death, a quoted noun, or a sentence ending at the verb stays intact.
     text = re.sub(r'\b(я|ты|мы|вы|он|она|они)\s+смерть\s+(?:как\s+)?'
