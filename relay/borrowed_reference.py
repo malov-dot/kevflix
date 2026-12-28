@@ -16,6 +16,7 @@ A borrow is admitted only when all of these hold (anything else keeps the review
 from __future__ import annotations
 
 import math
+from .dialogue_units import non_english_source
 
 REFUSAL = 'line reference belongs to another cue'
 MODE = 'borrowed-reference'
@@ -123,6 +124,71 @@ def choose_reference_donors(cues, refused_ids, usable, speech_regions, *, max_ga
     return picks
 
 
+def stabilize_scene(cues, voices, picks, turns, reviewed_ids, measure_pitch, similarity, refused):
+    """Keep short replies on one clean, admitted voice within a scene.
+
+    Local speaker IDs are recycled across windows. Never retain one across
+    calls or follow a borrowed voice to another donor.
+    """
+    groups = {}
+    lending = {p['donor']['id'] for p in picks.values()}
+    for cue in cues:
+        cid = cue['id']
+        source = cue.get('voice_source') or {}
+        role = source.get('bank_ident')
+        label = _refined_label(cue)
+        if (not role or not label or cid in reviewed_ids or cid in picks
+                or not non_english_source(cue.get('language'))
+                or source.get('line_reason') == 'merged_label'
+                or source.get('bind_reason') not in ('bound_existing', 'new_identity')
+                or any(cue.get(k) for k in ('unclear', 'overlapped', 'turn_overlap', 'overlap_relaxed',
+                                             'overlap_intervals', 'singing', 'nonverbal'))
+                or cue.get('speaker') != 'line-' + cid):
+            continue
+        if cid in refused:
+            if refused[cid] != 'reference_too_short' or cue['end']-cue['start'] < .5:
+                continue
+            span = (cue['start'], cue['end'])
+        else:
+            if cue['speaker'] not in voices:
+                continue
+            span = (cue.get('line_reference') or {}).get('source_interval')
+        if not span or len(span) != 2 or span[1] <= span[0]:
+            continue
+        raw = _dominant_raw_label(cue, turns)
+        if not raw or any(t['speaker'] != raw and t['start'] < span[1] and span[0] < t['end'] for t in turns):
+            continue
+        groups.setdefault((role, label, raw), []).append((0. if cid in refused else span[1]-span[0], cue))
+    matched = {}
+    for (_, label, _), group in groups.items():
+        if len(group) < 2:
+            continue
+        length, donor = max(group, key=lambda pair: min(pair[0], 5.))
+        if length < 1.6:
+            continue
+        hz = measure_pitch(donor)
+        if not hz:
+            continue
+        for seconds, cue in group:
+            key = cue['id']
+            if cue is donor or key in lending or seconds >= min(2.5, length):
+                continue
+            gap = max(0., donor['start']-cue['end'], cue['start']-donor['end'])
+            if gap > 12:
+                continue
+            pitch = measure_pitch(cue)
+            if not pitch or abs(12*math.log2(pitch/hz)) > 3:
+                continue
+            score = similarity(cue, donor)
+            if score is None or not .64 <= score <= 1.00001:
+                continue
+            picks[key] = dict(donor=donor, same_raw_label=True, gap_seconds=round(gap, 3),
+                              pitch_mismatch=False, label_relation='scene', adjacent=gap <= 2,
+                              borrower_local_speaker=label, donor_local_speaker=label)
+            matched[key] = dict(donor=donor['id'], source_hz=pitch, donor_hz=hz, cosine=round(score,4))
+    return matched
+
+
 def borrowed_voice(cue, voices, all_cues):
     """The donor's admitted voice when `cue` legitimately borrows it, else None."""
     if not isinstance(cue, dict) or cue.get('unclear') or cue.get('overlapped'):
@@ -146,6 +212,13 @@ def borrowed_voice(cue, voices, all_cues):
         if (type(role) is not int or not 1 <= role <= 128 or type(donor.get('reviewed_actor')) is not int
                 or donor['reviewed_actor'] != role or donor.get('reviewed_sample') is not True
                 or any(c.get('language') not in ('ru', 'rus') or c.get('turn_overlap')
+                       or c.get('unclear') or c.get('overlapped') for c in (cue, donor))):
+            return None
+    elif source.get('label_relation') == 'scene':
+        if (not source.get('same_raw_label') or source.get('pitch_mismatch') is not False
+                or not source.get('bank_ident') or source['bank_ident'] != (donor.get('voice_source') or {}).get('bank_ident')
+                or not _refined_label(cue) or _refined_label(cue) != _refined_label(donor)
+                or any(not non_english_source(c.get('language')) or c.get('turn_overlap') or c.get('overlap_intervals')
                        or c.get('unclear') or c.get('overlapped') for c in (cue, donor))):
             return None
     elif _ambiguous_overlap(cue) and (not _refined_label(cue) or _refined_label(cue) != _refined_label(donor)):

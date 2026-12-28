@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from relay import producer_policy as policy, segment_join
+from relay import buffer_policy, producer_policy as policy, segment_join
 from relay.tv import TVService, _PlexLoudnessOwner
 from relay.process import Cancelled
 
@@ -64,6 +64,46 @@ class PlexStart(unittest.TestCase):
         self.ready.append(dict(idx=3, state="ready", payload={"mode":"no-dialogue"}, updated=141))
         self.assertEqual(policy.produce(self.s,self.store,jobs,{},160), [])
         self.assertEqual(policy.mux_production_limit(self.s,100), 18)
+
+    def test_youtube_can_bank_audio_only_while_playing_this_epoch(self):
+        s = self.s
+        s.update(yt_range=True, position=35, segments={7:"playing"}, state="playing")
+        self.assertEqual(policy.audio_production_limit(s, 100), 4)
+        buffer_policy.note_heartbeat(s, 35, "playing", 100)
+        self.assertEqual(policy.audio_production_limit(s, 100), 8)
+        self.assertEqual(policy.audio_production_limit(dict(s, yt_muxed_input=True), 100), 4)
+        self.assertEqual(policy.audio_production_limit(s, 6), 6)
+        self.assertEqual(policy.mux_production_limit(s, 100), 24)
+        for change in (dict(paused_intent=True), dict(state="paused"), dict(state="buffering"),
+                       dict(state="ended"), dict(epoch=4), dict(dub=False)):
+            with self.subTest(change=change):
+                self.assertEqual(policy.audio_production_limit(dict(s, **change), 100), 4)
+        self.assertEqual(policy.audio_production_limit(dict(s, yt_range=False), 100), 100)
+        self.assertEqual(policy.audio_production_limit(dict(s, plex_window_seconds=60), 100), 5)
+
+    def test_youtube_requests_stay_bounded_and_nearest_first(self):
+        self.s.update(yt_range=True, position=12, state="playing", beta_started=True, beta_epoch=3)
+        self.cfg["actor_beta_producer_queue"] = 2
+        def request(job, idx, priority):
+            self.ready.append(dict(idx=idx, state="pending", priority=priority))
+        jobs = SimpleNamespace(request=request)
+        def tick(now):
+            return policy.produce(self.s, self.store, jobs, self.cfg, now, lookahead=2)
+        self.assertEqual(tick(100), [1, 2])
+        self.assertEqual(tick(102), [])
+        for i in (3, 5):
+            for row in self.ready:
+                row["state"] = "ready"
+            self.assertEqual(tick(100 + 2*i), [i, i+1])
+        for row in self.ready:
+            row["state"] = "ready"
+        self.assertEqual(tick(120), [])
+        self.s.update(position=45, paused_intent=True)
+        self.assertEqual(tick(130), [])
+        self.s["paused_intent"] = False
+        self.assertEqual(tick(140), [7])
+        priorities = [r["priority"] for r in self.ready[1:]]
+        self.assertEqual(priorities, sorted(priorities))
 
     def test_resume_does_not_need_a_minute(self):
         self.s.update(position=41.5, start_index=8)

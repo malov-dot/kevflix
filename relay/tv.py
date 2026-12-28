@@ -594,6 +594,7 @@ class TVService:
         route = _ystream.RangeSession(source.media_dir, source.range_inputs(info["video_id"]), metadata)
         try:
             spec = {"compatibility": True, "yt_range": True, "yt_stream": True,
+                    "yt_muxed_input": route.audio_index == 1,
                     "segment_seconds": int(self._yt_opt("stream_segment_seconds")),
                     "yt_wait_dub": bool(info["dub_default"]), "title": info["title"],
                     "youtube": {"id": info["video_id"], "language": info["language"],

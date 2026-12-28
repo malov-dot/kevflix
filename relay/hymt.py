@@ -246,17 +246,16 @@ def rules_first(text):
 
 def message(text, language, words=None, fuller=None, topic='', before='', after=''):
     """The user message for one line: the conversation around it as background, then what a dub needs."""
-    background = ['Spoken conversation, written down by a speech recognizer; a word may be misheard.']
+    background = ['Spoken dialogue transcribed by ear. A word can be misheard. Use the surrounding conversation to resolve sound-alikes.']
     if topic:
         background.append('Situation: %s.' % topic)
     if before:
         background.append('Just before: ' + before)
     if after:
         background.append('Just after: ' + after)
-    tasks = ['A voice actor will speak this: use natural, idiomatic spoken English with contractions, never word for word.',
-             'Translate every sentence, the short ones and exclamations too; none may be missing. Keep the full meaning, the tone, names, '
-             'numbers, who does what to whom, and who is a man or a woman. Family words keep their exact meaning. '
-             'Leave out only stutters and repeated filler words.']
+    tasks = ['Write natural spoken English for a voice actor. Match the register and emotion. Use English equivalents for idioms and terms of affection.',
+             'Keep every sentence and reply, including questions, exclamations, negatives, names, numbers, family relationships, who is a man or a woman and who does what to whom. '
+             'Use contractions. Omit only stutters and empty fillers. Do not add information.']
     if words and fuller:
         tasks.append('Use between %d and %d words.' % (min(words, fuller), max(words, fuller)))
     elif words:

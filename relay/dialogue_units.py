@@ -21,6 +21,70 @@ SLACK_VERSION = 'silence-slack-v1'
 BANK_REFERENCE_MIN_SECONDS = 3.0
 
 
+def non_english_source(language):
+    """Only apply dub timing to identified non-English speech."""
+    code = str(language or '').strip().lower().replace('_', '-').split('-')[0]
+    return bool(re.fullmatch('[a-z]{2,3}', code)) and code not in ('en', 'eng', 'und', 'mul', 'zxx')
+
+
+def add_dialogue_context(rows, cues):
+    """Give short, ambiguous replies one neighbour on either side.
+
+    Russian already has its own longer context. Never mix languages or
+    join the words of different speakers into the text to be spoken.
+    """
+    by_id = {c['id']: c for c in cues}
+    rows = sorted((r for r in rows if r['id'] in by_id), key=lambda r:by_id[r['id']]['start'])
+    for i, row in enumerate(rows):
+        language = row['language']
+        if not non_english_source(language) or language in ('ru', 'rus'):
+            continue
+        short = len(row['text']) <= 72 and len(row['text'].split()) <= 9
+        cue = by_id[row['id']]
+        for j, name in ((i-1, 'before'), (i+1, 'after')):
+            if not 0 <= j < len(rows) or rows[j]['language'] != language:
+                continue
+            other = by_id[rows[j]['id']]
+            gap = max(cue['start'], other['start']) - min(cue['end'], other['end'])
+            continued = (name=='after' and not _sentence_final(row['text']))
+            if (short or continued) and -.1 <= gap <= (4. if continued else 2.5) and 0 < len(rows[j]['text']) <= 120:
+                row[name] = rows[j]['text']
+
+
+
+def recover_early_onsets(cues, turns, start, end, voiced):
+    """Recover an isolated first syllable when the word tracker starts late.
+
+    Use continuous vocal activity through the word onset, within one
+    diarized turn. Leave the word transcript and its timestamps untouched.
+    Stay away from window joins, caption targets and other actors.
+    """
+    for c in cues:
+        t = c['start']
+        if (not non_english_source(c.get('language')) or not start+1 < t < c['end'] < end-.5
+                or c.get('basis') != 'audio' or c.get('caption_index') is not None
+                or c['end']-t < .75 or not c.get('words')
+                or abs(c['words'][0]['start']-t) > .02
+                or any(c.get(k) for k in ('unclear','overlapped','turn_overlap','overlap_intervals',
+                                           'singing','nonverbal','caption','split_parent'))):
+            continue
+        holders = [r for r in turns if .15 <= t-r['start'] <= .4 and r['end'] >= t+.35]
+        if len(holders)!=1:
+            continue
+        turn=holders[0]
+        a=turn['start']
+        if (not turn.get('speaker') or any(r is not turn and r['end']>a-.12 and r['start']<t+.15 for r in turns)
+                or any(r is not c and r['end']>a-.12 and r['start']<t+.15 for r in cues)):
+            continue
+        # Do not erase a distinct short reply before the dubbed word.
+        pieces=voiced(a,t+.14)
+        if len(pieces)!=1 or pieces[0][0]>a+.06 or pieces[0][1]<t+.10:
+            continue
+        onset=max(a,pieces[0][0])
+        c.update(start=onset, speech_start=onset, speech_end=c.get('speech_end',c['end']),
+                 original_word_onset=t, cue_seconds=c['end']-onset)
+
+
 def _span(item):
     a, b = float(item['start']), float(item['end'])
     if not math.isfinite(a) or not math.isfinite(b) or b <= a:
@@ -410,6 +474,15 @@ is NOT sentence-final, i.e. when one sentence is demonstrably still open, and ne
             # ordinary 12 s ceiling instead of the stub ceiling.
             completes = open_head and _completes_sentence(following['text'])
             gap_limit = (max(fragment_gap, fragment_unit_seconds) if completes else fragment_gap) if stub else SENTENCE_BREATH_SECONDS if continued else .6
+            # A sentence tail can be a separate line even with the same
+            # speaker and lower-case ASR. Joining over a multi-second pause puts
+            # its English at the front, then removes the later voice in silence.
+            # Keep the ordinary fragment allowance and tiny word repairs.
+            if (completes and non_english_source(previous.get('language'))
+                    and non_english_source(following.get('language'))
+                    and float(previous['end']) - float(raw[index]['start']) >= .5
+                    and float(following['end']) - float(following['start']) >= .5):
+                gap_limit = min(gap_limit, max(fragment_gap, 1.4))
             span_limit = (12 if completes else fragment_unit_seconds) if stub else 12
             if (_caption_key(following) is not None or conflict
                     or following.get('unclear') or previous.get('unclear')

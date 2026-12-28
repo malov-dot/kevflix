@@ -19,7 +19,9 @@ The rules, each of them tested (tests/fit/test_slot_fill.py):
     replay, no listening): the English pace of the 414 long takes (>= 4 words, >= 1.5 s) is 3.24 words/s (P10 2.26, P5 1.99)
     and the actors' own Spanish pace is 2.84 words/s (P25 2.14). Slowing the 166 comparable short lines by up to x1.18 puts
     their median at 2.82 words/s -- the actors' own median -- and leaves 33 of them (20 %) below the natural English P10,
-    against 14 (8 %) before; x1.25 would leave 41 and x1.35 54 (33 %). The factor needed to fill the span exactly is
+    against 14 (8 %) before; x1.25 would leave 41 and x1.35 54 (33 %). Fast English dubs of non-English speech may use
+    up to x1.30 with slot_fill_adaptive_dub enabled if they would still run at least 165 words/minute and leave a substantial hole at x1.18.
+    An explicit cap always wins. The factor needed to fill the span exactly is
     1.16 / 1.23 / 1.39 / 1.61 / 1.85 at P10 / 25 / 50 / 75 / 90 of the 193 short lines, so x1.18 closes 28 of them in full,
     x1.25 53 and x1.35 85; 108 lines (184 of the 238 s) need more than x1.35, which slowing cannot honestly give (that is the
     second lever, ``fuller_retranslation``). The cap is the owner's knob, to be raised only after listening;
@@ -112,6 +114,7 @@ def settings(beta):
     beta = beta if given else {}
     return {'enabled': given and beta.get('slot_fill') is not False,
             'max_slowdown': _number(beta, 'slot_fill_max_slowdown', DEFAULT_MAX_SLOWDOWN, 1.0, MAX_SLOWDOWN_CEILING),
+            'adaptive_dub': beta.get('slot_fill_adaptive_dub') is True and 'slot_fill_max_slowdown' not in beta,
             'tolerance': _number(beta, 'slot_fill_tolerance_seconds', TOLERANCE_SECONDS, 0., 2.),
             'short_seconds': _number(beta, 'slot_fill_short_seconds', SHORT_TAKE_SECONDS, 0., 3.),
             'short_min_gap': _number(beta, 'slot_fill_short_min_gap_seconds', SHORT_MIN_GAP_SECONDS, 0., 5.),
@@ -164,6 +167,12 @@ def plan(take_seconds, span_seconds, window_seconds, *, words=None, cfg=None):
     if gap <= cfg['tolerance']:
         return dict(record, reason='fills_slot')
     cap = cfg['max_slowdown']
+    # Leave short replies and normal-paced lines alone. Only spend the extra
+    # time on English that is still rushed after the usual one-pass stretch.
+    if (cfg.get('dubbed') and cfg.get('adaptive_dub') and (words or 0) >= 5
+            and target - take * cap >= .5):
+        cap = max(cap, min(1.30, words / (take * 2.75)))
+        record['max_slowdown'] = cap
     if take < cfg['short_seconds'] and (words is None or words <= SHORT_WORDS):
         if gap < cfg['short_min_gap']:
             return dict(record, reason='short_interjection')

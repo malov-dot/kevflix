@@ -421,6 +421,14 @@ def _untranslated_source_text(english, source):
     return len(source_plain) >= 8 and count < len(source_plain) / 2 and share >= 0.5 and not looks_english
 
 
+def _patronymic_address(source, english):
+    """A given name and patronymic spoken on their own stay names in English."""
+    return (re.fullmatch(r'[А-ЯЁ][а-яё]{1,}\s+[А-ЯЁ][а-яё]+(?:ович|евич|овна|евна|ична|инична)[.!?,…]*',
+                         source.strip()) is not None and
+            re.fullmatch(r"[A-Z][a-z']+\s+[A-Z][a-z']+(?:ovich|evich|ovna|evna|ichna)[.!?,…]*",
+                         english.strip()) is not None)
+
+
 def translation_artifact_reason(english, source=None):
     """'translator_meta_text' when the English that would be spoken is the model's commentary ("In the Russian sentence
     provided, there is no actual sentence to translate"), 'transliteration_not_translation' when it is the Russian source
@@ -441,7 +449,7 @@ def translation_artifact_reason(english, source=None):
             words = re.findall(r"[a-z]+(?:'[a-z]+)?", english.casefold())
             if len(src) >= 16 and eng and sum(1 for w in words if w in _EN_WORDS) <= 1:    # real English words => a translation
                 import difflib
-                if difflib.SequenceMatcher(None, src, eng).ratio() >= 0.8:
+                if difflib.SequenceMatcher(None, src, eng).ratio() >= 0.8 and not _patronymic_address(source, english):
                     return 'transliteration_not_translation'
         if _untranslated_source_text(english, source if isinstance(source, str) else None):
             return 'untranslated_source_text'
@@ -543,10 +551,18 @@ def nonverbal_audio_reason(features, events, *, text=None, duration=None, chant_
         singing = max(ev.get(k, 0.) for k in SING_LABELS)
         # A background choir is common under spoken dialogue. Require strong
         # speech, several words and changing pitch before preferring the voice.
-        sentence = len(re.findall(r'\b[а-яё]{2,}\b', text or '', re.I)) >= 4
+        words = len(re.findall(r'[^\W\d_]+', text or ''))
+        sentence = words >= 4 or len(re.findall(r'[\u3040-\u30ff\u3400-\u9fff]', text or '')) >= 10
         foreground = (sentence and speech is not None and speech >= .60 and
                       speech >= 2 * singing and rng is not None and float(rng) >= 7
                       and hold < .65 and float(duration or 0) >= 1.3)
+        # A weak singing label under a clear spoken phrase needn't mute
+        # dialogue. Retain songs with held notes and low-voicing chants.
+        if (sentence and speech is not None and speech >= .46 and speech >= 2.3 * singing
+                and float(duration or 0) >= 1.5 and vf >= .25 and rng is not None):
+            foreground = foreground or (float(rng) >= 7 and hold < .4) or (
+                words >= 7 and speech >= 3 * singing and ev.get('Music',0.) < .1
+                and float(rng) >= 3 and hold < .65)
         if singing >= SING_LABEL_MIN and not foreground:
             return 'singing_label'
         # 3 a long held steady note

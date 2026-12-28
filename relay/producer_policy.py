@@ -384,11 +384,26 @@ def mux_limit(session, limit, cfg):
 
 
 def production_limit(session, total):
+    """The video range and its matching audio, also the hard limit for the start gate."""
     if not session.get("yt_range"):
         return total
-    # A paused TV must not keep fetching the rest of a film. Two future windows
-    # cover actor preparation while the current one plays.
     return min(total, int(session["position"] // audio_seconds(session)) + 3)
+
+
+def audio_production_limit(session, total):
+    """Bank up to four extra audio windows (at most two minutes) during active YouTube dubbing.
+
+    Quiet passages can otherwise leave the actor worker idle for most of each
+    window, just before dense speech needs more than real time. Keep the video
+    range, startup, seek and pause limits independent of that extra work.
+    """
+    normal = production_limit(session, total)
+    if (not session.get("yt_range") or session.get("yt_muxed_input")
+            or not session.get("plex_window_seconds") or not session.get("dub")
+            or session.get("state") != "playing" or session.get("paused_intent")
+            or not session.get("beta_started") or session.get("beta_epoch") != session.get("epoch", 0)):
+        return normal
+    return min(total, normal + min(4, int(120 // audio_seconds(session))))
 
 
 def mux_production_limit(session, total):
@@ -417,9 +432,9 @@ def _quiet_intro_complete(session, store, states, rows):
 
 
 def produce(session, store, jobs, cfg, now, lookahead=0):
-    """Bounded production toward EOF, independent of viewer pause. Each coordinator.request also queues
+    """Produce toward EOF for files and within a moving limit for range streams. Each coordinator.request also queues
     `lookahead` following chunks; in-flight is re-read from the store after every request so the real
-    pending count (including lookahead) never exceeds producer_queue. The bound is concurrency, never distance."""
+    pending count (including lookahead) never exceeds producer_queue."""
     if not session.get("job_id") or now - session.get("producer_at", 0) < PRODUCE_EVERY:
         return []
     session["producer_at"] = now
@@ -427,7 +442,7 @@ def produce(session, store, jobs, cfg, now, lookahead=0):
     seg = audio_seconds(session)
     if session.get("yt_range"):
         lookahead = 0  # Coordinator.request adds no implicit windows for range sessions.
-    total = production_limit(session, int(math.ceil(session["duration"] / seg)))
+    total = audio_production_limit(session, int(math.ceil(session["duration"] / seg)))
     start = int(session["position"] // seg)
     requested = []
     states, rows = chunk_states(store, session["job_id"])

@@ -48,7 +48,7 @@ from .movie_faults import MovieConfigurationError,MovieContentFallback
 from .timing import schedule_lines
 from .resource_budget import ResourceYield
 from .actor_reference import make_reference,make_pure_reference,validate_reference_file,validate_reference_audio
-from .borrowed_reference import choose_reference_donors as choose_pure_reference_donors
+from .borrowed_reference import choose_reference_donors as choose_pure_reference_donors, stabilize_scene
 from .dialogue_ledger import (DialogueLedger,ProtectionLedger,add_utterance,merge_spans,
                               persisted_protection_issues,protection_rows,protection_scope,take_span)
 from .verified_speech import critical_readback_changes
@@ -542,11 +542,17 @@ def rewording_changes(english,shorter):
     return [x for x in critical_readback_changes(english,shorter) if x!='negation_changed' or negative[0]!=negative[1]]
 
 
-def keeps_the_line(source,english,shorter):
+def keeps_the_line(source,english,shorter,language='ru'):
     """A shorter wording is used only when it is shorter, still asks what was asked and changes nothing critical."""
+    # A budget can cause an otherwise fluent translation to discard an
+    # entire reply or a name. Check the full English before accepting it.
+    clauses=lambda s: len(re.findall(r'[.!?]+\s+(?=[A-Z])',s))
+    if clauses(shorter)<clauses(english):return False
+    names=re.findall(r"(?<=[a-z,] )([A-Z][a-z]{2,})\b",english)
+    if any(not re.search(r'\b'+name+r'\b',shorter,re.I) for name in names):return False
     return (0<english_word_count(shorter)<english_word_count(english) and not translation_artifact_reason(shorter,source)
             and ('?' not in english or '?' in shorter) and not rewording_changes(english,shorter)
-            and not russian.problem(source,shorter))
+            and (language not in ('ru','rus') or not russian.problem(source,shorter)))
 
 
 def shorter_spoken_budget(english,seconds,window):
@@ -673,7 +679,7 @@ def missing_tail_words(intended,heard):
     return missing[::-1]
 
 
-def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS,shorten_first=False):
+def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS,shorten_first=False,pitch_distance=None):
     """(path,receipt) is a take already passed through fit_rendered_take. It is accepted when it fits `window` and, if a
     `check(path,receipt) -> {'critical': bool, 'error': float}` (readback) is given, reads back with no critical change, an
     ordinary word error <= READBACK_ORDINARY_ERROR and, when the verdict also carries the readback transcript
@@ -727,12 +733,22 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         if isinstance(shorter,str) and shorter.strip() and shorter.strip()!=str(receipt.get('requested_text') or '').strip():
             for seed in concise_seeds:
                 if attempt(seed,shorter.strip()):break
+                if clear_but_word_limited(attempts[-1][0],shorter):break
+    def clear_but_word_limited(entry,text):
+        # A second seed cannot get this many words below the rate limit even
+        # using the entire window. Only skip it for an exact, unsped readback.
+        if not shorten_first or not text:return False
+        words=english_word_count(text)
+        return (words>=5 and words>3.1*window and
+                entry.get('tail_ok') is True and not entry['overrun'] and
+                not entry['critical'] and entry['error']==0 and entry['factor']<=1.)
     initial=attempts[0][0]
     tried_shorter=shorten_first and concise is not None and (initial['fast'] or initial['overrun'])
     if tried_shorter:try_shorter()
     for seed in seeds:
         if seed==primary:continue
         if attempts[-1][0]['accepted']:break
+        if clear_but_word_limited(initial,receipt.get('requested_text')):break
         attempt(seed)
     usable=[item for item in attempts if item[1] is not None]
     if not tried_shorter and concise is not None and all(item[0]['overrun'] for item in usable):
@@ -745,6 +761,21 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         item[0]['factor'],item[0]['error'] if target else 0,
         abs(item[0]['seconds']-target) if target else 0,item[0]['seconds']))
     if len(attempts)==1:return best[1]
+    # A retry already exists. Prefer a materially closer pitch for the same
+    # words only if readback, tempo demand and the timing gate do not regress.
+    if pitch_distance and not best[0]['critical'] and not best[0]['overrun']:
+        peers=[item for item in usable if item[2]==best[2] and not item[0]['critical']
+               and not item[0]['overrun'] and item[0]['error']<=best[0]['error']
+               and item[0].get('tail_ok') is True and item[0]['fast']<=best[0]['fast']
+               and item[0]['factor']<=best[0]['factor']+.02]
+        if len(peers)>1 and best[0].get('tail_ok') is True:
+            for entry,take,_ in peers:
+                entry['pitch_delta_st']=pitch_distance(take[0])
+            current=best[0].get('pitch_delta_st')
+            if current is not None and 3<=current<=9:
+                closer=[item for item in peers if item[0]['pitch_delta_st'] is not None
+                        and item[0]['pitch_delta_st']<=current-1.5]
+                if closer:best=min(closer,key=lambda item:item[0]['pitch_delta_st'])
     chosen=dict(best[1][1],seed_retry={'window':round(window,3),'chosen_seed':best[0]['seed'],'accepted':best[0]['accepted'],
                                      'attempts':[item[0] for item in attempts]})
     if best[2] is not None:chosen['concise']={'text':best[2],'requested':receipt.get('requested_text')}
@@ -1549,7 +1580,8 @@ def exchange_tail(cue, following, placement, next_placement, metadata, *, all_cu
     """
     a, b = cue['end'], placement['end']
     if (not 0 < b-a <= .1801 or b > limit or abs(following['start']-a) > .001
-            or any(c.get('language') not in ('ru','rus') or c.get('unclear') for c in (cue, following))
+            or cue.get('language') != following.get('language')
+            or any(not _units.non_english_source(c.get('language')) or c.get('unclear') for c in (cue, following))
             or placement.get('timing_overrun') or next_placement.get('timing_overrun')
             or next_placement['start'] < b + TIGHT_GAP_SECONDS - .0001
             or next_placement['start'] > following['start'] + .24
@@ -1586,7 +1618,12 @@ def schedule_with_silence_slack(schedule,*,report,all_cues,analysis_origin,analy
             if placement['end']<=allowed+.0001:continue
             # Preserve the existing early-start allowance and prior-take gap.
             # A narrower slot can move a take earlier; it never crosses a wall.
-            floor=max(origin,placements[index-1]['end']+.04) if index else origin
+            gap=.04
+            if (index and cues[index-1]['id'] not in canonical_ids
+                    and all(_units.non_english_source(c.get('language')) and not c.get('unclear')
+                            for c in (cues[index-1],cue))):
+                gap=TIGHT_GAP_SECONDS
+            floor=max(origin,placements[index-1]['end']+gap) if index else origin
             if not any(i.get('cue')==cue['id'] for i in issues):
                 try:
                     retry,problems=schedule([cue],[duration],origin=floor,end=min(end,allowed+.04),protected=protected)
@@ -1708,7 +1745,7 @@ def dominant_reference_label(cue,speech_regions):
 SPEECH_SPAN_CLIP_SECONDS=.15     # F14: how far a short line's speech span may stick out of the detector turn that holds it
 
 
-def clip_speech_span_to_turn(cue,turns,tolerance=SPEECH_SPAN_CLIP_SECONDS):
+def clip_speech_span_to_turn(cue,turns,tolerance=None):
     """F14. A short line (speech span under one second, so it needs the reference extension) whose span sticks out of the
     detector turn holding it by at most `tolerance` seconds is clipped to that turn. 'The turn contains the line' (the test of
     line_reference_plan's extension and of the reviewed gate) is then decided by the detector's own edges, not by a recognizer
@@ -1725,6 +1762,15 @@ def clip_speech_span_to_turn(cue,turns,tolerance=SPEECH_SPAN_CLIP_SECONDS):
     left,right=float(holders[0]['start']),float(holders[0]['end'])
     new_begin,new_stop=max(begin,left),min(stop,right)
     if (new_begin,new_stop)==(begin,stop) or new_stop<=new_begin:return None
+    if tolerance is None:
+        tolerance=SPEECH_SPAN_CLIP_SECONDS
+        # A word timestamp can include a trailing breath. Trim only the
+        # conditioning span, never the source words or playback placement.
+        if (_units.non_english_source(cue.get('language')) and right-left>=1.
+                and new_stop-new_begin>=max(.65,.7*(stop-begin))
+                and not any(t['speaker']!=label and t['start']<max(stop,right)
+                            and t['end']>min(begin,left) for t in turns)):
+            tolerance=.25
     if new_begin-begin>tolerance+1e-9 or stop-new_stop>tolerance+1e-9:return None
     record={'from':[begin,stop],'to':[new_begin,new_stop],'turn':[left,right],'tolerance':tolerance}
     cue['speech_start'],cue['speech_end']=new_begin,new_stop
@@ -1775,6 +1821,18 @@ def line_reference_plan(cue,speech_regions,*,origin,end,rate,limit,allow_extensi
                 if y-x>=minimum:clean.append((x,y))
         if not clean:raise ValueError('reference_too_short')
         a,b=min(clean,key=lambda span:(-(span[1]-span[0]),span[0]))
+        # After a speaker change, a short overlapping lead-in can sound like
+        # the previous actor. Prefer a long, uninterrupted second turn when
+        # the same raw speaker resumes alone after a clear pause.
+        if a>own[0] and _units.non_english_source(cue.get('language')):
+            spans=sorted((max(a,math.ceil((float(t['start'])-origin)*rate-1e-7)),
+                          min(b,math.floor((float(t['end'])-origin)*rate+1e-7)))
+                         for t in turns if t['speaker']==dominant)
+            spans=[(x,y) for x,y in spans if x<y]
+            if len(spans)==2:
+                (x,y),(u,v)=spans
+                if x==a and y-x<.8*rate and u-y>=.4*rate and v-u>=1.75*rate:
+                    a,b=u,v
     b=min(b,a+cap)
     raw_turn=None
     if b-a<minimum:
@@ -2736,6 +2794,7 @@ class ActorPipeline:
             issues.extend(i for i in overlap_issues if i not in issues)
         # Audit the original local labels before any grouping or ownership decision.
         audits={}
+        segment_vectors={}
         for segment in segments:
             if segment['end']-segment['start']<.5 or is_no_speech(segment,whisper_rule):continue
             absolute={**segment,'start':segment['start']+origin,'end':segment['end']+origin}
@@ -2743,7 +2802,9 @@ class ActorPipeline:
             if not candidates or candidates[0][0]<=0:continue
             a,b=round(segment['start']*16000),round(segment['end']*16000)
             vector=self._embedding(owner,recognition[a:b])
-            if vector is not None:audits.setdefault(candidates[0][1],[]).append(vector)
+            if vector is not None:
+                audits.setdefault(candidates[0][1],[]).append(vector)
+                segment_vectors[(a,b)]=vector
         for label,values in audits.items():
             if label not in {c['speaker'] for c in cues}:continue
             if len(values)>=3:
@@ -2757,9 +2818,19 @@ class ActorPipeline:
                 render_start=render_start,render_end=render_end,
                 issues=issues,merged_labels={i['speaker'] for i in issues if i.get('kind')=='possible_merged_speakers'},
                 caption_edge_pause=CAPTION_EDGE_PAUSE_SECONDS,fragment_seconds=policy_knobs['fragment_seconds'])
-            if review_doc or (canonical and isinstance(source_channel_layout,dict)
-                              and source_channel_layout.get('kevflix_youtube_id')):
-                cues=russian_corrections.split_exchanges(review_doc,cues,issues,canonical,render_start)
+            youtube = isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
+            if review_doc or (youtube and (caption_rules or canonical)):
+                cuts = (russian_corrections.previous_cuts(folder,protection.scope,revision,render_start)
+                        if youtube and caption_rules and protection and
+                        any(c['start'] < render_start < c['end'] for c in cues) else ())
+                cues=russian_corrections.split_exchanges(review_doc,cues,issues,canonical,render_start,
+                    window=(origin,render_end,end) if youtube and caption_rules else None,
+                    prepared=cuts,revision=revision)
+            if youtube and not review_doc:
+                from .speech_activity import span_activity_intervals
+                def active_onset(a,b):
+                    return span_activity_intervals(speech,rate,a,b,origin,pad_before=0.,pad_after=0.,lfe_index=lfe)
+                _units.recover_early_onsets(cues,turns,render_start,render_end,active_onset)
         # A performed foreign phrase can span several Russian ASR fragments.
         # Preserve the actor's delivery instead of synthesizing guessed words.
         for cue in cues:
@@ -3063,7 +3134,8 @@ class ActorPipeline:
                 report['film_speakers']={'state':film_state,'map':film_map,'lines':_film_speakers.annotate(cues,film_map),
                                          'covered_until':(film_artifact or {}).get('covered_until')}
             refused=report.get('line_reference_refusals') or {}
-            if (refused or review_doc) and overlap_policy(self.config)['borrow_reference']:
+            youtube_scene=isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
+            if (refused or review_doc or youtube_scene) and overlap_policy(self.config)['borrow_reference']:
                 def has_voice(other):
                     ident=other.get('speaker')
                     return isinstance(ident,str) and (ident in line_voices or
@@ -3080,6 +3152,23 @@ class ActorPipeline:
                     evidence={k:v for k,v in evidence.items() if k in picks and k not in matches}
                 if periodic:report['second_pitch_matches']=periodic
                 if evidence:report['short_reference_matches']=evidence
+                if youtube_scene:
+                    def scene_pitch(c):
+                        a,b=(c.get('line_reference') or {}).get('source_interval') or (c['start'],c['end'])
+                        lo=max(0,round((a-origin)*rate))
+                        return _periodic_pitch(speech[lo:min(lo+6*rate,round((b-origin)*rate))],rate)
+                    def scene_similarity(c,donor):
+                        def features(row):
+                            a,b=row['start'],row['end']
+                            key=(round((a-origin)*16000),round((b-origin)*16000))
+                            if key not in segment_vectors:
+                                segment_vectors[key]=self._embedding(owner,recognition[max(0,key[0]):key[1]])
+                            return segment_vectors[key]
+                        left,right=features(c),features(donor)
+                        return cosine(left,right) if left is not None and right is not None else None
+                    reviewed_ids={k for k,r in russian_corrections.reviewed(review_doc,active).items() if r.get('actor')}
+                    stable=stabilize_scene(active,line_voices,picks,turns,reviewed_ids,scene_pitch,scene_similarity,refused)
+                    if stable:report['scene_voice_matches']=stable
                 borrowed={}
                 for cue in active:
                     pick=picks.get(cue['id'])
@@ -3087,11 +3176,12 @@ class ActorPipeline:
                     donor=pick['donor']
                     cue['voice_source'].update(mode='borrowed-reference',donor_cue_id=donor['id'],donor_speaker=donor['speaker'],
                         same_raw_label=pick['same_raw_label'],gap_seconds=pick['gap_seconds'],pitch_mismatch=pick['pitch_mismatch'],
-                        refused_reason=refused.get(cue['id'],'reviewed-mixed-voice'),label_relation=pick['label_relation'],adjacent=pick['adjacent'])
+                        refused_reason=refused.get(cue['id'],'scene-continuity' if pick['label_relation']=='scene' else 'reviewed-mixed-voice'),
+                        label_relation=pick['label_relation'],adjacent=pick['adjacent'])
                     cue['speaker']=donor['speaker']
                     borrowed[cue['id']]={'donor_cue_id':donor['id'],'donor_speaker':donor['speaker'],
                         'same_raw_label':pick['same_raw_label'],'gap_seconds':pick['gap_seconds'],'pitch_mismatch':pick['pitch_mismatch'],
-                        'refused_reason':refused.get(cue['id'],'reviewed-mixed-voice'),'label_relation':pick['label_relation'],'adjacent':pick['adjacent'],
+                        'refused_reason':cue['voice_source']['refused_reason'],'label_relation':pick['label_relation'],'adjacent':pick['adjacent'],
                         'borrower_local_speaker':pick['borrower_local_speaker'],'donor_local_speaker':pick['donor_local_speaker']}
                 if borrowed:
                     issues[:]=[i for i in issues if not (i.get('kind')=='actor_reference_unavailable' and i.get('cue') in borrowed)]
@@ -3116,10 +3206,14 @@ class ActorPipeline:
                 report['russian_corrections'] = changes
             russian.add_context(translation_rows,active)
             russian.add_neighbours(translation_rows,active)
+            _units.add_dialogue_context(translation_rows,active)
             # Timing retries during render must see the same boundaries and
             # topic as preparation, even after a prepared-plan reload.
             hints={r['id']:russian.request(r) for r in translation_rows if r['language'] in ('ru','rus')}
             if hints:report['russian_translation_inputs']=hints
+            nearby={r['id']:russian.request(r) for r in translation_rows if r['id'] not in hints
+                    and (r.get('before') or r.get('after'))}
+            if nearby:report['dialogue_inputs']=nearby
             request=folder/'translation-input.json';response=folder/'translation-output.json'
             atomic_json(request,translation_rows)
             save('translating')
@@ -3494,7 +3588,8 @@ class ActorPipeline:
             letters=sum(1 for ch in str(cue['text']) if ch.isalpha())
             if letters<=3 or (len(str(cue['text']).split())<=1 and float(cue.get('probability') or 0.)<.9):
                 return None       # a sliver or a doubtful single word: shortening what may be a misheard fragment invents speech
-            source=report.get('russian_translation_inputs',{}).get(cue['id'],{'text':cue['text'],'language':code})
+            source=(report.get('russian_translation_inputs',{}).get(cue['id']) or
+                    report.get('dialogue_inputs',{}).get(cue['id']) or {'text':cue['text'],'language':code})
             low={'min_words':max(2,round(budget*.8))} if code in ('ru','rus') else {}
             answer=self._language_client(owner).english_batch([russian.request(source,max_words=budget,**low)])[0]
             if isinstance(answer,Exception):
@@ -3502,8 +3597,8 @@ class ActorPipeline:
                 raise answer
             english=str(answer[0]).strip()
             if translation_artifact_reason(english,source['text']):return None
-            if code in ('ru','rus'):
-                if not keeps_the_line(source['text'],cue['english'],english):return None
+            if _units.non_english_source(code):
+                if not keeps_the_line(source['text'],cue['english'],english,code):return None
             return english if english and english!=cue['english'] else None
         def fuller_english(cue,minimum):
             """The same line, translated again with a MINIMUM word budget (fuller natural phrasing, same meaning, no new
@@ -3548,7 +3643,8 @@ class ActorPipeline:
             first=fit(path,receipt)
             # Cadence admits only the primary take and retry 7.
             vox = _beta.actor_engine(self.config)=='vox'
-            ru=(cue.get('language') or (report.get('language') or {}).get('language')) in ('ru','rus')
+            source_language=cue.get('language') or (report.get('language') or {}).get('language')
+            ru=source_language in ('ru','rus')
             asked_shorter=False
             def shorten():
                 nonlocal asked_shorter
@@ -3559,7 +3655,22 @@ class ActorPipeline:
                 asked_shorter=True
                 # A retry must be tighter than the first request or the translator can just replay its cache.
                 return concise_english(cue,window,min(budget,max(2,spoken_word_target(line_span)-1)))
+            source_pitch=[]
+            def pitch_distance(audio):
+                if not source_pitch:
+                    a=max(0,round((cue['start']-origin)*rate))
+                    b=min(a+6*rate,round((cue['end']-origin)*rate))
+                    source_pitch.append(_periodic_pitch(speech[a:b],rate))
+                if not source_pitch[0]:return None
+                try:
+                    voice,sr=sf.read(audio,dtype='float32')
+                except (OSError,RuntimeError):return None
+                hz=_periodic_pitch(voice[:6*sr],sr)
+                return round(abs(12*math.log2(hz/source_pitch[0])),2) if hz else None
+            compare_pitch=(speech is not None and _units.non_english_source(source_language) and line_span>=.8
+                           and not any(cue.get(k) for k in ('overlapped','turn_overlap','overlap_relaxed','singing')))
             chosen=first if again is None else choose_take(*first,window,render=again,fit=fit,check=lambda p,r:take_check(cue,p,r),
+                               pitch_distance=pitch_distance if compare_pitch else None,
                                seeds=(7,) if vox else TAKE_RETRY_SEEDS,
                                concise_seeds=(42,7) if vox else CONCISE_SEEDS,
                                line_span=line_span,
@@ -3570,9 +3681,10 @@ class ActorPipeline:
             # onto the line is translated again from its MEASURED length: fuller when it ends early (take under 85 % of the
             # line), shorter when it ends more than 0.5 s late. One of the two at most, each line once, and all of a window's
             # measured re-translations together within retranslation_budget_seconds. Either way the published take is this result.
-            span,cfg=float(cue['end'])-float(cue['start']),policy['slot_fill']
+            span=float(cue['end'])-float(cue['start'])
+            cfg=dict(policy['slot_fill'],dubbed=_units.non_english_source(source_language))
             if ru:
-                cfg=dict(cfg,fuller=False,shorter=cfg['shorter'] and not asked_shorter)
+                cfg.update(fuller=False,shorter=cfg['shorter'] and not asked_shorter)
             if again is not None and (cfg['fuller'] or cfg['shorter']):
                 used=report.setdefault('measured_retranslation',{'budget_seconds':cfg['retranslation_budget'],'seconds':0.,'lines':0,'skipped':0})
                 seconds=float(chosen[1].get('seconds') or 0)

@@ -654,7 +654,7 @@ class Worker:
                            **({'min_words': fuller[index]} if fuller[index] else {})}
             if code == 'ru' and isinstance(row.get('context'), str) and row['context']:
                 keys[index]['context'] = row['context'][:140]
-            if code == 'ru':                          # the neighbouring speech is part of the question, so of the cache key too
+            if code and code not in ('en', 'eng', 'und', 'unknown'):  # context is part of the cache key
                 keys[index].update({k: row[k][:600] for k in ('before', 'after') if isinstance(row.get(k), str) and row[k]})
             if code == 'en' or not code or code in ('und', 'unknown'):
                 misses.append(index)                  # passthrough / unresolved: decided without a model or the cache

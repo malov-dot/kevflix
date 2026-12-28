@@ -897,7 +897,7 @@ class Qwen3Translator:
             else:
                 context = row[4][:140] if code == 'ru' and len(row) > 4 and isinstance(row[4],str) else ''
                 before, after = (tuple(x if isinstance(x, str) else '' for x in (tuple(row[5:7]) + ('', ''))[:2])
-                                 if code == 'ru' else ('', ''))
+                                 if code == 'ru' or self.hymt else ('', ''))
                 work.setdefault((text, code, words, fuller, context, before, after), []).append(index)
         if not work:
             return results
@@ -907,7 +907,7 @@ class Qwen3Translator:
             for (text, code, words, fuller, context, before, after), indices in work.items():
                 try:
                     tokens = len(self.tokenizer(text, add_special_tokens=False)['input_ids'])
-                    if code == 'ru':
+                    if code == 'ru' or before or after:
                         for near in ((before, after), ('', '')):       # an over-long prompt loses its neighbours, never the line
                             message = self._message(text, code, words, fuller, context, *near)
                             size = len(self.tokenizer(message, add_special_tokens=False)['input_ids']) - QWEN3_PROMPT_OVERHEAD_TOKENS + 24
@@ -1513,7 +1513,7 @@ class LanguageTools:
         if self.translation_engine() == 'qwen3':
             outcomes = self._qwen3_translate([
                 (text, language, words, fuller, rows[i].get('context') or '', rows[i].get('before') or '', rows[i].get('after') or '')
-                if isinstance(rows[i], dict) and any(rows[i].get(k) for k in ('context', 'before', 'after')) and iso(language) == 'ru'
+                if isinstance(rows[i], dict) and any(rows[i].get(k) for k in ('context', 'before', 'after'))
                 else _qwen3_row(text, language, words, fuller)
                 for i, text, language, words, fuller in pending])
             for (index, _, _, _, _), outcome in zip(pending, outcomes):

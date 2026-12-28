@@ -77,10 +77,16 @@ plus the scheduler interval. Range sessions cannot be queued for background comp
   for this video. With the shared E1 service installed, dubbing also works with Sem closed.
 * Original mode prepares short segments. The defaults require six seconds of contiguous
   playable media, normally two four-second segments.
-* The actor pipeline prepares the current 30-second window and up to two more.
-  If all three opening windows are confirmed to contain no dialogue, the PC
-  can prepare one additional audio window during playback or startup.
-  The video range stays bounded. Pausing never advances that limit.
+* Startup normally prepares the current 30-second window and up to two more.
+  When all three are confirmed quiet the PC can prepare one more audio window.
+  When YouTube supplies a separate audio stream, active dubbed playback can
+  use quiet scenes to prepare up to two extra minutes of audio. The video
+  queue stays within the original three windows.
+  A pause stops further advance requests. Already queued work can finish.
+* The automatic dub uses the spoken language and timing of each line. Short
+  replies can reuse a clean sample of the same actor in the current window
+  when speaker and pitch evidence agree. The translator can use nearby dialogue
+  for context. A separate translation file is optional.
 * The PC checks each audio channel before playing an opening with the original
   soundtrack. A short read, missing speech scores or possible speech stops
   the check. A fast encoder and enough checked audio to cover the estimated

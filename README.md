@@ -2,10 +2,12 @@
 
 A separate TV player for local movies, with PC-assisted English dubbing and optional upscaling.
 
-**Development version 0.4.97** · [Windows and TV installation](docs/INSTALL.md)
+**Development version 0.4.98** · [Windows and TV installation](docs/INSTALL.md)
 
 ### Playback changes
 
+- Automatic YouTube dubbing can use nearby dialogue for context, recover words near window boundaries and reuse a verified voice within a scene. These changes apply to recognized non-English speech across uploads.
+- With separate YouTube audio, KevFLIX can prepare up to two extra minutes of audio while you watch. The video buffer stays the same size. Fast exchanges can still outrun the dub, and uncertain lines can play in the original language.
 - Short dialogue gets a second pitch check against admitted nearby voices when the initial match fails. Russian speech can stay eligible for dubbing over a background choir.
 - Long English lines get a shorter wording request before voice synthesis. Local YouTube corrections can preserve reviewed English wording and distinguish dialogue from sung phrases.
 - YouTube streaming can use [local Russian speech corrections](docs/YOUTUBE.md#local-russian-speech-corrections) for a specific upload and scene. The original audio, recognition transcript and timings stay intact.
@@ -42,7 +44,7 @@ KevFLIX keeps the original files intact and uses the PC for source decoding, aud
 
 ### Windows PC
 
-Download **KevFLIX-Setup-0.4.97.exe** from [Releases](https://github.com/malov-dot/kevflix/releases). This unsigned development installer supplies the control panel and a private Python runtime. It starts in setup-only mode. Use PC settings to connect Plex, add folders, install video/dubbing components and generate the TV pairing code. Tools and models download separately; setup does not play media or run inference. See [installation](docs/INSTALL.md).
+Download **KevFLIX-Setup-0.4.98.exe** from [Releases](https://github.com/malov-dot/kevflix/releases). This unsigned development installer supplies the control panel and a private Python runtime. It starts in setup-only mode. Use PC settings to connect Plex, add folders, install video/dubbing components and generate the TV pairing code. Tools and models download separately; setup does not play media or run inference. See [installation](docs/INSTALL.md).
 
 ### TizenBrew GitHub module
 
