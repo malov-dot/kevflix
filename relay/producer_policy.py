@@ -760,6 +760,10 @@ def next_window_wait(session, states, rows, now):
     if index >= total:
         return 0.0
     attached = float(session.get("job_attached_at") or 0.0)
+    # Old/resumed sessions can lack a start clock. A cached completion from
+    # before playback is not a measurement of this job's current latency.
+    if not attached and not session.get("_mux_ahead"):
+        return 0.0
     done = sorted(float(r["updated"]) for r in rows if r["state"] in READY and float(r.get("updated") or 0) >= attached)
     if done:
         gaps = [b - a for a, b in zip(done, done[1:])][-3:]

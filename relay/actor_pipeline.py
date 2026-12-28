@@ -527,8 +527,8 @@ def overlong_translation(english, seconds):
     """(fewest, most) words to ask for when a complete translation cannot be said in the line's own time, else None. The first
     request never carries a limit: told to be quick, the translator cut far below it and answered questions instead of asking them."""
     words=english_word_count(english)
-    if seconds<=0 or words<=round(seconds*4.2)+1:return None
-    most=max(3,min(60,round(seconds*3.8)))
+    if seconds<=0 or words<=max(3, round(seconds*3.3)):return None
+    most=spoken_word_target(seconds)
     return (max(2,round(most*.8)),most) if most<words else None
 
 
@@ -724,7 +724,7 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         return attempts[-1][0]['accepted']
     def try_shorter():
         shorter=concise()
-        if isinstance(shorter,str) and shorter.strip():
+        if isinstance(shorter,str) and shorter.strip() and shorter.strip()!=str(receipt.get('requested_text') or '').strip():
             for seed in concise_seeds:
                 if attempt(seed,shorter.strip()):break
     initial=attempts[0][0]
@@ -1800,6 +1800,87 @@ def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow
             'seconds':checked['seconds'],'channel':channel,'line_reference':plan}
 
 
+def _periodic_pitch(samples, rate):
+    """Estimate pitch from repeating low harmonics when the first tracker follows an overtone."""
+    import numpy as np
+    from scipy.signal import butter, resample_poly, sosfilt
+    data = np.asarray(samples, dtype=np.float32)
+    if data.ndim == 2:
+        data = data.mean(axis=1)
+    if len(data) < rate * .28:
+        return None
+    x = resample_poly(data, 8000, rate)
+    x = sosfilt(butter(3, [70, 900], btype='bandpass', fs=8000, output='sos'), x)
+    frames = np.lib.stride_tricks.sliding_window_view(x, 400)[::120].copy()
+    frames -= frames.mean(axis=1, keepdims=True)
+    energy = (frames ** 2).sum(axis=1)
+    frames = frames[energy > max(1e-5, np.quantile(energy, .90) * .025)]
+    if len(frames) < 12:
+        return None
+    # Normalize by the energy actually shared at each lag. The first strong
+    # peak avoids treating two periods as a single cycle.
+    power = np.abs(np.fft.rfft(frames, 1024, axis=1)) ** 2
+    corr = np.fft.irfft(power, 1024, axis=1)[:, :119]
+    sums = np.pad(np.cumsum(frames ** 2, axis=1), [(0, 0), (1, 0)])
+    lag = np.arange(corr.shape[1])
+    corr *= 2 / (sums[:, 400-lag] + sums[:, 400, None] - sums[:, lag] + 1e-9)
+    peaks = (corr[:, 1:-1] >= corr[:, :-2]) & (corr[:, 1:-1] > corr[:, 2:])
+    score = corr[:, 1:-1] * peaks
+    score[:, :19] = 0
+    strength = score.max(axis=1)
+    best = np.argmax(score >= np.maximum(.67, .9 * strength[:, None]), axis=1) + 1
+    voiced = best[strength >= .67]
+    if len(voiced) < max(10, len(frames) * .22):
+        return None
+    return round(float(np.median(8000 / voiced)), 1)
+
+
+def retry_pitch_donors(cues, refused, picks, usable, turns, speech, origin, rate):
+    """A second pitch comparison on separated vocals. Only rescue a nearby, unambiguous raw speaker."""
+    targets = [c for c in cues if c['id'] not in picks and
+               refused.get(c['id']) in ('reference_too_short', 'reference_not_one_raw_speaker')
+               and not (c.get('unclear') or c.get('overlapped') or c.get('turn_overlap') or c.get('overlap_relaxed'))
+               and .28 <= c['end'] - c['start'] <= 3]
+    if not targets:
+        return {}
+    originals = {c['id']: c for c in cues}
+    def measured(c):
+        a = max(0, round((c['start']-origin)*rate))
+        b = min(len(speech), round((c['end']-origin)*rate), a+rate*6)
+        return dict(c, f0_median_hz=_periodic_pitch(speech[a:b], rate))
+    donors = [c for c in cues if c['id'] not in refused and not c.get('unclear')
+              and not c.get('overlap_relaxed') and usable(c)
+              and any(max(t['start']-c['end'], c['start']-t['end']) <= 8 for t in targets)]
+    if not donors:
+        return {}
+    candidates = [measured(c) for c in targets + donors]
+    reliable = [c for c in candidates if c['f0_median_hz']]
+    result = choose_pure_reference_donors(reliable, set(refused), usable, turns, max_gap=8, strict=True)
+    proof = {}
+    for key, pick in result.items():
+        if not pick['same_raw_label']:
+            continue
+        donor = pick['donor']
+        original = originals[key]
+        # Reject a winner with only a sliver of support or two voices sharing the line.
+        try:
+            speaker = dominant_reference_label(original, turns)
+        except ValueError:
+            continue
+        span = original['end'] - original['start']
+        support = [max(0, min(t['end'],original['end']) - max(t['start'],original['start']))
+                   for t in turns if t['speaker'] == speaker]
+        if max(support, default=0) < .65 * span:
+            continue
+        probe = next(c for c in reliable if c['id']==key)
+        # Neither a label nor a pitch alone is enough for a second chance.
+        if abs(12*math.log2(probe['f0_median_hz']/donor['f0_median_hz'])) > 5:
+            continue
+        picks[key] = dict(pick, donor=originals[donor['id']])
+        proof[key] = dict(donor=donor['id'], probe_hz=probe['f0_median_hz'], donor_hz=donor['f0_median_hz'])
+    return proof
+
+
 def short_turn_probe(cue, turns, cues, label):
     """Recover the onset recognized by the speaker detector for matching only.
 
@@ -1852,16 +1933,17 @@ def recover_short_references(cues, refused, picks, turns, line_voices, speech, o
     targets=[c for c in cues if c['id'] not in picks and
              refused.get(c['id']) in ('reference_too_short','reference_not_one_raw_speaker')
              and not (c.get('unclear') or c.get('overlapped') or c.get('turn_overlap'))
-             and .45 <= c['end']-c['start'] <= 2.5 and (c.get('probability') or 0)>=.6]
+             and .28 <= c['end']-c['start'] <= 2.5 and (c.get('probability') or 0)>=.6]
     if not targets:return {}
     donors=[d for d in cues if d.get('speaker') in line_voices and d['id'] not in refused
             and d.get('line_reference') and not (d.get('unclear') or d.get('overlapped') or d.get('turn_overlap'))]
     if not donors:return {}
     vectors={}
+    budget=min(24,8+2*len(targets))
     proof={}
     def vector(a,b):
         key=(max(0,round((a-origin)*rate)), min(len(speech),round((b-origin)*rate)))
-        if key not in vectors and len(vectors)<8:
+        if key not in vectors and len(vectors)<budget:
             segment=speech[key[0]:key[1]]
             if len(segment)<rate*.4:return None
             vectors[key]=embed(_evidence.to_mono_16k(segment,rate))
@@ -2587,6 +2669,9 @@ class ActorPipeline:
             if reason:cue['unclear']=True;cue['nonverbal']=reason
         window_language=language['language']
         nonverbal_record={}
+        from . import russian_corrections
+        edits = {}
+        review_doc = russian_corrections.document(self.config, source_channel_layout)
         for cue in cues:
             cue['language'],cue['language_from_audio']=cue_language(cue,language_spans,origin,window_language)
             if cue['language_from_audio'] and cue['language']=='en' and window_language!='en' and not cue.get('unclear'):
@@ -2594,6 +2679,7 @@ class ActorPipeline:
         if policy_knobs['nonverbal_audio']:
             nonverbal_record=self._nonverbal_audio(owner,speech,rate,origin,cues,folder)
             protect_song_phrases(cues,nonverbal_record)
+            edits = russian_corrections.classify(review_doc, cues, nonverbal_record)
         raw_source_cues=None
         if line_voice_mode:
             cues,overlap_issues=_units.annotate_overlaps(cues,turns,span_seconds=policy_knobs['span_seconds'],span_fraction=policy_knobs['span_fraction'])
@@ -2711,6 +2797,7 @@ class ActorPipeline:
         if language_corrections:report['language_corrections']=language_corrections
         if second_readings:report['asr_second_readings']=second_readings
         if russian_checks:report['russian_checks']=russian_checks
+        if edits:report['reviewed_audio_events'] = edits
         if nonverbal_record:report['nonverbal_evidence']=nonverbal_record
         if unit_policy is not None:
             report['dialogue_unit_policy']=dict(unit_policy)
@@ -2930,6 +3017,8 @@ class ActorPipeline:
                         (not ident.startswith('line-') and bool(bank.voice(ident).get('reference'))))
                 picks=choose_pure_reference_donors(active,set(refused),has_voice,turns,strict=True,
                     unknown_pitch_needs_same_label=overlap_policy(self.config)['donor_pitch_rule'])   # last resort: a PURE donor (same raw label, no contradicting refined label, no far pitch) or the line keeps its original audio
+                periodic=retry_pitch_donors(active,refused,picks,has_voice,turns,speech,origin,rate)
+                if periodic:report['second_pitch_matches']=periodic
                 evidence=recover_short_references(active,refused,picks,turns,line_voices,speech,origin,rate,
                     lambda samples:self._embedding(owner,samples))
                 if evidence:report['short_reference_matches']=evidence
@@ -2963,8 +3052,7 @@ class ActorPipeline:
             else:
                 translation_rows.append({'id':cue['id'],'text':cue['text'],'language':cue.get('language') or language['language']})
         if translation_rows:
-            from . import russian_corrections
-            rules = russian_corrections.load(self.config, source_channel_layout)
+            rules = russian_corrections.vocabulary(review_doc)
             changes = russian_corrections.apply(translation_rows, active, rules)
             if changes:
                 report['russian_corrections'] = changes
@@ -2982,8 +3070,8 @@ class ActorPipeline:
             # is still dubbed. Whole-call problems (model cannot load, lease ended, cancel) still raise as before.
             owner.check()
             line_seconds={c['id']:float(c['end'])-float(c['start']) for c in active}
-            answers=self._language_client(owner).english_batch(
-                [russian.request(row) for row in translation_rows])
+            answers=russian_corrections.translated_batch(translation_rows,active,review_doc,
+                self._language_client(owner).english_batch)
             if len(answers)!=len(translation_rows):
                 raise MovieConfigurationError('translation_batch_mismatch','Translator answered %d rows for %d'%(len(answers),len(translation_rows)))
             # A model that rambles past its token budget or answers nothing for an ordinary short line is asked again with a
@@ -3031,6 +3119,7 @@ class ActorPipeline:
                 translated_rows.append({'id':row['id'],'english':english,'translation':basis})
             sources={row['id']:row for row in translation_rows}
             overlong=[(row,words) for row in translated_rows if sources[row['id']].get('language') in ('ru','rus')
+                      and row.get('translation')!='reviewed-russian-speech'
                       for words in [overlong_translation(row['english'],line_seconds[row['id']])] if words]
             if overlong:
                 owner.check()
@@ -3340,6 +3429,7 @@ class ActorPipeline:
         def concise_english(cue,window,budget=None):
             """The same line, translated again within a word budget that fits `window`, or within the given `budget` (F13: the
             shorter wording for a take that ends late). None: no budget applies, or the translator could not."""
+            if cue.get('translation')=='reviewed-russian-speech':return None
             if budget is None:budget=concise_budget(cue['english'],window)
             code=cue.get('language') or (report.get('language') or {}).get('language')      # the line's own language first
             if budget is None or not code or not cue.get('text'):return None
@@ -3360,6 +3450,7 @@ class ActorPipeline:
         def fuller_english(cue,minimum):
             """The same line, translated again with a MINIMUM word budget (fuller natural phrasing, same meaning, no new
             information); actor_beta.fuller_retranslation only. None: nothing to ask, or the translator could not."""
+            if cue.get('translation')=='reviewed-russian-speech':return None
             code=cue.get('language') or (report.get('language') or {}).get('language')      # the line's own language first
             if not code or not cue.get('text'):return None
             letters=sum(1 for ch in str(cue['text']) if ch.isalpha())

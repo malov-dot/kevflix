@@ -703,6 +703,9 @@ def performed_french(text):
 
 def problem(source, english):
     """Reject definite errors before budgeting a second take or speaking it."""
+    if (re.search(r'\b(?:я|ты|мы|вы|он|она|они)\s+смерть\s+(?:как\s+)?люб(?:лю|ишь|ит|им|ите|ят)\s+[а-яё]',source,re.I)
+            and re.search(r'\bloves?\s+death\b', english, re.I)):
+        return 'literal_intensifier'
     issue = spoken_problem(source, english)
     if issue:
         return issue
@@ -785,6 +788,11 @@ _CALLED_NAME = re.compile(r'(?<![\w-])(%s)(?=\s*(?:[,!?.…]|$))' % '|'.join(_CA
 
 def normalize(text):
     """Normalize spoken quantities and polite address for the translator."""
+    # A colloquial intensifier before love + its object. Literal love of
+    # death, a quoted noun, or a sentence ending at the verb stays intact.
+    text = re.sub(r'\b(я|ты|мы|вы|он|она|они)\s+смерть\s+(?:как\s+)?'
+                  r'(люб(?:лю|ишь|ит|им|ите|ят))(?=\s+[а-яё])',
+                  r'\1 очень \2', text, flags=re.I)
     text = _CALLED_NAME.sub(lambda m: _CALLED[m.group(1)], text)
     if _KEEP_CHANGE.match(text):
         text = re.sub(r'\bсдачи\s+не\s+(?:надо|нужно)\b','оставьте сдачу себе',text,flags=re.I)

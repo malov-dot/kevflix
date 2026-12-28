@@ -154,3 +154,9 @@ When you hear the wrong name or word in a streaming YouTube dub, you can supply 
 - Corrections affect translation, surrounding dialogue context and shorter takes. The original recognition, source timing and speaker references remain unchanged. Applied changes appear under `russian_corrections` in the local actor receipt. There is no extra recognition pass or subtitle lookup.
 
 These local files stay in your profile. Other uploads of the same film have different IDs and require separate files.
+
+### Reviewing a line after listening
+
+The same local JSON file can include a `reviewed_lines` array. Each entry needs the cue start time in seconds as `at` and the whole recognized speech as `source`. Use `english` for a concise spoken translation, or `kind` set to `song` or `dialogue` to correct a song or speech classification. An entry can have both a dialogue classification and wording. These decisions apply only to one matching upload and one unambiguous cue within 0.55 seconds of the recorded start. If recognition or grouping changes, the entry may no longer match.
+
+English wording is checked for obvious meaning errors. It skips automatic rewording. Actor reference, pronunciation, timing and mix checks still apply. Removing an entry and reopening the video restores automatic handling. The file contains local review decisions only and is never used to train a model.

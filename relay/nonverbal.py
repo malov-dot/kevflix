@@ -540,7 +540,14 @@ def nonverbal_audio_reason(features, events, *, text=None, duration=None, chant_
         if rms is not None and float(rms) <= INAUDIBLE_DB:
             return 'inaudible'
         # 2 classifier says singing / choir / chant / mantra / humming
-        if max([ev.get(k, 0.0) for k in SING_LABELS] or [0.0]) >= SING_LABEL_MIN:
+        singing = max(ev.get(k, 0.) for k in SING_LABELS)
+        # A background choir is common under spoken dialogue. Require strong
+        # speech, several words and changing pitch before preferring the voice.
+        sentence = len(re.findall(r'\b[а-яё]{2,}\b', text or '', re.I)) >= 4
+        foreground = (sentence and speech is not None and speech >= .60 and
+                      speech >= 2 * singing and rng is not None and float(rng) >= 7
+                      and hold < .65 and float(duration or 0) >= 1.3)
+        if singing >= SING_LABEL_MIN and not foreground:
             return 'singing_label'
         # 3 a long held steady note
         if hold >= HELD_NOTE_MIN_S and vf >= HELD_NOTE_MIN_VOICED:

@@ -1,6 +1,7 @@
 """No live GPU, model or Keystone operations."""
 from types import SimpleNamespace
 import unittest
+import threading
 from unittest.mock import Mock, patch
 
 from relay.app_runtime.keystone import Keystone, required_budget
@@ -81,6 +82,7 @@ class SharedTranslation(unittest.TestCase):
     def test_recognition_and_translation_switch_in_order(self):
         history = []
         tools = object.__new__(LanguageTools)
+        tools.loading = threading.RLock()  # Mirror the constructor without opening models.
         tools.share_vram, tools.asr_parked = True, True
         tools.asr = SimpleNamespace(model=Mock())
         tools.asr.model.load_model.side_effect = lambda: history.append('recognize')
