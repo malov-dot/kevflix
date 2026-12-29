@@ -3357,11 +3357,12 @@ class ActorPipeline:
                                    'minimum_similarity':min(scores),'utterances':len(values)})
         if line_voice_mode:
             raw_source_cues=copy.deepcopy(cues)
-            cues,issues=_units.group_units(cues,selected,turns,origin=origin,end=end,
+            youtube = isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
+            cues,issues=_units.group_spoken_dialogue(cues,selected,turns,origin=origin,end=end,
+                evidence=nonverbal_record if youtube and not review_doc else None,segments=segments,
                 render_start=render_start,render_end=render_end,
                 issues=issues,merged_labels={i['speaker'] for i in issues if i.get('kind')=='possible_merged_speakers'},
                 caption_edge_pause=CAPTION_EDGE_PAUSE_SECONDS,fragment_seconds=policy_knobs['fragment_seconds'])
-            youtube = isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
             if review_doc or (youtube and (caption_rules or canonical)):
                 cuts = (russian_corrections.previous_cuts(folder,protection.scope,revision,render_start)
                         if youtube and caption_rules and protection and

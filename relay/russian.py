@@ -506,6 +506,18 @@ def add_neighbours(rows, active):
         after = ' '.join(speech(range(i + 1, len(rows)), AFTER_CHARS, 3))
         if before: row['before'] = before
         if after: row['after'] = after
+        # A standalone imperative can otherwise be returned as Latin 'Na'.
+        # Never expand a preposition at a cut or across an omitted word.
+        if (texts[i].strip() in ('На', 'На!', 'На.') and 0 < i < len(rows)-1
+                and (texts[i].strip() != 'На' or texts[i+1].lstrip()[:1].isupper())
+                and re.search(r'[.!?…]$', texts[i-1].strip())):
+            cue = by_id[row['id']]
+            left, right = by_id[rows[i-1]['id']], by_id[rows[i+1]['id']]
+            if (cue['start']-left['end'] >= 1 and right['start']-cue['end'] >= 1
+                    and .2 <= cue['end']-cue['start'] <= .9 and (cue.get('probability') or 0) >= .85
+                    and not any(c['id'] != cue['id'] and c['end'] > left['end'] and c['start'] < right['start']
+                                for c in active)):
+                row['text'] = 'Держи!'
 
 
 def add_context(rows, active):
@@ -618,11 +630,21 @@ def short_question(source, english, shorter):
 
 def alone(row):
     """The request for a line without its neighbours: nothing to go on with."""
-    return {k: row[k] for k in ('text', 'language') if k in row}
+    prepared = request(row)
+    return {k: prepared[k] for k in ('text', 'language') if k in prepared}
 
 
 def request(row, **budgets):
-    return {k:row[k] for k in ('text','language','context','before','after') if k in row} | budgets
+    result = {k:row[k] for k in ('text','language','context','before','after') if k in row} | budgets
+    # Resolve malformed ASR only when an oath precedes the conditional and
+    # the reply asks about belief. Keep the recorded words for the audit.
+    if (result.get('language') in ('ru','rus')
+            and re.fullmatch(r'если (?:я )?пришу[.!…]*', result.get('text',''), re.I)
+            and re.search(r'\b(?:клянусь|присягаю|поклянись|покарает|покарают|присягни(?:сь)?)\b',
+                          result.get('before') or '', re.I)
+            and re.search(r'\b(?:верю|веришь|верите|поверил[аи]?)\b', result.get('after') or '', re.I)):
+        result['text'] = re.sub(r'пришу', 'вру', result['text'], flags=re.I)
+    return result
 
 _NEGATIVE = re.compile(r"\b(?:no|not|never|cannot|without|insufficient|nope|avoid|against|disagree\w*|"
                        r"disapprov\w*|skip|omit|refrain|stop|leave out|hold off|keep from)\b|n['’]t\b", re.I)

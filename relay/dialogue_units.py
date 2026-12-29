@@ -377,6 +377,86 @@ def _isolated_reply(previous, following, turns):
             and abs(end - d) <= .25 and _intersect(c, d, onset, end) >= .5 * (d - c))
 
 
+def _possessive_tail(left, right, turns, evidence, segments, origin):
+    """Check a whispered Russian predicate ending misheard as a single sneeze."""
+    from .nonverbal import _events_dict, SING_LABELS
+    if (right.get('nonverbal') != 'nonspeech_burst:sneeze' or not right.get('unclear')
+            or left.get('unclear') or left.get('nonverbal')
+            or not .2 <= right['end']-right['start'] <= .75
+            or not 0 <= right['start']-left['end'] <= .75
+            or len(right.get('words') or ()) != 1 or len(left.get('words') or ()) < 2
+            or not _same_raw_speaker(left, right, turns)):
+        return False
+    if (not left.get('speaker') or right.get('speaker') not in (None, left['speaker'])
+            or not left.get('text', '').strip() or not right.get('text', '').strip()):
+        return False
+    raw = _raw_label(left, turns)
+    if any(t.get('speaker') != raw and t['start'] < right['end'] and t['end'] > left['start'] for t in turns):
+        return False
+    if not any(t.get('speaker') == raw and _intersect(*_span(right), *_span(t)) >= .75*(right['end']-right['start'])
+               for t in turns):
+        return False
+    for cue in (left, right):
+        if (cue.get('language') not in ('ru', 'rus') or cue.get('basis') != 'audio'
+                or cue.get('caption_index') is not None or cue.get('caption') or cue.get('caption_fallback')
+                or cue.get('singing') or cue.get('overlap_intervals') or cue.get('overlapped')
+                or cue.get('turn_overlap') or cue.get('split_parent')):
+            return False
+        events, _ = _events_dict((evidence.get(cue['id']) or {}).get('events'))
+        if (not events or not all(math.isfinite(n) for n in events.values()) or events.get('Music', 0) >= .1
+                or any(events.get(label, 0) >= .02 for label in SING_LABELS)):
+            return False
+        if cue is left and events.get('Speech', 0) < .6:
+            return False
+        if cue is right and not (events.get('Speech', 0) >= .05 and 0 < events.get('Sneeze', 0) < .35):
+            return False
+    # Grammatical agreement makes this more than a plausible word in isolation.
+    forms = {'будут': 'мои твои наши ваши', 'были': 'мои твои наши ваши',
+             'был': 'мой твой наш ваш', 'была': 'моя твоя наша ваша', 'было': 'моё мое твоё твое наше ваше',
+             'будет': 'мой твой наш ваш моя твоя наша ваша моё мое твоё твое наше ваше'}
+    verb, word = left['text'].split()[-1].lower(), right['text'].strip().rstrip('.!?')
+    if word not in forms.get(verb, '').split():
+        return False
+    # Same ASR segment, adjacent words, matching measured times, no guessed gap.
+    for segment in segments:
+        words = segment.get('words') or ()
+        for a,b in zip(words, words[1:]):
+            if not all(isinstance(w.get(k), (int, float)) for w,k in ((a,'end'), (b,'start'), (b,'end'))):
+                continue
+            if (str(a.get('text')).strip().lower() == verb and str(b.get('text')).strip() == right['text'].strip()
+                    and min(a.get('probability') or 0, b.get('probability') or 0) >= .85
+                    and abs(origin+a['end']-left['end']) <= .01
+                    and abs(origin+b['start']-right['start']) <= .01
+                    and abs(origin+b['end']-right['end']) <= .01):
+                return True
+    return False
+
+
+def group_spoken_dialogue(cues, captions, turns, *, evidence, segments, **options):
+    """Only restore an ending inside a complete same-voice unit. Keep raw evidence intact."""
+    if not evidence:
+        return group_units(cues, captions, turns, **options)
+    for left, right in zip(cues, cues[1:]):
+        if not _possessive_tail(left, right, turns, evidence, segments, options['origin']):
+            continue
+        if any(i.get('cue') in (left['id'], right['id']) for i in options.get('issues', ())):
+            continue
+        if left.get('speaker') in options.get('merged_labels', ()):
+            continue
+        trial = [dict(c) for c in cues]
+        tail = next(c for c in trial if c['id'] == right['id'])
+        tail.pop('nonverbal')
+        tail.pop('unclear')
+        units, issues = group_units(trial, captions, turns, **options)
+        for unit in units:
+            if (unit.get('source_cue_ids') == [left['id'], right['id']]
+                    and not unit.get('unclear') and not unit.get('singing')):
+                unit['recovered_ending'] = {'cue': right['id'], 'initial_label': right['nonverbal']}
+                return units, issues
+        break
+    return group_units(cues, captions, turns, **options)
+
+
 def group_units(cues, captions, turns, *, origin, end, render_start, render_end, issues=(), merged_labels=(),
                 caption_edge_pause=.25, fragment_seconds=0.0, fragment_gap=1.0, fragment_unit_seconds=6.0):
     """Return replacement cues and remapped issues before ownership is assigned.
