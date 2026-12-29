@@ -26,17 +26,18 @@ const { chromium } = require('playwright-core');
       if (key === 'version') return send({version:'0.4.86',player_release:'bundled'});
       if (key === 'settings') return send({plex_configured:false});
       if (key === 'youtube/status') return send({enabled:true});
-      if (key === 'youtube/info') return send({captions:[{code:'ru',name:'Russian'}]});
+      if (key === 'youtube/info') return send({captions:[]});
       if (key === 'open') {
         status = {id:live?'live1':'vod1', live, generation:1, title:'Test', duration:130,
           youtube:{id:'abcDEF12345',language:'en',live,dub_default:!live,on_demand:!live},
           ready:false,startable:false,position:0,quality:2160,hdr_mode:'auto',upscale:false,
-          surround:'auto',audio_tracks:[],subtitle_tracks:[],dub:false};
+          surround:'auto',audio_tracks:[],subtitle_tracks:[],subtitles:'off',dub:false};
         return send(status);
       }
       if (key === 'control') {
         const body = r.request().postDataJSON();
         changes.push(body.action);
+        if (body.action === 'subtitles') status.subtitles = body.subtitles;
         if (body.action === 'dub') {
           status.dub = body.enabled; status.generation++;
           status.dub_blocked = body.enabled ? {code:'lease_keystone_unreachable'} : null;
@@ -79,6 +80,15 @@ const { chromium } = require('playwright-core');
     await key(13);
     await p.waitForFunction(()=>window.KevFlixControls.snapshot().notice.includes('Retrying'),null,{polling:30,timeout:3000});
     assert.equal(changes.at(-1),'retry_dub');
+    // A dubbed movie can lack YouTube text tracks. Navigate with the remote.
+    for (let n=0;n<10 && (await snap()).focus!=='captions';n++) await key(39);
+    assert.equal((await snap()).focus,'captions');
+    await key(13);
+    assert.deepEqual((await snap()).menu.rows.map(r=>r.id),['captions:off','captions:dub_gaps','captions:dub']);
+    await key(40); await key(13);
+    await p.waitForFunction(()=>window.KevFlixPlayerUI.session().subtitles==='dub_gaps',null,{timeout:3000,polling:30});
+    await key(13); await key(38); await key(13);
+    await p.waitForFunction(()=>window.KevFlixPlayerUI.session().subtitles==='off',null,{timeout:3000,polling:30});
     await key(40); await key(39);
     assert.equal((await snap()).zone,'bar');
     await key(10009);
@@ -92,9 +102,17 @@ const { chromium } = require('playwright-core');
         youtube:{language:'ru',on_demand:true}};
       window.pauses=0;
       window.KevFlixControls.attach({video:v,session:()=>s,item:()=>null,position:()=>0,
-        isPlaying:()=>true,playPause:()=>window.pauses++,onStatus:()=>{},onMessage:()=>{}});
+        isPlaying:()=>true,playPause:()=>window.pauses++,onStatus:cb=>window.pushStatus=cb,onMessage:()=>{}});
+      const track=document.createElement('track');
+      track.kind='subtitles';
+      v.appendChild(track);
+      const selected={...s,generation:3,subtitles:'dub_gaps',caption_url:'http://test.invalid/movie.vtt?generation=3'};
+      window.pushStatus({...selected,ready_through:30});
+      window.pushStatus({...selected,ready_through:60});
+      window.captionRefresh=track.src;
       v.dispatchEvent(new Event('playing'));
     });
+    assert.match(await p.evaluate(()=>window.captionRefresh), /&through=60$/);
     await p.evaluate(()=>document.getElementById('player').hidden=false);
     await p.waitForFunction(()=>!window.KevFlixControls.snapshot().visible,null,{polling:80,timeout:7000});
     assert.equal(await visible(),false);

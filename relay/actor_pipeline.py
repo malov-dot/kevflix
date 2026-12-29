@@ -48,7 +48,7 @@ from .movie_faults import MovieConfigurationError,MovieContentFallback
 from .timing import schedule_lines
 from .resource_budget import ResourceYield
 from .actor_reference import make_reference,make_pure_reference,validate_reference_file,validate_reference_audio
-from .borrowed_reference import choose_reference_donors as choose_pure_reference_donors, stabilize_scene, check_reply_donors
+from .borrowed_reference import choose_reference_donors as choose_pure_reference_donors, stabilize_scene, check_reply_donors, contaminated_reference
 from .dialogue_ledger import (DialogueLedger,ProtectionLedger,add_utterance,merge_spans,
                               persisted_protection_issues,protection_rows,protection_scope,take_span)
 from .verified_speech import critical_readback_changes
@@ -540,6 +540,95 @@ def rewording_changes(english,shorter):
     line that was negative only has to stay negative (and the other way round); numbers stay strict."""
     negative=[bool(_NEGATIVE.search(str(x).lower().replace('’',"'"))) for x in (english,shorter)]
     return [x for x in critical_readback_changes(english,shorter) if x!='negation_changed' or negative[0]!=negative[1]]
+
+
+def original_dialogue_rows(cues, fallback):
+    """A refused voice is not a refused transcript. Keep display text separate
+    from the synthesis queue, its claims, and the lists of published audio.
+    """
+    rows = []
+    for c in cues:
+        if set(fallback.get(c['id']) or ()) != {'actor_reference_unavailable'}:
+            continue
+        if (not _units.non_english_source(c.get('language')) or c.get('nonverbal')
+                or c.get('singing') or c.get('unclear') or not c.get('text')
+                or nonverbal_reason(c['text']) or (c.get('probability') or 0) < .6):
+            continue
+        rows.append({k: c[k] for k in ('id', 'text', 'language')})
+    return rows
+
+
+def caption_reserve(store, job_id, revision, now):
+    """No extra translator work at startup, on stale heartbeats or near a stall."""
+    import sqlite3
+    requested = False
+    try:
+        for record in store.records('sessions'):
+            session = record['payload']
+            if (session.get('job_id') != job_id or not session.get('dub')
+                    or session.get('job_revision') != revision):
+                continue
+            age = now - session['observed']
+            if not 0 <= age <= 6:
+                continue
+            if (session.get('state') != 'playing'
+                    or session['ready_through'] - session['position'] - age < 30):
+                return False
+            requested |= session.get('caption_request') in ('dub', 'dub_gaps')
+    except (AttributeError, KeyError, TypeError, ValueError, sqlite3.Error):
+        return False
+    return requested
+
+
+def _check_caption_failure(error):
+    from .movie_faults import MovieCancelled, MovieResourceWait
+    from .process import Cancelled
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if (isinstance(error, (Cancelled, MovieCancelled, MovieResourceWait, MemoryError))
+                or getattr(error, 'fault_kind', None) in ('resource', 'cancelled')):
+            raise error
+        error = error.__cause__ or error.__context__
+
+
+def translate_original_dialogue(rows, extra, cues, translate, report):
+    """Optional text is isolated from speech decisions, retries and failure handling."""
+    if not rows or not extra:
+        return  # Do not cold-start a translator solely for display text.
+    extra = extra[:3]  # One small batch, no retries or speech synthesis.
+    try:
+        by_id = {row['id']: dict(row) for row in rows}
+        by_id.update({row['id']: dict(row) for row in extra})
+        combined = [by_id[c['id']] for c in cues if c['id'] in by_id]
+        russian.add_context(combined, cues)
+        russian.add_neighbours(combined, cues)
+        _units.add_dialogue_context(combined, cues)
+        # A bare numeric transcript already displays in English. Never invent
+        # an interjection, unit, time or currency around an isolated number.
+        display = {r['id']: r['text'].strip() for r in extra
+                   if re.fullmatch(r'[0-9]{1,12}[.!?]?', r['text'].strip())}
+        extra = [r for r in extra if r['id'] not in display]
+        answers = translate([russian.request(by_id[r['id']]) for r in extra]) if extra else []
+        if len(answers) != len(extra):
+            raise ValueError('Incomplete optional translation batch')
+        for row, answer in zip(extra, answers):
+            if isinstance(answer, Exception):
+                _check_caption_failure(answer)
+                continue
+            english = answer[0].strip()
+            source = row['text']
+            if (not english or translation_artifact_reason(english, source)
+                    or (already_english(source, english) and any(c.isalpha() for c in source))
+                    or (row['language'] in ('ru','rus') and
+                        (russian.problem(source, english) or russian.says_more(source, english)))):
+                continue
+            display[row['id']] = english
+        if display:
+            report['original_dialogue_english'] = display
+    except Exception as error:
+        _check_caption_failure(error)
+        report['optional_caption_error'] = type(error).__name__
 
 
 def keeps_the_line(source,english,shorter,language='ru'):
@@ -1617,7 +1706,82 @@ def clear_committed_takes(protected,committed,*,keep=(),transition=PROTECTION_TR
     return merge_spans(out,list(keep)),cuts
 
 
-def exchange_tail(cue, following, placement, next_placement, metadata, *, all_cues, protected, canonical, limit):
+def _quiet_reply_extension(start, finish, origin, vocal_stem, rate):
+    """Check every channel of the actual extension, even past the last detected turn."""
+    import math
+    import numpy as np
+    from .nonverbal import INAUDIBLE_DB
+    if (not isinstance(vocal_stem, np.ndarray) or vocal_stem.ndim not in (1, 2)
+            or not isinstance(rate, (int, float)) or not math.isfinite(rate) or rate <= 0
+            or not origin <= start < finish):
+        return False
+    first = math.floor((start-origin)*rate)
+    stop = math.ceil((finish-origin)*rate)
+    if stop > len(vocal_stem):
+        return False
+    tail = vocal_stem[first:stop]
+    if not tail.size or not np.isfinite(tail).all():
+        return False
+    # A short shout can disappear in an average over the whole pause, or
+    # cancel in a stereo downmix. Include the partial last block as well.
+    block = max(1, round(rate*.010))
+    limit = 10**(INAUDIBLE_DB/10)
+    for i in range(0, len(tail), block):
+        power = np.mean(np.square(tail[i:i+block], dtype=np.float64), axis=0)
+        if np.any(power > limit):
+            return False
+    return True
+
+
+def _verified_exchange(cue, following, finish, report, analysis_origin, vocal_stem, rate):
+    """Confirm a word-aligned handoff inside one continuous detected turn."""
+    from .nonverbal import SING_LABELS, SING_LABEL_MIN, _events_dict
+    a, b = cue['end'], following['start']
+    if not 0 <= b-a <= .0101:
+        return False
+    takes = {u.get('cue'):u for u in report.get('utterances') or ()}
+    for c in (cue, following):
+        key = c['id']
+        take = takes.get(key)
+        evidence = (report.get('nonverbal_evidence') or {}).get(key) or {}
+        labels, _ = _events_dict(evidence.get('events'))
+        if (not labels or c.get('singing') or c.get('nonverbal') or evidence.get('reason')
+                or any(labels.get(name, 0.) >= SING_LABEL_MIN for name in SING_LABELS)):
+            return False
+        if (key not in report.get('synthesis_cue_ids', ()) or key in report.get('kept_original_cue_ids', ())
+                or key in report.get('beta_runtime_fallback', {}) or key in report.get('beta_original_fallback', {})
+                or c.get('overlapped') or c.get('turn_overlap') or c.get('overlap_intervals')):
+            return False
+        if (not c.get('translation') or not c.get('english') or not c.get('text')
+                or already_english(c['text'], c['english']) or not take or take.get('canonical_id')
+                or take.get('text') != c['english'] or not take.get('readback')
+                or take.get('critical_readback_issues') != [] or take.get('readback_ordinary_mismatch')
+                or not isinstance(take.get('readback_word_error'), (float, int))
+                or not 0 <= take['readback_word_error'] <= .25
+                or missing_tail_words(c['english'], take['readback'])):
+            return False
+        words = c.get('words')
+        if not words:
+            return False
+        for word, edge in ((words[0], 'start'), (words[-1], 'end')):
+            if not isinstance(word.get(edge), (int, float)) or not abs(word[edge]-c[edge]) <= .001:
+                return False
+    turns = [t for t in (report.get('raw_turns') or ()) if t['start'] < finish and t['end'] > a]
+    if (len(turns) != 1 or not turns[0].get('speaker') or turns[0]['start'] >= a
+            or turns[0]['end'] < following['end']):
+        return False
+    # The previous transcript segment may also contain earlier words. The
+    # reply must account for the entire next segment, with no third speech.
+    segments = [s for s in (report.get('transcript') or ())
+                if analysis_origin+s['start'] < finish and analysis_origin+s['end'] >= a-.001]
+    return (len(segments) == 2 and abs(analysis_origin+segments[0]['end']-a) <= .001
+            and abs(analysis_origin+segments[1]['start']-b) <= .001
+            and abs(analysis_origin+segments[1]['end']-following['end']) <= .001
+            and _quiet_reply_extension(following['end'], finish, analysis_origin, vocal_stem, rate))
+
+
+def exchange_tail(cue, following, placement, next_placement, metadata, *, all_cues, protected, canonical, limit,
+                  report=None, analysis_origin=0., reply_slack=None, unscheduled=(), vocal_stem=None, rate=None):
     """A rapid reply can share at most 180 ms with the preceding English line.
 
     Both finished takes must already fit the scheduler without collisions.
@@ -1625,15 +1789,25 @@ def exchange_tail(cue, following, placement, next_placement, metadata, *, all_cu
     a committed take or a new window.
     """
     a, b = cue['end'], placement['end']
-    if (not 0 < b-a <= .1801 or b > limit or abs(following['start']-a) > .001
+    if (not 0 < b-a <= .1801 or b > limit
             or cue.get('language') != following.get('language')
             or any(not _units.non_english_source(c.get('language')) or c.get('unclear') for c in (cue, following))
             or placement.get('timing_overrun') or next_placement.get('timing_overrun')
             or next_placement['start'] < b + TIGHT_GAP_SECONDS - .0001
             or next_placement['start'] > following['start'] + .24
-            or next_placement['end'] > min(limit,following['end']) + .0001
+            or next_placement['end'] > limit + .0001
             or metadata.get('onset_source') not in ('raw_speech','transcript','other_cue')):
         return False
+    if abs(following['start']-a) > .001 or next_placement['end'] > following['end'] + .0001:
+        # A verified reply may use its own measured slack. No take moves,
+        # and the ordinary 150 ms guard after the pair remains in force.
+        if (not report or not reply_slack or reply_slack['next_onset'] is None
+                or next_placement['end'] > reply_slack['allowed_end'] + .0001
+                or any(c['start'] < next_placement['end'] and c['end'] > placement['start'] for c in unscheduled)
+                or not _verified_exchange(cue, following, next_placement['end'], report, analysis_origin,
+                                          vocal_stem, rate)):
+            return False
+        b = next_placement['end']
     if any(x < b and y > a for x,y in protected):
         return False
     if any(t['start'] < b and t['end'] > a or t.get('cue',t.get('id')) in (cue['id'],following['id'])
@@ -1643,7 +1817,8 @@ def exchange_tail(cue, following, placement, next_placement, metadata, *, all_cu
                    for c in all_cues)
 
 
-def schedule_with_silence_slack(schedule,*,report,all_cues,analysis_origin,analysis_end,window_limit,canonical,edge_blind=0.):
+def schedule_with_silence_slack(schedule,*,report,all_cues,analysis_origin,analysis_end,window_limit,canonical,edge_blind=0.,
+                                vocal_stem=None,rate=None):
     """Apply measured tail bounds inside the existing protection/reschedule path."""
     def bounded(cues,durations,*,origin,end,protected):
         placements,issues=schedule(cues,durations,origin=origin,end=end,protected=protected)
@@ -1686,16 +1861,17 @@ def schedule_with_silence_slack(schedule,*,report,all_cues,analysis_origin,analy
                 return True
             return False
 
-        for index,(cue,duration) in enumerate(zip(cues,durations)):
-            placement=placements[index]
-            # New takes already have a scheduling gap. A provisional take
-            # that moves earlier on retry must not also impose a raw speech
-            # guard on its neighbour. Committed audio remains immovable.
-            obstacles=[]
-            obstacles.extend(dict(item,cue_id=item.get('cue',item.get('id'))) for item in canonical)
-            metadata=_units.silence_slack(cue,raw_turns=report.get('raw_turns') or (),
+        # New takes already have a scheduling gap. Only committed audio is
+        # immovable. Both sides of a rapid exchange need their own bounds.
+        obstacles=[dict(item,cue_id=item.get('cue',item.get('id'))) for item in canonical]
+        def slack(cue):
+            return _units.silence_slack(cue,raw_turns=report.get('raw_turns') or (),
                 transcript=report.get('transcript') or (),all_cues=all_cues,protected=protected,placements=obstacles,
                 origin=analysis_origin,analysis_end=analysis_end,window_limit=window_limit,edge_blind=edge_blind)
+
+        for index,(cue,duration) in enumerate(zip(cues,durations)):
+            placement=placements[index]
+            metadata=slack(cue)
             placement['timing_slack']=metadata
             if cue['id'] in canonical_ids:continue   # canonical placement remains the committed placement
             allowed=metadata['allowed_end']
@@ -1717,7 +1893,9 @@ def schedule_with_silence_slack(schedule,*,report,all_cues,analysis_origin,analy
                     placements[index]={**retry[0],'timing_slack':metadata}
                     continue
                 if index+1<len(cues) and exchange_tail(cue,cues[index+1],placement,placements[index+1],metadata,
-                        all_cues=all_cues,protected=protected,canonical=canonical,limit=min(end,window_limit)):
+                        all_cues=all_cues,protected=protected,canonical=canonical,limit=min(end,window_limit),
+                        report=report,analysis_origin=analysis_origin,reply_slack=slack(cues[index+1]),
+                        unscheduled=unscheduled,vocal_stem=vocal_stem,rate=rate):
                     metadata.update(exchange_tail_seconds=round(placement['end']-cue['end'],4),
                                     silence_limit=allowed,allowed_end=placement['end'])
                     continue
@@ -3507,6 +3685,7 @@ class ActorPipeline:
                     return isinstance(ident,str) and (ident in line_voices or
                         (not ident.startswith('line-') and bool(bank.voice(ident).get('reference'))))
                 picks=choose_pure_reference_donors(active,set(refused),has_voice,turns,strict=True,
+                    neighbor_cues=all_cues if youtube_scene else (),
                     unknown_pitch_needs_same_label=overlap_policy(self.config)['donor_pitch_rule'])   # last resort: a PURE donor (same raw label, no contradicting refined label, no far pitch) or the line keeps its original audio
                 periodic=retry_pitch_donors(active,refused,picks,has_voice,turns,speech,origin,rate)
                 evidence=recover_short_references(active,refused,picks,turns,line_voices,speech,origin,rate,
@@ -3550,6 +3729,16 @@ class ActorPipeline:
                         report['scene_voice_matches']=stable
                         for cid in decisions.keys() & stable.keys():
                             decisions[cid].update(result='scene',donor=stable[cid]['donor'])
+                    # Pitch, embedding and scene retries must pass the same sample check.
+                    for cid, pick in list(picks.items()):
+                        if pick.get('label_relation') == 'reviewed-actor' or not contaminated_reference(pick['donor'], all_cues, turns):
+                            continue
+                        picks.pop(cid)
+                        for key in ('second_pitch_matches', 'short_reference_matches', 'scene_voice_matches'):
+                            report.get(key, {}).pop(cid, None)
+                        if cid in decisions:
+                            decisions[cid].update(result='rejected', reason='neighboring_speech')
+                        report.setdefault('contaminated_donors', {})[cid] = pick['donor']['id']
                 borrowed={}
                 for cue in active:
                     pick=picks.get(cue['id'])
@@ -3606,7 +3795,7 @@ class ActorPipeline:
             answers=russian_corrections.translated_batch(translation_rows,active,review_doc,
                 self._language_client(owner).english_batch)
             if len(answers)!=len(translation_rows):
-                raise MovieConfigurationError('translation_batch_mismatch','Translator answered %d rows for %d'%(len(answers),len(translation_rows)))
+                raise MovieConfigurationError('translation_batch_mismatch','Incomplete dialogue translation batch')
             # A model that rambles past its token budget or answers nothing for an ordinary short line is asked again with a
             # word budget that fits the line's own length (Owner 2026-10-19: every spoken line is dubbed).
             answers=list(answers)
@@ -3677,6 +3866,14 @@ class ActorPipeline:
             translated={r['id']:r for r in json.loads(response.read_text(encoding='utf-8'))}
             for cue in active:
                 if cue['id'] in translated:cue.update(translated[cue['id']])
+            if (isinstance(source_channel_layout, dict) and source_channel_layout.get('kevflix_youtube_id')
+                    and not review_doc and translated):
+                extra = original_dialogue_rows(cues, report.get('beta_original_fallback') or {})
+                if extra and caption_reserve(store, job_id, revision, time.time()):
+                    owner.check()
+                    translate_original_dialogue(translation_rows, extra, cues,
+                                                self._language_client(owner).english_batch, report)
+                    owner.check()
         timing['translation']=time.perf_counter()-stamp
         # Translation is the last cue mutation, so this final policy is the one
         # persisted and later recomputed from the plan's own evidence.
@@ -4376,7 +4573,7 @@ class ActorPipeline:
             from . import actor_beta_timing as _beta_timing
             schedule=schedule_with_silence_slack(schedule,report=report,all_cues=all_cues,analysis_origin=origin,
                 analysis_end=end,window_limit=line_state['new_take_end_limit'] if line_state else end,canonical=canonical,
-                edge_blind=slack_edge_blind(self.config))
+                edge_blind=slack_edge_blind(self.config),vocal_stem=speech,rate=rate)
             cues,lines,placements,timing_issues,protected=_beta_timing.schedule_with_reschedule(
                 issues,report,cues,lines,protected,end=end,schedule=schedule,merge=merge_spans,
                 floor_for=lambda cs:max([low]+[item['end']+.04 for item in carry if cs and item['source_start']<cs[0]['start']]))

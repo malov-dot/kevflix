@@ -51,8 +51,76 @@ def _dominant_raw_label(cue, speech_regions):
         return None
 
 
+def _touches_other_dialogue(donor, neighbors, tolerance=.001):
+    """Check the actual conditioning span, including padding beyond a short turn."""
+    span = (donor.get('line_reference') or {}).get('source_interval')
+    if not span or len(span) != 2 or not span[0] < span[1]:
+        return None
+    # Cue times are rounded to milliseconds. A centered one-second sample
+    # around a 999 ms line can graze both boundaries by half a millisecond.
+    return any(min(span[1], c['end']) - max(span[0], c['start']) > tolerance + 1e-9
+               for c in neighbors if c['id'] != donor['id'])
+
+
+def contaminated_reference(donor, neighbors, turns):
+    """Veto mixed samples, without treating cue-edge padding as another actor.
+
+    Utterance refinement allows a 40 ms speech boundary pad. Prefer cleaner
+    alternatives even within that pad, but only reject a loan for material
+    intrusion or a different raw voice. Raw turns have no tolerance, as in
+    line_reference_plan and the reviewed gate. Neither needs a transcript.
+    """
+    if _touches_other_dialogue(donor, neighbors, tolerance=.04):
+        return True
+    span = (donor.get('line_reference') or {}).get('source_interval')
+    if not span or len(span) != 2 or not span[0] < span[1]:
+        return False  # No line span to audit. Admission checks its own provenance.
+    labels = {t['speaker'] for t in turns if t['start'] < span[1] and span[0] < t['end']}
+    if len(labels) > 1:
+        return True
+    label = _dominant_raw_label(donor, turns) if labels else None
+    return bool(label and label not in labels)
+
+
+def _cleaner_donor(cue, ranked, neighbors, turns):
+    """Break a tie in speaker evidence only when the new sample avoids nearby dialogue."""
+    ranked = sorted(ranked, key=lambda item: item[0])
+    first = ranked[0]
+    _, same, _, _, relation, adjacent, _, original = first
+    hz = cue.get('f0_median_hz')
+    mixed = contaminated_reference(original, neighbors, turns)
+    if not mixed and not _touches_other_dialogue(original, neighbors):
+        return first
+    fallback = None if mixed else first
+    if not (same and relation == 'same' and hz):
+        return fallback
+
+    def distance(row):
+        pitch = row.get('f0_median_hz')
+        return abs(12 * math.log2(float(hz) / float(pitch))) if pitch else math.inf
+
+    limit = min(DONOR_PITCH_SEMITONES, distance(original))
+    source = original.get('voice_source') or {}
+    for candidate in ranked[1:]:
+        _, raw_match, _, _, label, nearby, _, other = candidate
+        alternative = other.get('voice_source') or {}
+        if (raw_match and label == 'same' and nearby == adjacent
+                and original.get('film_speaker') == other.get('film_speaker')
+                and source.get('bank_ident') == alternative.get('bank_ident')
+                and (source.get('line_reason') == 'merged_label' or alternative.get('line_reason') != 'merged_label')
+                and not (other.get('unclear') or other.get('overlap_relaxed'))
+                and distance(other) <= limit
+                and not contaminated_reference(other, neighbors, turns)):
+            contact = _touches_other_dialogue(other, neighbors)
+            if contact is False:
+                return candidate
+            if contact and fallback is None:
+                fallback = candidate  # only a brief edge graze, keep looking for none
+    return fallback
+
+
 def choose_reference_donors(cues, refused_ids, usable, speech_regions, *, max_gap=DONOR_MAX_GAP_SECONDS, raw_label=None,
-                            strict=False, unknown_pitch_needs_same_label=True):
+                            strict=False, unknown_pitch_needs_same_label=True, neighbor_cues=()):
     """Who lends a reference to each refused (too short, overlapped, no embedding) line of this window. Every refused line
     that has ANY usable donor within max_gap gets one (owner rule: every line is dubbed); a refused line with none is absent
     and keeps its original audio. Returns {cue_id: {'donor', 'same_raw_label', 'gap_seconds', 'pitch_mismatch'} + additive
@@ -71,7 +139,9 @@ def choose_reference_donors(cues, refused_ids, usable, speech_regions, *, max_ga
     only a PURE donor qualifies - the same dominant raw diarization label as the borrower (an unknown label on either side
     is not a match), a refined speaker label that does not contradict the borrower's, and a median pitch that is not far
     from the borrower's. A line the raw diarization did not hear at all may take the line right beside it when the refined
-    label is the same and both pitches agree. With no pure donor the line is absent and keeps its original audio."""
+    label is the same and both pitches agree. With no pure donor the line is absent and keeps its original audio.
+    With neighbor_cues, prefer an equally supported sample free of neighboring dialogue in the same proximity class.
+    A materially mixed sample cannot be lent even when it is the sole qualifying donor."""
     label_of = raw_label or _dominant_raw_label
 
     def span(cue):
@@ -117,7 +187,11 @@ def choose_reference_donors(cues, refused_ids, usable, speech_regions, *, max_ga
                    0 if relation == 'same' else 1, 0 if same else 1, round(gap, 6), -(y - x), donor['id'])
             ranked.append((key, same, gap, far, relation, adjacent, theirs, donor))
         if ranked:
-            key, same, gap, far, relation, adjacent, theirs, donor = min(ranked, key=lambda item: item[0])
+            selected = (_cleaner_donor(cue, ranked, neighbor_cues, speech_regions) if strict and neighbor_cues
+                        else min(ranked, key=lambda item: item[0]))
+            if selected is None:
+                continue
+            key, same, gap, far, relation, adjacent, theirs, donor = selected
             picks[cue['id']] = {'donor': donor, 'same_raw_label': same, 'gap_seconds': round(gap, 3), 'pitch_mismatch': bool(far),
                                 'label_relation': relation, 'adjacent': adjacent, 'borrower_local_speaker': mine_refined,
                                 'donor_local_speaker': theirs, 'preference': PREFERENCE_VERSION, 'strict': bool(strict)}

@@ -559,6 +559,18 @@ _LOCATION = re.compile(
 def lost_detail(english, shorter):
     """Catch a clipped clause in a timing retry. Leave genuine rephrasings alone."""
     full, brief = (' '.join(s.lower().replace('’', "'").split()) for s in (english, shorter))
+    # An address followed by a command and a separate thought. Only reject
+    # a deletion: the retry goes straight from the address to the remaining
+    # thought, without retaining the action, its object, or any new wording.
+    command = re.fullmatch(
+        r"([a-z]+), (bring|take|leave|keep|send|call|tell|give|show|move|open|close) "
+        r"(?:my|your|his|her|our|their|the) ([a-z]+)(?: [a-z]+)?, (.+)", full)
+    if command and brief.startswith(command[1] + ', '):
+        rest = re.findall(r"[\w']+", brief[len(command[1])+2:])
+        tail = re.findall(r"[\w']+", command[4])
+        if (rest and tail and rest[0] == tail[0] and set(rest) <= set(tail)
+                and command[2] not in rest and command[3] not in rest):
+            return True
     # A whole location or target vanished after the same lead-in. Compare
     # through the clause boundary so a moved object or paraphrase can pass.
     for match in _LOCATION.finditer(full):
@@ -576,6 +588,13 @@ def lost_detail(english, shorter):
 def short_question(source, english, shorter):
     """Repair a literal fragment only when the full question supplies the grammar."""
     ru, full, brief = (' '.join(s.replace('’', "'").split()) for s in (source, english, shorter))
+    # A bare "want" cannot stand in for the omitted infinitive. Require the
+    # same auxiliary and subject, with no explicit object or further clause.
+    if (re.fullmatch(r'(?:а )?(?:за)?(?:хочу|хочешь|хочет|хотим|хотите|хотят) ли '
+                     r'(?:я|ты|он|она|вона|мы|вы|они)\?', ru, re.I)
+            and re.fullmatch(r'(?:Will|Would|Do|Does|Did) (?:I|you|he|she|we|they) want\?', brief)
+            and full in (brief[:-1] + ' to?', brief[:-1] + ' to, though?')):
+        return brief[:-1] + ' to?'
     # A negative echo repeats the speaker's auxiliary. Do not turn a
     # how-to question, a named object or a second clause into an echo.
     if (brief.lower() == 'how not?' and re.fullmatch(
@@ -747,10 +766,18 @@ def performed_french(text):
                          'говорит','сказал','сказала','перевод','означает','значит','будет','только','по','за','на','для'})
 
 
+# An ASR comma can separate the verb from its object. Across a comma
+# require a demonstrative phrase qualified by a subordinate clause. A
+# literal reference to death followed by a new sentence stays untouched.
+_LOVE_INTENSIFIER = re.compile(
+    r'\b(я|ты|мы|вы|он|она|они)\s+смерть\s+(?:как\s+)?(люб(?:лю|ишь|ит|им|ите|ят))'
+    r'(?=\s+[а-яё]|,\s+(?:такие|такое|такую)\s+[а-яё-]+'
+    r'(?:\s+(?:о|об|про|с|из|для)\s+(?:[а-яё-]+\s+)?[а-яё-]+)?,\s*чтобы?\b),?', re.I)
+
+
 def problem(source, english):
     """Reject definite errors before budgeting a second take or speaking it."""
-    if (re.search(r'\b(?:я|ты|мы|вы|он|она|они)\s+смерть\s+(?:как\s+)?люб(?:лю|ишь|ит|им|ите|ят)\s+[а-яё]',source,re.I)
-            and re.search(r'\bloves?\s+death\b', english, re.I)):
+    if _LOVE_INTENSIFIER.search(source) and re.search(r'\bloves?\s+death\b', english, re.I):
         return 'literal_intensifier'
     issue = spoken_problem(source, english)
     if issue:
@@ -840,9 +867,7 @@ def normalize(text):
                   'мы с вашей дочерью любим друг друга', text, flags=re.I)
     # A colloquial intensifier before love + its object. Literal love of
     # death, a quoted noun, or a sentence ending at the verb stays intact.
-    text = re.sub(r'\b(я|ты|мы|вы|он|она|они)\s+смерть\s+(?:как\s+)?'
-                  r'(люб(?:лю|ишь|ит|им|ите|ят))(?=\s+[а-яё])',
-                  r'\1 очень \2', text, flags=re.I)
+    text = _LOVE_INTENSIFIER.sub(r'\1 очень \2', text)
     text = _CALLED_NAME.sub(lambda m: _CALLED[m.group(1)], text)
     if _KEEP_CHANGE.match(text):
         text = re.sub(r'\bсдачи\s+не\s+(?:надо|нужно)\b','оставьте сдачу себе',text,flags=re.I)

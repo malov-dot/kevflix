@@ -6,12 +6,15 @@ speech analysis plus about 25 s of translation, paid by the first chunk while th
 generated voice-like clip take about 7 s and leave the real first chunk about 1 s of analysis.
 
 Nothing here is cached, counted or reported as analysis: each tool is called directly, below the worker's raw-inference
-cache, so no row exists for the generated clip. A step that fails only means that step stays cold; it never fails the worker.
+cache, so no row exists for the generated clip. Ordinary failures leave a step cold. Cancellation and resource
+holds still reach the worker's guarded request handler.
 """
 from __future__ import annotations
 
 import time
 import uuid
+
+from relay.movie_faults import MovieCancelled, MovieResourceWait
 
 SAMPLE_ROW = ('Esto es una prueba de una frase corta para el detector de idioma.', 'es')
 CLIP_SECONDS = 10.0
@@ -31,6 +34,14 @@ def voice_like_clip(seconds=CLIP_SECONDS, rate=RATE):
     return (0.25 * voice * shape * gate + noise).astype('float32')
 
 
+def _step_failure(error):
+    # LanguageTools can wrap a backend MemoryError as a configuration fault.
+    for cause in (error, error.__cause__):
+        if isinstance(cause, (MemoryError, MovieCancelled, MovieResourceWait)):
+            raise cause
+    return '%s: %s' % (type(error).__name__, str(error)[:160])
+
+
 def run(worker, translation, io_dir, part='all'):
     """part 'first': only what the first window of a video marked Russian needs (its own recognizer, speakers, translator);
     'rest': the other models, run once no real request waits; 'all': everything (the language is not known).
@@ -48,7 +59,14 @@ def run(worker, translation, io_dir, part='all'):
             steps[name] = round(time.perf_counter() - begun, 2)
             return result
         except Exception as error:  # noqa: BLE001 - one cold step is not a failure of the worker
-            steps[name] = '%s: %s' % (type(error).__name__, str(error)[:160])
+            steps[name] = _step_failure(error)
+
+    # Only the serial window worker handles these futures. The background
+    # loader takes no WAV and uses LanguageTools' normal single-instance lock.
+    # Join at the existing idle warm-up, never in front of the first window.
+    if part == 'rest' and getattr(worker, 'listener_load', None) is not None:
+        pending, worker.listener_load = worker.listener_load, None
+        step('listener_load_wait', pending.result)
 
     path = io_dir / ('warmup-%s.wav' % uuid.uuid4().hex)
     try:
@@ -85,6 +103,10 @@ def run(worker, translation, io_dir, part='all'):
             else:
                 steps['speakers'] = 'skipped'
         if translation and part != 'rest' and not getattr(worker, 'generic', False):
+            pool = getattr(worker, 'listener_pool', None)
+            if (part == 'first' and getattr(worker, 'device', None) == 'cuda' and pool is not None
+                    and getattr(worker, 'listener_load', None) is None and language.first_listener is None):
+                worker.listener_load = step('listener_submit', lambda: pool.submit(language._first_listener))
             step('translation', lambda: language.english_batch([SAMPLE_ROW]))
     finally:
         try:

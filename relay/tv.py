@@ -195,6 +195,38 @@ class _PlexLoudnessOwner(ProcessOwner):
             raise TimeoutError("Playback audio is ready")
 
 
+def youtube_dialogue_captions(chunks, revision, *, gaps_only):
+    """Read only final spoken-dialogue decisions. Song and uncertain audio stay original."""
+    result, seen = [], set()
+    ready = [chunk["payload"] for chunk in chunks if chunk["state"] in ("ready", "approved")
+             and (revision is None or chunk["payload"].get("revision", 1) == revision)]
+    replaced = {key for p in ready for key in p.get("published_cue_ids") or ()}
+    boundaries = sorted({cue["start"] for p in ready for cue in p.get("cues") or ()}) if gaps_only else []
+    for payload in ready:
+        original = set(payload.get("beta_original_fallback") or ()) | set(payload.get("beta_runtime_fallback") or ())
+        display = payload.get("original_dialogue_english") or {}
+        for cue in payload.get("cues") or ():
+            ident = cue.get("id")
+            if (not ident or ident in seen or cue.get("singing") or cue.get("nonverbal")
+                    or cue.get("unclear") or (gaps_only and (ident in replaced or ident not in original))):
+                continue
+            text = cue.get("english") or display.get(ident)
+            if not text:
+                continue
+            seen.add(ident)
+            end = cue["end"]
+            if gaps_only:
+                from bisect import bisect_right
+                # Let brief replies linger only until the next line or the window edge.
+                stop = cue["start"] + min(2.5, max(1.4, .32 * len(text.split())))
+                next_index = bisect_right(boundaries, cue["start"])
+                if next_index < len(boundaries):
+                    stop = min(stop, boundaries[next_index])
+                end = max(end, min(stop, payload.get("end", stop)))
+            result.append({"start": cue["start"], "end": end, "text": text})
+    return result
+
+
 class TVService:
     def __init__(self, config, store, coordinator, plex=None):
         self.config, self.store, self.jobs = config, store, coordinator
@@ -900,6 +932,8 @@ class TVService:
             allowed = ["off", "auto", "dub"] + [str(s["index"]) for s in value["streams"]
                 if s.get("codec_type") == "subtitle" and s.get("codec_name") in ("subrip", "ass", "ssa", "webvtt", "mov_text", "text")]
             allowed += ["yt:" + item["code"] for item in value.get("yt_captions") or []]
+            if value.get("yt_range"):
+                allowed.append("dub_gaps")
             if selection not in allowed:
                 raise ValueError("Choose an available text subtitle track")
             if selection.startswith("yt:"):
@@ -907,7 +941,7 @@ class TVService:
                     self.youtube_source().captions(value["youtube"]["id"], selection[3:])      # fetched once (a few seconds), then cached
                 except Exception as error:
                     raise ValueError(str(error) or "Those captions could not be loaded")
-            if selection == "dub" and not value["job_id"]:
+            if selection in ("dub", "dub_gaps") and not value["job_id"]:
                 raise ValueError("Turn English dubbing on before choosing its subtitles")
             value["subtitles"] = selection
         elif action == "progress_sync":
@@ -1013,7 +1047,7 @@ class TVService:
                     value["job_revision"] = job["payload"].get("revision", 1) if job else None
                     # Production-rate samples (producer_policy.production_samples) ignore completions older than this.
                     value["job_attached_at"] = time.time() if job else 0.0
-                    if not value["dub"] and value["subtitles"] == "dub":
+                    if not value["dub"] and value["subtitles"] in ("dub", "dub_gaps"):
                         value["subtitles"] = "off"
             if self.active_session == ident and self.active_owner:
                 self.active_owner.cancel()
@@ -1258,6 +1292,8 @@ class TVService:
             "rating_key": "", "transcode_session": "", "audio_index": value["audio_index"],
             "state": value["state"], "position": value["position"], "duration": value["duration"],
             "observed": time.time(), "epoch": value["epoch"], "job_id": value["job_id"],
+            **({"caption_request": value.get("subtitles"), "job_revision": value.get("job_revision"),
+                "ready_through": self.ready_through(value)} if value.get("yt_range") and value.get("dub") else {}),
             "dub": value["dub"], "watch": value["watch"], "watch_mode": value["watch_mode"]})
         if value["sync_progress"] and value["plex_key"] and (state == "ended" or time.time() - value.get("progress_at", 0) >= 15):
             value["progress_at"] = time.time()
@@ -3332,7 +3368,12 @@ class TVService:
         selection, base = value["subtitles"], value["start_index"] * value["segment_seconds"]
         if not value["dub"] and not value["compatibility"]:
             base = 0
-        if selection == "dub" and value["job_id"]:
+        if selection in ("dub", "dub_gaps") and value["job_id"] and value.get("yt_range"):
+            cues = youtube_dialogue_captions(self.store.chunks(value["job_id"]), value.get("job_revision"),
+                                             gaps_only=selection == "dub_gaps")
+        elif selection in ("dub", "dub_gaps") and not value["job_id"]:
+            cues = []
+        elif selection == "dub" and value["job_id"]:
             cues = []
             seen = set()
             for chunk in self.store.chunks(value["job_id"]):

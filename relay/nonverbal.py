@@ -447,6 +447,11 @@ def translation_artifact_reason(english, source=None):
             src = re.sub(r'[\W_]+', '', ''.join(_TR.get(ch, ch) for ch in source.casefold()))
             eng = re.sub(r'[\W_]+', '', english.casefold())
             words = re.findall(r"[a-z]+(?:'[a-z]+)?", english.casefold())
+            # Short particles and replies can also come back spelled in Latin
+            # letters. Exclude personal names and valid English cognates.
+            if src == eng and re.fullmatch(r'(?:на|нет|да|что|кто|зачем|куда|когда|почему|спасибо|пожалуйста)[ .?!…]*',
+                                           source.strip(), re.I):
+                return 'transliteration_not_translation'
             if len(src) >= 16 and eng and sum(1 for w in words if w in _EN_WORDS) <= 1:    # real English words => a translation
                 import difflib
                 if difflib.SequenceMatcher(None, src, eng).ratio() >= 0.8 and not _patronymic_address(source, english):

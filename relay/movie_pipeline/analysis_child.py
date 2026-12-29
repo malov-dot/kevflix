@@ -916,6 +916,9 @@ def _dispatch(worker, out, guard, requests, cancelled):
 
     beside = ThreadPoolExecutor(6, 'analysis-child-beside')
     in_order = ThreadPoolExecutor(1, 'analysis-child-window', initializer=initializer)
+    # A staged warm-up may preload the shared, CPU-only English listener.
+    # Use the existing pool so shutdown still joins it inside the lease.
+    worker.listener_pool = beside
     try:
         while True:
             item = requests.get()
@@ -953,6 +956,7 @@ def _dispatch(worker, out, guard, requests, cancelled):
         stopping.set()
         in_order.shutdown(wait=True, cancel_futures=True)
         beside.shutdown(wait=True, cancel_futures=True)
+        worker.listener_pool = None
     if not failures.empty():
         raise failures.get()
     return EXIT_OK

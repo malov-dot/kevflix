@@ -268,6 +268,12 @@
     if (!list.length && Y.info && Y.infoFor === videoId(status) && Array.isArray(Y.info.captions)) {
       list = Y.info.captions.filter(function (t) { return t && t.code; }).map(function (t) { return { index: 'yt:' + t.code, title: String(t.name || t.code) + (t.auto ? ' (auto-generated)' : '') }; });
     }
+    if (status.dub && !status.live) {
+      list.unshift({ index: 'dub', title: 'English dubbing text' });
+      if ((status.youtube || {}).on_demand) {
+        list.unshift({ index: 'dub_gaps', title: 'English for undubbed lines' });
+      }
+    }
     return list;
   }
   function context() {
@@ -852,6 +858,14 @@
       return;
     }
     var newHold = S.mode === 'youtube' && status.dub_blocked && !S.status.dub_blocked;
+    // The bundled player refreshes its 'dub' track as segments arrive. Keep
+    // the optional YouTube gap track current too, retaining its seek offset handler.
+    if (mode === 'youtube' && status.subtitles === 'dub_gaps' && S.status.subtitles === 'dub_gaps' &&
+        status.generation === S.status.generation && status.ready_through !== S.status.ready_through &&
+        status.caption_url && ui.video) {
+      var track = ui.video.querySelector('track[kind="subtitles"]');
+      if (track) { track.src = status.caption_url + '&through=' + encodeURIComponent(status.ready_through); }
+    }
     S.status = status;
     if (newHold && !S.menu && waitingForDub(status)) { showBar(false); }
     if (S.mode === 'youtube') { var id = videoId(status); if (id && id !== Y.infoFor) { loadInfo(id); } }
