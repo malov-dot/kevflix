@@ -1,0 +1,147 @@
+"""Check dry cloned speech against its own conditioning sample, before mixing.
+
+CPU only. This detects severe changes in voicing and bandwidth, not speaker
+identity. It neither runs a second model nor adjusts the pitch of the voice.
+"""
+from .dialogue_units import non_english_source
+
+
+def profile(samples, rate):
+    """Gain-independent measurements from up to six seconds of active speech."""
+    import numpy as np
+    from scipy.signal import resample_poly, butter, sosfilt
+    if not 16000 <= rate <= 192000:
+        return None
+    data = np.asarray(samples[:6*rate], dtype=np.float32)
+    if data.ndim == 2:
+        data = data.mean(axis=1)
+    if data.ndim != 1 or len(data) < .8*rate or not np.isfinite(data).all():
+        return None
+    pcm = resample_poly(data, 16000, rate)
+    # 40 ms blocks. Ignore room tone, pauses and the quiet ends of words.
+    frames = pcm[:len(pcm)//640*640].reshape(-1,640).astype(float)
+    frames -= frames.mean(axis=1, keepdims=True)
+    energy = np.mean(frames**2, axis=1)
+    frames = frames[energy >= max(1.e-7, .05*np.quantile(energy,.9))]
+    if len(frames) < 12:
+        return None
+    power = (abs(np.fft.rfft(frames*np.hanning(640)))**2).mean(axis=0)
+    def band(lo, hi):
+        return float(10*np.log10(1.e-14 + power[lo//25:hi//25].sum()))
+    middle = band(525,2400)
+    # Repetition of low harmonics, independent of the note being spoken.
+    # 40..235 samples at 16 kHz covers approximately 68..400 Hz.
+    # Normalize by the energy shared at each lag, as in a musical pitch
+    # detector. Otherwise deep voices score worse simply for longer periods.
+    body = sosfilt(butter(3,[65,1950],btype='bandpass',fs=16000,output='sos'),frames)
+    ac = np.fft.irfft(abs(np.fft.rfft(body,1024))**2)[:,40:236]
+    sums = np.pad(np.cumsum(body**2,axis=1),((0,0),(1,0)))
+    lag = np.arange(40,236)
+    ac *= 2/(sums[:,640-lag]+sums[:,640,None]-sums[:,lag]+1.e-15)
+    strength = ac.max(axis=1)
+    return dict(low=band(75,425)-middle, high=band(4500,7100)-middle,
+                regular=float(np.median(strength)), strong=float(np.quantile(strength,.8)),
+                weak=float(np.mean(strength < .44)))
+
+
+def narrow(p):
+    # Both ends must be missing. A high voice alone has little bass.
+    return bool(p and p['low'] < -16 and p['high'] < -44)
+
+
+def defect(ref, take):
+    if not ref or not take:
+        return None
+    lost_body = ref['low']-take['low']
+    if narrow(take) and lost_body > 12 and ref['high']-take['high'] > 18:
+        return 'bandwidth_loss'
+    # Distinguish a raspy or muffled clone from an expressive pitch change:
+    # require a strongly voiced reference, lost periodicity AND spectral loss.
+    if (ref['regular'] > .78 and ref['weak'] <= .25 and take['weak'] >= .30
+            and take['regular'] < .55 and ref['regular']-take['regular'] > .32
+            and (ref['high']-take['high'] > 8 or lost_body > 10)):
+        return 'irregular_spectral_loss'
+    if ref['regular'] < .60 or ref['weak'] > .20:
+        return None
+    if (take['weak'] >= .57 and take['regular'] < .40 and take['strong'] < .60
+            and ref['strong']-take['strong'] > .17):
+        return 'lost_voicing'
+    if (take['low'] < -16 and lost_body > 11 and take['weak'] >= .30
+            and ref['regular']-take['regular'] > .21 and ref['strong']-take['strong'] > .15):
+        return 'thin_irregular_voice'
+    return None
+
+
+class VoiceCheck:
+    """One render window. Cache measurements only, never PCM or actor state."""
+    def __init__(self, language):
+        self.language = language
+        self.profiles = {}
+        self.unmeasured = set()
+
+    def read(self, path, digest):
+        import soundfile as sf
+        key = str(path), digest
+        if key not in self.profiles:
+            try:
+                with sf.SoundFile(str(path)) as audio:
+                    sr = audio.samplerate
+                    if not 16000 <= sr <= 192000 or audio.channels > 2:
+                        return None
+                    if audio.frames > sr*6:
+                        import numpy as np
+                        parts = []
+                        for pos in (0, (audio.frames-2*sr)//2, audio.frames-2*sr):
+                            audio.seek(pos)
+                            parts.append(audio.read(sr*2,dtype='float32'))
+                        data = np.concatenate(parts)
+                    else:
+                        data = audio.read(dtype='float32')
+                    self.profiles[key] = profile(data, sr)
+            except (RuntimeError, OSError, ValueError):
+                self.profiles[key] = None
+        return self.profiles[key]
+
+    def issue(self, cue, path, receipt):
+        if (receipt.get('engine') != 'VoxCPM2/audio.cpp' or receipt.get('canonical_id')
+                or receipt.get('singing') or not non_english_source(cue.get('language') or self.language)
+                or (cue.get('voice_source') or {}).get('delivery','base') != 'base'
+                or any(cue.get(k) for k in ('singing','nonverbal','unclear','overlapped',
+                                            'turn_overlap','overlap_intervals','overlap_relaxed'))):
+            return None
+        voice = receipt.get('voice')
+        if not isinstance(voice,dict) or not voice.get('reference') or not path:
+            return None
+        ref = self.read(voice['reference'], voice.get('reference_sha256'))
+        take = self.read(path, receipt.get('sha256')) if ref else None
+        if not ref or not take:
+            self.unmeasured.add(cue['id'])
+            return None
+        return defect(ref,take)
+
+    def measured(self, path, receipt):
+        voice = receipt.get('voice')
+        if not isinstance(voice,dict):
+            return False
+        return bool(self.profiles.get((str(voice.get('reference')), voice.get('reference_sha256')))
+                    and self.profiles.get((str(path), receipt.get('sha256'))))
+
+    def protect(self, cues, lines, fallback):
+        # Also check cached takes and the final PCM after any tempo changes.
+        # after_takes expands the existing original-audio protection intervals.
+        by_id = {c['id']:c for c in cues}
+        for line in lines:
+            ident = line['cue']
+            reason = self.issue(by_id[ident], line.get('audio'), line)
+            if not line.get('canonical_id') and line.get('voice_retry_unsafe'):
+                reason = reason or 'no_clear_retry'
+            if reason:
+                fallback.setdefault(ident, []).append('voice_quality:'+reason)
+
+    def preserve(self, cue, timed, processed):
+        """Undo optional filtering if it damaged a previously clear take."""
+        if (timed[1].get('sha256') != processed[1].get('sha256')
+                and self.issue(cue,*processed) and not self.issue(cue,*timed)
+                and self.measured(*timed)):
+            return timed[0],dict(timed[1],voice_filter_bypassed=True)
+        return processed

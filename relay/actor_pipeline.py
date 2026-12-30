@@ -840,6 +840,11 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         verdict=check(*got) if check is not None else {'critical':False,'error':0.}
         entry={'seed':seed,'seconds':round(seconds,3),'overrun':seconds>window+1e-6,
                'critical':bool(verdict.get('critical')),'error':round(float(verdict.get('error') or 0.),3)}
+        if verdict.get('voice_issue'):
+            entry['voice_issue']=verdict['voice_issue']
+            entry['critical']=True
+        if verdict.get('voice_unmeasured'):
+            entry['voice_unmeasured']=True
         factor=float((got[1].get('fit') or {}).get('factor') or 1.)
         entry['factor']=round(factor,3)
         entry['fast']=window_fit_factor(got[1],window)>PREFERRED_FIT_FACTOR      # F03: the window's demand, not the line-end fit
@@ -864,7 +869,10 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
             attempts.append(({'seed':seed,'error':type(error).__name__,'accepted':False,'unusable':True,
                               **({'text':text} if text is not None else {})},None,text))
             return False
-        attempts.append((judge(seed,got,text),got,text))
+        judged=judge(seed,got,text)
+        if initial.get('voice_issue') and (judged.get('voice_unmeasured') or judged.get('tail_ok') is not True):
+            judged['accepted']=False
+        attempts.append((judged,got,text))
         return attempts[-1][0]['accepted']
     def try_shorter():
         shorter=concise()
@@ -895,6 +903,24 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         usable=[item for item in attempts if item[1] is not None]
     accepted=[item for item in usable if item[0]['accepted']]
     target=min(window,line_span) if line_span is not None and 0<line_span<math.inf else None
+    # A clean-sounding retry is no substitute if words went missing. Never
+    # trade a voice fault for a failed readback, even in the fallback ranking.
+    if initial.get('voice_issue'):
+        # Deliberately require a positive tail check to replace a failed
+        # primary. Missing readback evidence does not establish completeness.
+        clear=[item for item in usable if not item[0]['critical'] and not item[0]['overrun']
+               and not item[0].get('voice_unmeasured')
+               and item[0]['error']<=READBACK_ORDINARY_ERROR and item[0].get('tail_ok') is True]
+        if clear:
+            usable=clear
+            accepted=[item for item in clear if item[0]['accepted']]
+        else:
+            return path,dict(receipt,voice_retry_unsafe=True,seed_retry={
+                'window':round(window,3),'chosen_seed':primary,'accepted':False,
+                'attempts':[item[0] for item in attempts]})
+    else:
+        # An unusable alternate cannot disqualify a healthy primary.
+        usable=[item for item in usable if not item[0].get('voice_issue')]
     best=accepted[0] if accepted else min(usable,key=lambda item:(item[0]['critical'] or item[0]['error']>=UNINTELLIGIBLE_ERROR,
         item[0]['overrun'],item[0]['error']>READBACK_ORDINARY_ERROR,item[0].get('tail_ok') is False,item[0]['fast'],
         item[0]['factor'],item[0]['error'] if target else 0,
@@ -4295,13 +4321,20 @@ class ActorPipeline:
                 raise answer
             english=str(answer[0]).strip()
             return english if english and english!=cue['english'] else None
+        voice_check=None
+        if (self._audio_stream or {}).get('kevflix_youtube_id') and _beta.beta_settings(self.config):
+            from .voice_integrity import VoiceCheck
+            voice_check=VoiceCheck((report.get('language') or {}).get('language'))
         def take_check(cue,path,receipt):
             if receipt['sha256'] not in verified:
                 verified[receipt['sha256']]=readback_of(receipt.get('requested_text') or cue['english'],path,receipt['seconds'])
             entry=verified[receipt['sha256']]
             # 'readback' + 'intended' let choose_take check that the LAST words of the line were actually spoken (a take that stops early
             # passes the word-error gate at .25 when only one word is missing)
-            return {'critical':bool(entry['critical_readback_issues']),'error':entry['readback_word_error'],
+            problem=voice_check.issue(cue,path,receipt) if voice_check else None
+            return {'critical':bool(entry['critical_readback_issues'] or problem),'voice_issue':problem,
+                    'voice_unmeasured':bool(voice_check and not voice_check.measured(path,receipt)),
+                    'error':entry['readback_word_error'],
                     'readback':entry['readback'],'intended':receipt.get('requested_text') or cue['english']}
         def fit_take(cue,path,receipt,window,again=None):
             """Fit the take into its slot; when it still overruns or does not read back clean and `again(seed)` can render
@@ -4319,12 +4352,15 @@ class ActorPipeline:
                     fitted=(fitted[0],dict(fitted[1],timing_overrun=float(fitted[1].get('seconds') or 0)>window,
                                            line_fit={'target_seconds':round(target,4),'window_seconds':round(window,4),
                                                      'line_seconds':round(line_span,4)}))
+                timed=fitted
                 if policy['deess_takes']:
                     fitted=deess_rendered_take(*fitted)
                 if tone_target:
                     from .tone_fit import stabilize
                     fitted=stabilize(*fitted,target=tone_target,pitch=_periodic_pitch,
                                      ffmpeg=self.config['ffmpeg'],runner=owner.run)
+                if voice_check:
+                    fitted=voice_check.preserve(cue,timed,fitted)
                 return fitted
             source_language=cue.get('language') or (report.get('language') or {}).get('language')
             ru=source_language in ('ru','rus')
@@ -4395,6 +4431,8 @@ class ActorPipeline:
                                line_span=line_span,
                                recoverable=lambda error:_beta.is_cue_unavailable(self.config,error),
                                concise=shorten,shorten_first=ru and policy['concise_retranslation'])
+            if chosen[1].get('voice_retry_unsafe'):
+                return chosen
             # Owner decision 2026-10-20 (relay/slot_fill.py): a take that ends well before the original speaker stopped is slowed
             # to fill the slot (one atempo < 1, same readback gate). F13: before that, a take that the tempo steps cannot bring
             # onto the line is translated again from its MEASURED length: fuller when it ends early (take under 85 % of the
@@ -4640,6 +4678,9 @@ class ActorPipeline:
             # windows so a newly active Sem call can claim memory immediately.
             if acquired is not None:acquired.close()
         report['utterances']=lines
+        if voice_check:
+            voice_check.protect(cues,lines,report['beta_runtime_fallback'])
+            report['voice_check_unmeasured']=sorted(voice_check.unmeasured)
         cues,lines,beta_spans=_beta.after_takes(self.config,report,cues,lines,all_cues)
         if beta_spans:protected=merge_spans(protected,beta_spans)
         report['timing']['cloning']=time.perf_counter()-render_started

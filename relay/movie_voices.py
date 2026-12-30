@@ -181,7 +181,7 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                 baseline = measure(samples, sr, pitch)
             except (OSError, RuntimeError):
                 continue
-            if not baseline or not baseline['hz']:
+            if not baseline or baseline['clipped'] or not baseline['hz']:
                 continue
         else:
             pitched = [info for _,info,_,_ in rows if info['hz']]
@@ -209,7 +209,7 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                         anchor = measure(samples, sr, pitch)
                     except (OSError, RuntimeError):
                         continue
-                    if not anchor:
+                    if not anchor or anchor['clipped']:
                         continue
             else:
                 eligible = []
@@ -235,7 +235,18 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                     labels = ('Whispering',) if mode == 'whisper' else ('Shout', 'Yell', 'Bellow')
                     confidence = {c['id']:max(ev.get(k, 0) for k in labels) for c, _, ev, _ in items}
                     eligible.sort(key=lambda row: -confidence[row[0]['id']])
-                for candidate, features, raw in eligible[:3]:
+                probes = 0
+                for candidate, features, raw in eligible:
+                    if probes >= 3:
+                        break
+                    # Do not turn a narrow, telephone-like line into the
+                    # persistent voice of the actor for the rest of the film.
+                    from .voice_integrity import narrow, profile
+                    lo = max(0, round((candidate['speech_start']-origin)*rate))
+                    hi = round((candidate['speech_end']-origin)*rate)
+                    if narrow(profile(speech[lo:hi], rate)):
+                        continue
+                    probes += 1
                     vector = probe(candidate)
                     if not vector:
                         continue

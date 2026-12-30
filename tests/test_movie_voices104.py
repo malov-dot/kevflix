@@ -47,6 +47,15 @@ class MovieVoices(unittest.TestCase):
         self.known[self.actor]['reference_vectors'] = [[1., 0.]]
         self.assertFalse(self.select(self.cue(), self.cue(1), probe=lambda c:[float(c['id']=='0'), float(c['id']=='1')]))
 
+    def test_band_limited_dialogue_does_not_become_a_permanent_anchor(self):
+        self.samples = .05*np.sin(np.arange(16000*8)*2*np.pi*900/16000)
+        self.assertFalse(self.select(self.cue(), self.cue(1)))
+
+    def test_clipped_stored_sample_cannot_replace_own_line(self):
+        self.frozen()
+        sf.write(self.base['reference'], np.clip(self.samples[:32000]*35,-1,1),16000)
+        self.assertFalse(self.select(self.cue()))
+
     def test_style_and_reuse(self):
         self.frozen()
         for event, mode in [('Whispering', 'whisper'), ('Shout', 'yell')]:
