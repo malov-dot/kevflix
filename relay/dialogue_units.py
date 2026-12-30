@@ -410,7 +410,11 @@ def _isolated_reply(previous, following, turns):
     """
     a, b = _span(previous)
     c, d = _span(following)
-    if (c - b <= SENTENCE_BREATH_SECONDS + 1e-9 or b - a < 1.0 or not .4 <= d - c <= 1.25
+    # Two very short speakers may share the same raw label. Require
+    # independent evidence in the words, detected silence and voice pitch.
+    contrast = ((_pitch_apart(previous, following) or 0) >= 6
+                and min(b-a,d-c) >= .5 and max(b-a,d-c) <= 1.25)
+    if (c - b <= SENTENCE_BREATH_SECONDS + 1e-9 or (b - a < 1.0 and not contrast) or not .4 <= d - c <= 1.25
             or not non_english_source(previous.get('language'))
             or not non_english_source(following.get('language'))
             or not previous.get('words') or not following.get('words')
@@ -434,6 +438,10 @@ def _isolated_reply(previous, following, turns):
     if len(regions) != 2:
         return False
     (_, stop), (onset, end) = regions
+    if (contrast and onset-stop >= .60 and abs(stop-left) <= .4 and abs(onset-right) <= .4
+            and _intersect(a,b,regions[0][0],stop) >= .5*(b-a)
+            and _intersect(c,d,onset,end) >= .5*(d-c)):
+        return True
     return (onset - stop >= .5 and abs(stop - left) <= .25 and abs(onset - right) <= .25
             and abs(end - d) <= .25 and _intersect(c, d, onset, end) >= .5 * (d - c))
 
@@ -637,6 +645,13 @@ is NOT sentence-final, i.e. when one sentence is demonstrably still open, and ne
             stub = fragment_seconds > 0 and min(_span(previous)[1] - _span(previous)[0],
                                                 _span(following)[1] - _span(following)[0]) < fragment_seconds
             unresolved = following.get('speaker') is None or previous.get('speaker') is None
+            # A short complete reply can share its neighbor's raw speaker
+            # label even though the voice analysis found multiple people.
+            # Do not use the fragment exception to join across that stop.
+            if (_sentence_final(previous['text']) and non_english_source(previous.get('language'))
+                    and (previous.get('speaker') in merged_labels
+                         or following.get('speaker') in merged_labels)):
+                break
             open_head = stub and not _sentence_final(previous['text'])
             # A refined-label flip inside a sentence that is still open is no speaker change when the RAW diarization
             # labels of both cues are equal; _safe(raw_only) below still checks one raw speaker over the whole span.

@@ -523,6 +523,15 @@ def stop_join(previous, following):
     if (re.search(r'[.!…][»"”]*$',previous['text'].strip()) and
             previous.get('end',0) > following.get('start',0)+.10):
         return True
+    # Two finished thoughts with their own usable spans need separate
+    # translation budgets. Otherwise a shortened take can drop one of them.
+    if (re.search(r'[.!…][»"”]*$',previous['text'].strip())
+            and re.search(r'[.!?…][»"”]*$',following['text'].strip())
+            and ('?' in following['text']
+                 or not previous.get('speaker') or not following.get('speaker')
+                 or (min(len(previous['text'].split()),len(following['text'].split()))>=3
+                     and all(c.get('end',0)-c.get('start',0)>=1 for c in (previous,following))))):
+        return True
     # Never treat a short reply as a continuation just because it was
     # too short to resolve a separate speaker embedding.
     return bool(re.search(r'\?[»"”]*$', previous['text'].strip()))

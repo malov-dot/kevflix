@@ -37,6 +37,35 @@ class LiveDialogue(unittest.TestCase):
         previous['end']=1.75
         self.assertFalse(guard())
 
+    def test_no_fragment_join_across_an_ambiguous_speaker_reply(self):
+        from relay.dialogue_units import group_units
+        lines = [dict(id=str(i),start=a,end=b,text=text,words=[dict(start=a,end=b,text=text)],
+                      language='ru',speaker='shared',probability=.94)
+                 for i,(a,b,text) in enumerate([(1.,3.2,'Да, вчера.'),(3.21,4.,'Уже?'),
+                                                (4.01,4.75,'Конечно.'),(4.76,6.6,'Но ведь рано?')])]
+        units,_ = group_units(lines,[],[dict(speaker='shared',start=.5,end=7.)],
+            origin=0,end=10,render_start=0,render_end=9,merged_labels={'shared'},fragment_seconds=1.)
+        self.assertEqual([u['text'] for u in units],[c['text'] for c in lines])
+
+    def test_each_complete_sentence_gets_its_own_budget(self):
+        from relay.russian import stop_join
+        first = dict(language='ru',text='Уходить ещё рано!',start=0,end=1.4)
+        second = dict(language='ru',text='Где твоя сумка?',start=1.6,end=3)
+        self.assertTrue(stop_join(first,second))
+        self.assertTrue(stop_join(dict(first,speaker='A'),dict(second,text='Зачем?',speaker='A',end=2)))
+        self.assertFalse(stop_join(dict(first,text='Когда он придёт,'),second))
+
+    def test_short_exchange_needs_both_pitch_and_pause_evidence(self):
+        from relay.dialogue_units import _isolated_reply
+        def line(a,b,text,pitch):
+            return dict(start=a,end=b,text=text,words=[dict(start=a,end=b,text=text)],
+                        language='ru',f0_median_hz=pitch)
+        a,b = line(.1,.89,'И вы',148),line(1.9,2.6,'согласны?',252)
+        turns = [dict(start=0,end=.65,speaker='A'),dict(start=1.55,end=4,speaker='A')]
+        self.assertTrue(_isolated_reply(a,b,turns))
+        self.assertFalse(_isolated_reply(a,dict(b,f0_median_hz=160),turns))
+        self.assertFalse(_isolated_reply(a,b,[dict(turns[0],end=4)]))
+
     def test_short_question_never_receives_its_answer(self):
         from relay.russian import request
         row=dict(text='Зачем?',language='ru',before='Уходим.',after='Опаздываем.')
