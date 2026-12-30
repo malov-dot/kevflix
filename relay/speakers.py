@@ -698,6 +698,13 @@ class SpeakerBank:
         return result
 
     def voice(self, ident):
+        from .movie_voices import VARIANT, stored_voice
+        variant = VARIANT.fullmatch(ident)
+        if variant:
+            base = self.known.get(variant[1], {}).get('voice', {})
+            if base.get('engine') != 'actor' or not base.get('reference'):
+                raise ValueError("Delivery requires a frozen actor reference")
+            return stored_voice(self.known, ident) or dict(engine='actor', speaker=ident)
         value = self.known.get(ident)
         if value is None:
             raise ValueError("Resolve the speaker before synthesizing this line")
@@ -706,6 +713,18 @@ class SpeakerBank:
     def attach_reference(self, ident, path, transcript='', *, source_intervals=()):
         """Freeze the first accepted local reference; never use a stock fallback."""
         from .media import file_hash
+        from .movie_voices import VARIANT
+        variant = VARIANT.fullmatch(ident)
+        if variant:
+            sample = self.voice(ident)
+            if sample.get('reference'):
+                return sample
+            value = self.known[variant[1]]
+            sample.update(reference=str(Path(path).resolve()), reference_sha256=file_hash(path),
+                          reference_text=transcript, source_intervals=list(source_intervals))
+            value.setdefault('deliveries', {})[variant[2]] = sample
+            self.store.put_speaker(self.job_id, variant[1], value)
+            return sample
         value = self.known[ident]
         if value['voice'].get('reference'):
             return value['voice']

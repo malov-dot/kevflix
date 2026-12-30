@@ -24,6 +24,7 @@ from .actor_render import ActorRenderer
 from . import actor_beta_hook as _beta
 from .beta_policy_validator import validate_policy_with_beta_fallback as _validate_policy
 from . import subtitle_runtime as _subs
+from . import movie_voices
 from . import dialogue_units as _units
 from . import russian
 from .cinematic import CinematicSeparator,replacement_envelope,replace_dialogue,actor_mix_levels,CHECKPOINT_SHA256,take_removal_intervals,merge_intervals
@@ -235,6 +236,9 @@ def fit_rendered_take(path,receipt,window,*,ffmpeg,runner=None,max_speed=TAKE_FI
         if not active.size:return path,dict(receipt,fit={'applied':False,'reason':'silent_take'})
         first=max(0,int(active[0])-round(.04*take_rate))
         last=min(len(samples),int(active[-1])+1+round(.08*take_rate))
+        if receipt.get('engine')=='VoxCPM2/audio.cpp' and not receipt.get('singing'):
+            from .take_quality import vox_fit_bounds
+            first,last=vox_fit_bounds(samples,take_rate,window,first,last)
         edges=(first,len(samples)-last)
         trimmed=samples[first:last]
         needed=len(trimmed)/take_rate/window
@@ -1847,6 +1851,14 @@ def schedule_with_silence_slack(schedule,*,report,all_cues,analysis_origin,analy
                         end=min(end,allowed+PROTECTION_SCHEDULE_GAP_SECONDS),protected=protected)
                 except ValueError:
                     break
+                # The scheduler can switch to tight gaps, including the trailing
+                # gap. Match that gap to the deadline before rejecting the run.
+                if rows and not problems and rows[-1]['end']>allowed+.0001:
+                    try:
+                        rows,problems=schedule(cues[first:last+1],durations[first:last+1],origin=floor,
+                            end=min(end,allowed+TIGHT_GAP_SECONDS),protected=protected)
+                    except ValueError:
+                        continue
                 old=placements[first:last+1]
                 if problems or len(rows)!=len(old):continue
                 if any(covers_original(row,prev) or row['end']>min(prev['end'],prev['timing_slack']['allowed_end'])+.0001
@@ -2009,7 +2021,7 @@ def dominant_reference_label(cue,speech_regions):
 SPEECH_SPAN_CLIP_SECONDS=.15     # F14: how far a short line's speech span may stick out of the detector turn that holds it
 
 
-def clip_speech_span_to_turn(cue,turns,tolerance=None):
+def clip_speech_span_to_turn(cue,turns,tolerance=None,*,vocal_stem=None,origin=None,rate=None,neighbor_cues=()):
     """F14. A short line (speech span under one second, so it needs the reference extension) whose span sticks out of the
     detector turn holding it by at most `tolerance` seconds is clipped to that turn. 'The turn contains the line' (the test of
     line_reference_plan's extension and of the reviewed gate) is then decided by the detector's own edges, not by a recognizer
@@ -2026,6 +2038,7 @@ def clip_speech_span_to_turn(cue,turns,tolerance=None):
     left,right=float(holders[0]['start']),float(holders[0]['end'])
     new_begin,new_stop=max(begin,left),min(stop,right)
     if (new_begin,new_stop)==(begin,stop) or new_stop<=new_begin:return None
+    quiet_tail=None
     if tolerance is None:
         tolerance=SPEECH_SPAN_CLIP_SECONDS
         # A word timestamp can include a trailing breath. Trim only the
@@ -2035,8 +2048,24 @@ def clip_speech_span_to_turn(cue,turns,tolerance=None):
                 and not any(t['speaker']!=label and t['start']<max(stop,right)
                             and t['end']>min(begin,left) for t in turns)):
             tolerance=.25
+        # For a short isolated YouTube word, discard only measured silence
+        # beyond the normal allowance. Keep the source words and clock intact.
+        elif (neighbor_cues and origin is not None and vocal_stem is not None
+                and _units.non_english_source(cue.get('language')) and cue.get('basis')=='audio'
+                and len(cue['words'])==1 and begin==cue['start'] and stop==cue['end']
+                and (cue.get('probability') or 0)>=.6 and not any(cue.get(k) for k in (
+                    'unclear','overlapped','turn_overlap','overlap_relaxed','overlap_intervals','singing','nonverbal'))
+                and left<=begin and right-left>=1. and tolerance<stop-right<=.25
+                and right-begin>=max(.4,.7*(right+tolerance-begin))
+                and not any(t is not holders[0] and t['start']<stop and t['end']>left for t in turns)
+                and not any(c['id']!=cue['id'] and c['start']<stop and c['end']>left for c in neighbor_cues)
+                and not any(a<stop and b>left for c in neighbor_cues for a,b in c.get('overlap_intervals') or ())
+                and _quiet_reply_extension(right+tolerance,stop,origin,vocal_stem,rate)):
+            quiet_tail=[right+tolerance,stop]
+            stop=right+tolerance
     if new_begin-begin>tolerance+1e-9 or stop-new_stop>tolerance+1e-9:return None
     record={'from':[begin,stop],'to':[new_begin,new_stop],'turn':[left,right],'tolerance':tolerance}
+    if quiet_tail:record['quiet_tail']=quiet_tail
     cue['speech_start'],cue['speech_end']=new_begin,new_stop
     cue['speech_span_clipped']=record
     return record
@@ -3151,7 +3180,7 @@ class ActorPipeline:
             known=store.speakers(job_id)
             required_voice_ids={c['speaker'] for c in prepared.get('cues') or ()}
             unchanged=all((line_voice_mode and voice.get('line_reference',{}).get('version')==LINE_REFERENCE_VERSION
-                           or known.get(ident,{}).get('voice')==voice) and
+                           or movie_voices.stored_voice(known,ident)==voice) and
                 (file_hash(voice['reference'])==voice['reference_sha256'] if voice.get('reference') else
                  ident not in required_voice_ids and not ident.startswith('line-'))
                 for ident,voice in prepared['voices'].items())
@@ -3622,38 +3651,46 @@ class ActorPipeline:
                 if cue.get('speaker')!=ident:continue
                 cue['speaker']='line-'+cue['id']
                 cue['voice_source'].update(mode='line-own',line_reason=reason)
-        for ident in sorted({c['speaker'] for c in active
-                             if not line_voice_mode or not c['speaker'].startswith('line-')}):
-            if bank.voice(ident).get('reference'):
-                report.setdefault('bank_reference_reuse',{})[ident]={
-                    'reference_sha256':bank.voice(ident).get('reference_sha256'),
-                    'reference':bank.voice(ident)['reference'],'basis':'existing-frozen-bank-reference'}
-                continue
-            reference=folder/(ident+'-reference.wav')
-            try:
-                choice=make_pure_reference(speech,_ctf.reference_cues(caption_plan,[c for c in all_cues if c['speaker']==ident and c['id'] not in kept_ids]),
-                                      origin,rate,reference,limit=self.config['actor_reference_seconds'],speech_regions=turns,
-                                      embed=lambda samples:self._embedding(owner,samples),purity_scope='reference')
-                if choice.get('purity'):report.setdefault('bank_reference_purity',{})[ident]=choice['purity']
-                # Freeze only source audio that the Vox renderer can actually use. A short/quiet/invalid candidate
-                # stays unattached; future windows may try again. Existing accepted bank references are untouched.
-                validate_reference_file(reference,limit=self.config['actor_reference_seconds'])
-                if line_voice_mode and choice['seconds']<overlap_policy(self.config)['bank_min']:
-                    raise ValueError('bank_reference_below_3_seconds')
-            except ValueError as error:
-                bank_reference_failed(ident,str(error));continue
-            refused=_beta.admit_reference(self.config,self._admission_window,original,speech,active,all_cues,
-                ident,bank.voice(ident),reference,choice,self.config.cache,report)
-            if refused:
-                bank_reference_failed(ident,refused);continue
-            bank.attach_reference(ident,reference,choice['text'],source_intervals=choice['intervals'])
+                for key in ('delivery', 'reference_pitch'):
+                    cue['voice_source'].pop(key,None)
+                report.get('movie_voices',{}).pop(cue['id'],None)
+        def admit_bank(identifiers, delivery_cuts):
+            for ident in sorted(identifiers):
+                if bank.voice(ident).get('reference'):
+                    report.setdefault('bank_reference_reuse',{})[ident]={
+                        'reference_sha256':bank.voice(ident).get('reference_sha256'),
+                        'reference':bank.voice(ident)['reference'],'basis':'existing-frozen-bank-reference'}
+                    continue
+                reference=folder/(ident+'-reference.wav')
+                try:
+                    eligible=delivery_cuts.get(ident) or [c for c in all_cues if c['speaker']==ident and c['id'] not in kept_ids]
+                    choice=make_pure_reference(speech,_ctf.reference_cues(caption_plan,eligible),
+                                          origin,rate,reference,limit=self.config['actor_reference_seconds'],speech_regions=turns,
+                                          embed=lambda samples:self._embedding(owner,samples),purity_scope='reference')
+                    if choice.get('purity'):report.setdefault('bank_reference_purity',{})[ident]=choice['purity']
+                    # Freeze only source audio that the Vox renderer can actually use. A short/quiet/invalid candidate
+                    # stays unattached; future windows may try again. Existing accepted bank references are untouched.
+                    validate_reference_file(reference,limit=self.config['actor_reference_seconds'])
+                    if line_voice_mode and choice['seconds']<overlap_policy(self.config)['bank_min']:
+                        raise ValueError('bank_reference_below_3_seconds')
+                except ValueError as error:
+                    bank_reference_failed(ident,str(error));continue
+                refused=_beta.admit_reference(self.config,self._admission_window,original,speech,active,all_cues,
+                    ident,bank.voice(ident),reference,choice,self.config.cache,report)
+                if refused:
+                    bank_reference_failed(ident,refused);continue
+                bank.attach_reference(ident,reference,choice['text'],source_intervals=choice['intervals'])
+        admit_bank({c['speaker'] for c in active
+                    if not line_voice_mode or not c['speaker'].startswith('line-')}, {})
         if line_voice_mode:
             youtube_scene=isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
             for cue in active:
                 ident=cue['speaker']
                 if not ident.startswith('line-'):continue
                 reference=folder/(ident+'-reference.wav')
-                if overlap_policy(self.config)['clip_speech_span']:clip_speech_span_to_turn(cue,turns)      # F14
+                if overlap_policy(self.config)['clip_speech_span']:
+                    clip_speech_span_to_turn(cue,turns,vocal_stem=speech,origin=origin,rate=rate,
+                        neighbor_cues=all_cues if youtube_scene and cue['id'] not in merged_cue_ids else ())
                 try:
                     choice=make_line_reference(speech,cue,turns,origin,rate,reference,
                         limit=self.config['actor_reference_seconds'],
@@ -3759,6 +3796,34 @@ class ActorPipeline:
                     report['line_reference_borrowed']=borrowed
             report['line_reference_outcomes']=line_reference_outcomes(active,report.get('line_reference_refusals') or {},
                                                                       report.get('line_reference_borrowed') or {})
+        if line_voice_mode and youtube and not review_doc and not caption_plan and _beta.actor_engine(self.config)=='vox':
+            new_probes = set()
+            def probe(c):
+                a=max(0,round((c['start']-origin)*16000))
+                b=min(len(recognition),a+96000,round((c['end']-origin)*16000))
+                if (a,b) not in segment_vectors:
+                    if len(new_probes)>=10:
+                        return None
+                    owner.check()
+                    new_probes.add((a,b))
+                    segment_vectors[a,b]=self._embedding(owner,recognition[a:b])
+                return segment_vectors[a,b]
+            # Keep every successful current-scene loan intact, including its
+            # original speaker/receipt. Only replace independent samples.
+            loans = report.get('line_reference_borrowed') or {}
+            reserved = set(loans) | {v['donor_cue_id'] for v in loans.values()}
+            candidates = [c for c in active if c['id'] not in reserved]
+            delivery_cuts = movie_voices.assign(candidates, bank, nonverbal_record, turns, speech, rate, origin,
+                _periodic_pitch, probe, report, overlap_policy(self.config)['bank_min'],
+                self.config['actor_reference_seconds'], all_cues=all_cues)
+            report['line_voice_policy'].update(voice_policy='movie-delivery-v1',extra_voice_probes=len(new_probes))
+            selected = {c['speaker'] for c in candidates if (c.get('voice_source') or {}).get('delivery')}
+            admit_bank(selected, delivery_cuts)
+            restored = {c['id'] for c in candidates if (c.get('voice_source') or {}).get('delivery')}
+            if restored:
+                report['movie_voice_recoveries'] = sorted(restored & set(report.get('line_reference_refusals', {})))
+                issues[:] = [i for i in issues if not (i.get('kind')=='actor_reference_unavailable'
+                                                       and i.get('cue') in restored)]
         if blocked():return save('needs_review')
         stamp=time.perf_counter()
         translation_rows=[]
@@ -4251,7 +4316,9 @@ class ActorPipeline:
                 if not source_pitch:
                     a=max(0,round((cue['start']-origin)*rate))
                     b=min(a+6*rate,round((cue['end']-origin)*rate))
-                    source_pitch.append(_periodic_pitch(speech[a:b],rate))
+                    measured=_periodic_pitch(speech[a:b],rate)
+                    anchor=(cue.get('voice_source') or {}).get('reference_pitch')
+                    source_pitch.append(movie_voices.pitch_target(measured,anchor) if anchor else measured)
                 if not source_pitch[0]:return None
                 try:
                     voice,sr=sf.read(audio,dtype='float32')

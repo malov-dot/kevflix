@@ -41,6 +41,8 @@ import threading
 import time
 from pathlib import Path
 
+from ..movie_voices import VARIANT, stored_voice
+
 VERSION = 'movie-trial-actor-commit-v2'
 _LOCAL = threading.local()
 _INSTALLED = {}
@@ -59,7 +61,11 @@ class Capture:
 
 
 def reference_set(speakers):
-    return {ident: (value.get('voice') or {}).get('reference_sha256') for ident, value in sorted(speakers.items())}
+    references = {ident: (value.get('voice') or {}).get('reference_sha256') for ident, value in sorted(speakers.items())}
+    for ident, value in speakers.items():
+        for mode, voice in value.get('deliveries', {}).items():
+            references[ident+'-'+mode] = voice.get('reference_sha256')
+    return references
 
 
 def install(speakers_module):
@@ -77,7 +83,7 @@ def install(speakers_module):
         return mapping, problems
 
     def attach_reference(self, ident, path, transcript='', *, source_intervals=()):
-        frozen = bool(((self.known.get(ident) or {}).get('voice') or {}).get('reference'))
+        frozen = bool((stored_voice(self.known, ident) or {}).get('reference'))
         voice = real_attach(self, ident, path, transcript, source_intervals=source_intervals)
         capture = getattr(_LOCAL, 'capture', None)
         if capture is not None and not frozen:
@@ -197,7 +203,7 @@ def commit_actors(store, fence, job_id, config, *, speakers_module, ledger_modul
         with store.connect() as db:
             current = TxStore(db).speakers(job_id)
         if reference_set(current) != reference_set(cap.base) or any(
-                (current.get(i) or {}).get('voice') != v for i, v in prepared.plan_voices.items()
+                stored_voice(current, i) != v for i, v in prepared.plan_voices.items()
                 if not (i.startswith('line-') and
                         (v.get('line_reference') or {}).get('version') == 'line-own-reference-v1')):
             return {**record, 'status': 'changed', 'reason': {'kind': 'reused_plan_differs_from_bank'}}
@@ -246,19 +252,36 @@ def commit_actors(store, fence, job_id, config, *, speakers_module, ledger_modul
                     if voice.get('reference_sha256') != ref.get('sha256'):
                         raise _Changed({'kind': 'reference_bytes_changed', 'ident': ident})
                     attached.append(ident)
+            # A style is attached only to its already bound actor, in the
+            # same fenced transaction. A competing first sample invalidates this plan.
+            for key, ref in cap.attached.items():
+                variant = VARIANT.fullmatch(key)
+                if not variant or key not in voices:
+                    continue
+                if (variant[1] not in mapping.values()
+                        or stored_voice(bank.known, key) or not Path(ref['path']).is_file()):
+                    raise _Changed({'kind': 'delivery_changed', 'ident': key})
+                try:
+                    sample = bank.attach_reference(key, ref['path'], ref.get('text', ''),
+                                                   source_intervals=ref.get('source_intervals', ()))
+                except (ValueError, OSError) as error:
+                    raise _Changed({'kind': 'delivery_changed', 'ident': key}) from error
+                if sample.get('reference_sha256') != ref.get('sha256'):
+                    raise _Changed({'kind': 'reference_bytes_changed', 'ident': key})
+                attached.append(key)
             for ident, voice in voices.items():
                 # A line reference belongs to its source cue, not the persistent speaker bank. The render
                 # gate and provenance verifier independently check its identity and exact source excerpt.
                 if (ident.startswith('line-') and
                         (voice.get('line_reference') or {}).get('version') == 'line-own-reference-v1'):
                     continue
-                if (bank.known.get(ident) or {}).get('voice') != voice:
+                if stored_voice(bank.known, ident) != voice:
                     raise _Changed({'kind': 'plan_voice_differs_from_bank', 'ident': ident})
             writes = list(tx.writes)
     except _Changed as change:
         return {**record, 'status': 'changed', 'reason': change.detail}
     return {**record, 'status': 'committed', 'mapping': mapping, 'problems': problems, 'attached': attached,
-            'writes': writes, 'labels': len(mapping), 'new_speakers': sorted(set(attached))}
+            'writes': writes, 'labels': len(mapping), 'new_speakers': sorted(key for key in set(attached) if not VARIANT.fullmatch(key))}
 
 
 def invalidate_plan(plan_path, reason):
