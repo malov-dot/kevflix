@@ -94,6 +94,58 @@ def reference_match(ident, probe, known, *, short, anchor=None):
                 and (len(ranked) == 1 or ranked[0][0]-ranked[1][0] >= margin))
 
 
+def confirmed_base(cue, ident, vector, bank, report, anchor=None):
+    """A second path for a returning actor with independent line and movie evidence.
+
+    A local diarizer label can cover two actors. Require the individual clip to
+    beat all rivals both against the movie embeddings and the clean voice samples.
+    Nothing learned from a rescued line is used to admit the next one.
+    """
+    from .speakers import cosine
+    source = cue.get('voice_source') or {}
+    local = source.get('local_speaker')
+    decision = report.get('speaker_binding_evidence', {}).get('local_decisions', {}).get(local) or {}
+    duration = cue['end'] - cue['start']
+    if (not vector or not local or duration < .9 or len(cue.get('source_cue_ids') or ()) > 1
+            or cue.get('separate_reply') or decision.get('decision') != ident
+            or source.get('bind_reason') != decision.get('reason')):
+        return None
+    if decision.get('reason') == 'bound_existing':
+        if (decision.get('best') or 0) < .72 or (decision.get('margin') or 0) < .08:
+            return None
+    elif decision.get('reason') != 'known_ok' or local != 'KNOWN::'+ident:
+        return None
+    embeddings, references = {}, {}
+    for key, row in bank.known.items():
+        if row.get('embedding_space') != bank.known[ident].get('embedding_space'):
+            continue
+        identity = row.get('embedding')
+        if identity and len(identity) == len(vector):
+            embeddings[key] = cosine(vector, identity)
+        samples = [v for v in row.get('reference_vectors') or () if len(v) == len(vector)]
+        if key == ident and anchor:
+            samples.append(anchor)
+        if samples:
+            references[key] = max(cosine(vector, v) for v in samples)
+    identity = embeddings.pop(ident, -1.)
+    voice = references.pop(ident, -1.)
+    if not embeddings or not references:
+        return None  # No independent runner-up for this secondary admission.
+    margin = identity - max(embeddings.values())
+    lead = voice - max(references.values())
+    if not all(math.isfinite(x) for x in (identity, voice, margin, lead)):
+        return None
+    if duration < 1.5:
+        ok = identity >= .55 and margin >= .16 and voice >= .57 and lead >= .18
+    else:
+        ok = (identity >= .60 and margin >= .12 and voice >= .48 and lead >= .15
+              or identity >= .60 and margin >= .03 and voice >= .60 and lead >= .2)
+    if ok:
+        return dict(identity=round(identity, 3), margin=round(margin, 3),
+                    reference=round(voice, 3), lead=round(lead, 3))
+    return None
+
+
 def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, report, minimum, limit, *, all_cues=None):
     """Select a clean base or delivery from one source. Return eligible cuts for admission."""
     import soundfile as sf
@@ -140,7 +192,7 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
         for cue, info, events, raw in rows:
             mode = delivery(info, baseline, events)
             delta = distance(info['hz'], baseline['hz'])
-            if mode == 'base' and (delta is None or abs(delta) > 5 or abs(info['db']-baseline['db']) > 9):
+            if mode == 'base' and (delta is None or abs(delta) > (7 if base.get('reference') else 5) or abs(info['db']-baseline['db']) > 9):
                 continue
             buckets[mode].append((cue, info, events, raw))
         for mode in ('base', 'whisper', 'yell'):
@@ -208,25 +260,37 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                     continue
             supported = (supported_run(items, ident, bank, probe, report, all_cues or cues)
                          if mode=='base' and seed is None and len(items)>=3 else set())
-            for cue, info, _, raw in items:
+            for cue, info, events, raw in items:
                 short = cue['end'] - cue['start'] < 1.5
                 gap = distance(info['hz'], anchor['hz'])
+                proof = None
                 if cue is not seed:
-                    if gap is not None and abs(gap) > (3 if short else 5):
+                    if seed is not None and raw != raw_seed:
                         continue
-                    if seed is not None:
-                        vector = probe(cue)
-                        if (raw != raw_seed or not vector or cosine(vector, probe(seed)) < (.72 if short else .62)
-                                or not reference_match(ident, vector, bank.known, short=short, anchor=probe(seed))):
+                    normal = gap is None or abs(gap) <= (3 if short else 5)
+                    if not normal and (mode != 'base' or abs(gap) > (4 if short else 7)):
+                        continue
+                    seed_vector = probe(seed) if seed is not None else None
+                    vector = probe(cue) if cue['id'] not in supported else None
+                    matched = (cue['id'] in supported or
+                               (reference_match(ident, vector, bank.known, short=short, anchor=seed_vector)
+                                and (seed is None or cosine(vector, seed_vector) >= (.72 if short else .62))))
+                    if not (normal and matched):
+                        if (mode != 'base' or events.get('Speech', 0) < .4
+                                or any(events.get(k, 0) >= .06 for k in
+                                       ('Whispering','Shout','Yell','Bellow','Screaming'))):
                             continue
-                    elif cue['id'] not in supported and not reference_match(ident, probe(cue), bank.known, short=short):
-                        continue
+                        proof = confirmed_base(cue, ident, vector or probe(cue), bank, report, seed_vector)
+                        if not proof:
+                            continue
                 cue['speaker'] = key
                 cue['voice_source'].update(mode='bank', delivery=mode, line_reason=None,
                                             reference_pitch=anchor['hz'])
                 audit[cue['id']] = dict(actor=ident, delivery=mode, sample=key,
                                          source_hz=info['hz'], reference_hz=anchor['hz'],
                                          origin='current' if seed else 'frozen', supported_run=cue['id'] in supported)
+                if proof:
+                    audit[cue['id']]['confirmed_base'] = proof
     if audit:
         report['movie_voices'] = audit
     return cuts
@@ -239,9 +303,20 @@ def mark_replies(cues, evidence, probe, can_clone):
     if not evidence:
         return
     for left, right in zip(cues, cues[1:]):
-        if (not left.get('speaker') or right.get('speaker') or not left['text'].rstrip().endswith(('.', '!','…'))
-                or not right['text'].rstrip().endswith('?') or not -.001 <= right['start']-left['end'] <= .6
-                or left['end']-left['start'] < 1 or not .7 <= right['end']-right['start'] <= 2.5
+        gap = right['start']-left['end']
+        # A question and a short answer can be mistaken for one sentence.
+        # Require a pause and two independent acoustic differences before
+        # splitting an unfinished fragment without punctuation.
+        pitch_gap = distance(left.get('f0_median_hz'), right.get('f0_median_hz'))
+        exchange = (.6 < gap <= 1.4 and pitch_gap is not None and abs(pitch_gap) >= 5
+                    and .5 <= left['end']-left['start'] <= 2.5
+                    and .5 <= right['end']-right['start'] <= 2.5)
+        ordinary = (left['text'].rstrip().endswith(('.', '!','…')) and -.001 <= gap <= .6
+                    and left['end']-left['start'] >= 1 and .7 <= right['end']-right['start'] <= 2.5)
+        answer = (left['text'].rstrip().endswith('?') and -.001 <= gap <= 1.4
+                  and left['end']-left['start'] >= .5 and .5 <= right['end']-right['start'] <= 2.5)
+        if (not left.get('speaker') or right.get('speaker')
+                or not (answer or ((ordinary or exchange) and right['text'].rstrip().endswith('?')))
                 or not non_english_source(left.get('language')) or left.get('language') != right.get('language')
                 or any(c.get(k) for c in (left,right) for k in
                        ('unclear','singing','nonverbal','overlapped','turn_overlap','caption','overlap_intervals'))
@@ -249,7 +324,8 @@ def mark_replies(cues, evidence, probe, can_clone):
                        for c in (left,right))):
             continue
         a,b = probe(left),probe(right)
-        if a and b and cosine(a,b) < .30 and can_clone(left) and can_clone(right):
+        if (a and b and cosine(a,b) < (.25 if exchange or answer else .30)
+                and (exchange or can_clone(left)) and (answer or can_clone(right))):
             right['separate_reply'] = True
 
 

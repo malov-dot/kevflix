@@ -23,7 +23,7 @@ the previous window and carried across the boundary; they keep playing:
 
   * Carried takes are mixed exactly as ActorPipeline mixes a carry:
     add_utterance on the window's absolute timeline (origin), replacement_envelope (10 ms fades) over the speech-only
-    removal intervals of each take (carry_removal_intervals: the take's unpadded source span analysed in the removal
+    removal intervals of each take (carry_removal_intervals: the take's unpadded source span analysed in the activity
     stem, merged), and protect_dialogue_mix over the first-pass processing audio with its removal stem. Original speech
     is removed ONLY while the carried take's source is speaking; pauses and all other speech, music and effects stay
     original.
@@ -132,18 +132,19 @@ def _first_pass_arrays(directory, frames):
         return None, 'first-pass bundle unusable: %s' % error
 
 
-def carry_removal_intervals(removal, carry, origin, rate, lfe_index=None):
+def carry_removal_intervals(removal, carry, origin, rate, lfe_index=None, *, activity=None):
     """Absolute removal intervals for the carried canonical takes: speech-only, merged, ready for the 10 ms envelope.
 
     Pure and shared with the owner window: every take goes through cinematic.take_removal_intervals (its authorized
     source spans, else its recorded source span, else its recorded replacement interval), which analyses the UNPADDED
-    source speech of the take in ``removal`` and falls back to the padded span only where the stem shows nothing. The same
+    source speech in isolated YouTube vocals when available, then removal, then the padded span. The same
     take on the same stem therefore gives the same intervals here as in ActorPipeline's owner window. Raises ValueError
     for a take that records no span."""
     from ..cinematic import merge_intervals, take_removal_intervals
     intervals = []
     for item in carry:
-        intervals.extend(take_removal_intervals(removal, item, origin, rate, lfe_index))
+        intervals.extend(take_removal_intervals(removal if activity is None else activity, item, origin, rate,
+                                                lfe_index, fallback=removal))
     return merge_intervals(intervals)
 
 
@@ -152,7 +153,7 @@ def _carry_mix(store, claim, w, fence, tmp_name):
     import soundfile as sf
     from .. import beta_dialogue_ownership as _own, beta_line_ledger as _lines
     from ..actor_pipeline import PROTECTION_TRANSITION_SECONDS, write_layout_wav
-    from ..cinematic import replacement_envelope
+    from ..cinematic import dialogue_activity_stem, replacement_envelope
     from ..dialogue_ledger import DialogueLedger, add_utterance
     from ..original_audio_policy import protect_dialogue_mix
     import numpy as np
@@ -184,7 +185,8 @@ def _carry_mix(store, claim, w, fence, tmp_name):
             try:
                 for item in carry:
                     add_utterance(generated, item, origin, info.samplerate)
-                intervals = carry_removal_intervals(removal, carry, origin, info.samplerate)
+                activity = dialogue_activity_stem(arrays.get('raw_vocals'), removal, w.get('audio_stream'))
+                intervals = carry_removal_intervals(removal, carry, origin, info.samplerate, activity=activity)
             except ValueError as error:
                 raise CarryRefused('committed English take(s) %s cannot be placed in this window: %s'
                                    % (record['carried_ids'], error)) from error
@@ -192,7 +194,8 @@ def _carry_mix(store, claim, w, fence, tmp_name):
                                             fade_seconds=CARRY_FADE_SECONDS)
             mixed, mix = protect_dialogue_mix(processing, removal, generated, envelope, origin=origin,
                                               rate=info.samplerate, channel_layout='stereo', protected_intervals=[],
-                                              transition_seconds=PROTECTION_TRANSITION_SECONDS)
+                                              transition_seconds=PROTECTION_TRANSITION_SECONDS,
+                                              room_vocals=activity if activity is not removal else None)
             if mix.get('requires_rescheduling') or mix.get('overrange_samples'):
                 raise CarryRefused('carry mix of %s refused (rescheduling %s, overrange %s)' % (
                     record['carried_ids'], bool(mix.get('requires_rescheduling')),

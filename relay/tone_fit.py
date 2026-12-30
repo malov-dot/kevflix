@@ -41,17 +41,31 @@ def envelope(track, duration, center, target):
     return [(float(t),round(float(st),2)) for t,st in zip(grid,curve)]
 
 
-def process(samples, rate, curve, ffmpeg, runner):
+def sustained_reduction(curve, center, target):
+    """Use one mild offset only for a sustained high register, never individual syllables."""
+    from statistics import median
+    if not curve or not center or not target:
+        return 0.
+    drift = 12 * math.log2(center/target)
+    if not 2. <= drift <= 8.:
+        return 0.
+    return round(min(1.5, .7 * (drift - .5), -median(s for _,s in curve)), 2)
+
+
+def process(samples, rate, reduction, ffmpeg, runner):
     import numpy as np
-    commands = ';'.join('%.2f rubberband pitch %.6f'%(t,2**(st/12)) for t,st in curve[1:])
-    filters = ("asetnsamples=n=%d:p=0,asendcmd=c='%s',"% (rate//50,commands) +
-               'rubberband=pitch=%.6f:formant=preserved:pitchq=consistency:transients=mixed'%(2**(curve[0][1]/12)))
+    # Rapid Rubber Band parameter updates made speech sound hollow. Preserve
+    # the model's contour with a fixed rate, compensating the duration once.
+    shifted = round(rate * 2**(-reduction/12))
+    filters = 'asetrate=%d,aresample=%d,atempo=%.8f' % (shifted, rate, rate/shifted)
     fmt = ['-ar',str(rate),'-ac','1','-f','f32le']
     data = runner([ffmpeg,'-nostdin','-loglevel','error','-filter_threads','1',*fmt,'-i','pipe:0',
                    '-af',filters,*fmt,'pipe:1'],timeout=8,input_data=samples.astype('<f4').tobytes())
     out = np.frombuffer(data,dtype='<f4')
     if abs(len(out)-len(samples))>rate*.04 or not np.isfinite(out).all():
         return None
+    if len(out)>len(samples) and np.max(np.abs(out[len(samples):]))>.04*np.max(np.abs(out)):
+        return None  # Never cut a voiced tail to hide a timing change.
     out = np.pad(out[:len(samples)],(0,max(0,len(samples)-len(out))))
     scale = math.sqrt(float(np.sum(samples*samples))/max(1e-16,float(np.sum(out*out))))
     if not .65 < scale < 1.55:
@@ -72,14 +86,17 @@ def stabilize(path, receipt, *, target, pitch, ffmpeg, runner):
             return path,receipt
         track=[]
         hz=pitch(samples,sr,track=track)
-        curve=envelope(track,len(samples)/sr,hz,target)
-        if not curve:
+        if not hz or hz < target*2**(2/12) or float((receipt.get('fit') or {}).get('factor') or 1)>1.10:
             return path,receipt
-        out=process(samples,sr,curve,ffmpeg,runner)
+        curve=envelope(track,len(samples)/sr,hz,target)
+        reduction=sustained_reduction(curve,hz,target)
+        if not reduction:
+            return path,receipt
+        out=process(samples,sr,reduction,ffmpeg,runner)
         if out is None:
             return path,receipt
         after=pitch(out,sr)
-        if not after or abs(math.log2(after/target))>abs(math.log2(hz/target))+.04:
+        if not after or abs(math.log2(after/target))>=abs(math.log2(hz/target))-.025:
             return path,receipt
         folder=Path(path).parent
         with tempfile.NamedTemporaryFile(dir=folder,suffix='.wav',delete=False) as f:
@@ -92,7 +109,7 @@ def stabilize(path, receipt, *, target, pitch, ffmpeg, runner):
         finally:
             temp.unlink(missing_ok=True)
         updated=dict(receipt,sha256=digest,tone_fit=dict(before_hz=hz,after_hz=after,
-            target_hz=round(target,1),max_reduction_st=-min(s for _,s in curve),
+            target_hz=round(target,1),max_reduction_st=reduction,method='fixed-rate',
             input_sha256=receipt['sha256']))
         if 'audio' in receipt:updated['audio']=str(result)
         return result,updated

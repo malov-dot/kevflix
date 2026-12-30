@@ -3411,7 +3411,11 @@ class ActorPipeline:
                     except ValueError:
                         return False
                     a,b=plan['source_interval']
-                    return a>=c['start']-.15 and b<=c['end']+.15
+                    # A quiet lead-in can help a short reply reach the minimum
+                    # reference length. Never cross another utterance or trim words.
+                    eps=1/rate
+                    return (c['start']-.30 <= a <= c['start']+eps and c['end']-eps <= b <= c['end']+.15
+                            and not any(t['id']!=c['id'] and t['start']<b-eps and t['end']>a+eps for t in cues))
                 movie_voices.mark_replies(cues,nonverbal_record,segment_probe,can_clone)
             cues,issues=_units.group_spoken_dialogue(cues,selected,turns,origin=origin,end=end,
                 evidence=nonverbal_record if youtube and not review_doc else None,segments=segments,
@@ -3842,7 +3846,7 @@ class ActorPipeline:
             delivery_cuts = movie_voices.assign(candidates, bank, nonverbal_record, turns, speech, rate, origin,
                 _periodic_pitch, probe, report, overlap_policy(self.config)['bank_min'],
                 self.config['actor_reference_seconds'], all_cues=all_cues)
-            report['line_voice_policy'].update(voice_policy='movie-delivery-v1',extra_voice_probes=len(new_probes))
+            report['line_voice_policy'].update(voice_policy='movie-delivery-v2',extra_voice_probes=len(new_probes))
             selected = {c['speaker'] for c in candidates if (c.get('voice_source') or {}).get('delivery')}
             admit_bank(selected, delivery_cuts)
             restored = {c['id'] for c in candidates if (c.get('voice_source') or {}).get('delivery')}
@@ -4714,11 +4718,16 @@ class ActorPipeline:
             cues,lines,placements,beta_spans=line_audibility_gate(report,cues,lines,placements,all_cues,line_state)
             if beta_spans:protected=merge_spans(protected,beta_spans)
         if issues:return save('needs_review')
+        # A first-pass removal stem includes separation residuals. Time the edit
+        # from vocals, but still subtract the full removal stem in the mix below.
+        from .cinematic import dialogue_activity_stem
+        activity=dialogue_activity_stem(speech,removal,self._audio_stream)
+        report['removal_activity']='raw_vocals' if activity is speech and removal is not None else 'removal'
         pending=[]
         for cue,line,placement in zip(cues,lines,placements):
                 if line.get('canonical_id'):
                     add_utterance(generated,line,origin,rate)
-                    intervals.extend(take_removal_intervals(speech if removal is None else removal,line,origin,rate,lfe));removed.append(line)
+                    intervals.extend(take_removal_intervals(activity,line,origin,rate,lfe,fallback=removal));removed.append(line)
                     continue
                 path=line['audio']
                 voice,voice_rate=sf.read(path,dtype='float32')
@@ -4748,11 +4757,11 @@ class ActorPipeline:
                         issues.append({'kind':'generated_speech_touches_protected_original','cue':cue['id'],
                                        'requires_rescheduling':True});continue
                 generated[left:left+len(voice)]+=voice[:,None]*pan[None,:]*gain
-                intervals.extend(take_removal_intervals(speech if removal is None else removal,cue,origin,rate,lfe));removed.append(cue)
+                intervals.extend(take_removal_intervals(activity,cue,origin,rate,lfe,fallback=removal));removed.append(cue)
                 pending.append((cue,line,placement,pan,gain))
         for item in carry:
             add_utterance(generated,item,origin,rate)
-            intervals.extend(take_removal_intervals(speech if removal is None else removal,item,origin,rate,lfe));removed.append(item)
+            intervals.extend(take_removal_intervals(activity,item,origin,rate,lfe,fallback=removal));removed.append(item)
         report['carried_utterances']=[item['id'] for item in carry]
         pending,beta_spans=_beta.after_mix_takes(self.config,issues,report,pending,all_cues)
         if beta_spans:protected=merge_spans(protected,beta_spans)
@@ -4761,7 +4770,7 @@ class ActorPipeline:
         # Speech that no take replaces (a word the recognizer never transcribed beside a dubbed line) stays the film's own sound: the
         # pad of a dubbed line's removal stops short of it (relay/kept_speech.py). Every dubbed span is removed exactly as before.
         intervals,kept_zones,kept_seconds=_kept.carve(intervals,[span for record in removed for span in _kept.record_spans(record)],
-            report.get('raw_turns'),stem=speech if removal is None else removal,rate=rate,origin=origin,lfe_index=lfe)
+            report.get('raw_turns'),stem=activity,rate=rate,origin=origin,lfe_index=lfe)
         report['kept_speech']={'version':_kept.VERSION,'zones':[list(zone) for zone in kept_zones],'removal_returned_seconds':kept_seconds}
         envelope=replacement_envelope(len(original),rate,origin,merge_intervals(intervals),fade_seconds=.01)
         if carried_take_fix(self.config):
@@ -4784,9 +4793,10 @@ class ActorPipeline:
                                 'takes':[{'cue':ident,'start':a,'end':b,'depth_db':d} for ident,a,b,d in ducked]}
         mixed,mix=protect_dialogue_mix(original,speech if removal is None else removal,generated,envelope,origin=origin,rate=rate,
             channel_layout=layout,protected_intervals=protected,transition_seconds=PROTECTION_TRANSITION_SECONDS,bed_out=beds,
-            bed_gain=bed_gain)
+            bed_gain=bed_gain,room_vocals=activity if activity is not removal and removal is not None else None)
         report['mix']=mix
-        report['removal_policy']=SPEECH_ONLY_REMOVAL_VERSION
+        report['removal_policy']=('youtube-vocal-activity-v2' if report['removal_activity']=='raw_vocals'
+                                  else SPEECH_ONLY_REMOVAL_VERSION)
         if mix['requires_rescheduling']:
             # Carried or reused canonical takes are checked here too.
             issues.append({'kind':'generated_speech_touches_protected_original',

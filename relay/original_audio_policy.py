@@ -168,7 +168,8 @@ def original_protection_masks(frames, rate, origin, protected_intervals, *, tran
 
 
 def protect_dialogue_mix(original, speech, generated, envelope, *, origin, rate,
-                         channel_layout, protected_intervals, transition_seconds=.01, bed_out=None, bed_gain=None):
+                         channel_layout, protected_intervals, transition_seconds=.01, bed_out=None, bed_gain=None,
+                         room_vocals=None):
     """Mix with exact original PCM on protected natural-short source intervals.
 
     A generated tail overlapping protection is suppressed and explicitly marked
@@ -212,7 +213,7 @@ def protect_dialogue_mix(original, speech, generated, envelope, *, origin, rate,
         effective_gain = (1.0 - (1.0 - bed_gain) * allowed).astype(np.float32)
     if len(original):
         mixed, receipt = replace_dialogue(original, speech, effective_generated, effective_envelope, rate=rate, bed_out=beds,
-                                          bed_gain=effective_gain)
+                                          bed_gain=effective_gain, room_vocals=room_vocals)
     else:
         mixed = original.copy()
         receipt = {'unchanged_frames': 0, 'original_preserved_outside_replacements': True,

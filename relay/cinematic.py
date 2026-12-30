@@ -207,10 +207,22 @@ def speech_only_spans(stem, cue_spans, origin, rate, lfe_index=None, *, pad_befo
     return merge_intervals(found)
 
 
-def speech_only_removal(stem, cue_spans, origin, rate, lfe_index=None, *, pad_before=.12, pad_after=.25):
+def dialogue_activity_stem(vocals, removal, audio_stream):
+    """Time first-pass YouTube edits from isolated vocals, not residual music or effects."""
+    if removal is None:
+        return vocals
+    if vocals is None or not (audio_stream or {}).get('kevflix_youtube_id'):
+        return removal
+    if vocals.shape != removal.shape or vocals.ndim != 2 or vocals.shape[1] != 2:
+        raise ValueError('First-pass vocals and removal must share a stereo timeline')
+    return vocals
+
+
+def speech_only_removal(stem, cue_spans, origin, rate, lfe_index=None, *, pad_before=.12, pad_after=.25, fallback=None):
     """``speech_only_spans`` with the fail-safe applied span by span: the removal intervals the mix should use.
 
-    Every span whose analysis reports nothing (silent, noise-only or too-short stem, nothing above the noise floor,
+    If isolated vocals do not resolve a span, retry the original removal stem for that span only.
+    Every span whose analysis still reports nothing (silent, noise-only or too-short stem, nothing above the noise floor,
     or a ValueError from an unusable stem) keeps its full padded interval ``[start - pad_before, end + pad_after]``, so
     original speech is never left under a dub for want of evidence. (A stem with nothing above -65 dBFS there holds at
     most noise, so removing the padded span subtracts almost nothing.) Spans with non-finite bounds raise ValueError.
@@ -223,16 +235,19 @@ def speech_only_removal(stem, cue_spans, origin, rate, lfe_index=None, *, pad_be
         begin, end = float(begin), float(end)
         if not (math.isfinite(begin) and math.isfinite(end)):
             raise ValueError('Cue span must be finite')
-        try:
-            part = span_activity_intervals(stem, rate, begin, end, origin, pad_before=pad_before, pad_after=pad_after,
-                                           lfe_index=lfe_index)
-        except ValueError:
-            part = []
+        for signal in (stem, fallback):
+            try:
+                part = span_activity_intervals(signal, rate, begin, end, origin, pad_before=pad_before,
+                                               pad_after=pad_after, lfe_index=lfe_index)
+            except ValueError:
+                part = []
+            if part or fallback is None or signal is fallback:
+                break
         found.extend(part if part else [(begin - pad_before, end + pad_after)])
     return merge_intervals(found)
 
 
-def take_removal_intervals(stem, record, origin, rate, lfe_index=None):
+def take_removal_intervals(stem, record, origin, rate, lfe_index=None, *, fallback=None):
     """Speech-only removal of one cue, line or canonical ledger take, chosen from what the record knows.
 
     The spans analysed are, in order: ``authorized_audio_spans`` (target takes: counted source speech only); else
@@ -241,16 +256,18 @@ def take_removal_intervals(stem, record, origin, rate, lfe_index=None):
     else ``start``/``end`` of a cue. The same record gives the same intervals whether the owner window mixes it or a later
     window carries it, because both call this function with the same stem. See ``speech_only_removal``.
     """
-    if record.get('authorized_audio_spans'):
-        return speech_only_removal(stem, [(a, b) for a, b in record['authorized_audio_spans']], origin, rate, lfe_index)
-    if record.get('source_start') is not None and record.get('source_end') is not None:
-        return speech_only_removal(stem, [(record['source_start'], record['source_end'])], origin, rate, lfe_index)
-    if record.get('replacement_start') is not None and record.get('replacement_end') is not None:
-        return speech_only_removal(stem, [(record['replacement_start'], record['replacement_end'])], origin, rate,
-                                   lfe_index, pad_before=0., pad_after=0.)
-    if record.get('start') is not None and record.get('end') is not None:
-        return speech_only_removal(stem, [(record['start'], record['end'])], origin, rate, lfe_index)
-    raise ValueError('The take records no source or replacement span')
+    spans = record.get('authorized_audio_spans')
+    padding = {}
+    if not spans:
+        for start, end in (('source_start', 'source_end'), ('replacement_start', 'replacement_end'), ('start', 'end')):
+            if record.get(start) is not None and record.get(end) is not None:
+                spans = [(record[start], record[end])]
+                if start == 'replacement_start':
+                    padding = dict(pad_before=0., pad_after=0.)
+                break
+    if not spans:
+        raise ValueError('The take records no source or replacement span')
+    return speech_only_removal(stem, spans, origin, rate, lfe_index, fallback=fallback, **padding)
 
 
 def activity_replacement_envelope(frames, rate, origin, intervals):
@@ -287,6 +304,7 @@ ROOM_TONE_CONTEXT_SECONDS = .8        # the room tone is measured this far befor
 ROOM_TONE_MIN_RUN_SECONDS = .04
 ROOM_TONE_MARGIN_DB = -3.0            # the fill reaches 3 dB under the surrounding room tone
 ROOM_TONE_TRIGGER = .5                # ... and only where the bed falls under half (-6 dB) of that level
+ROOM_TONE_MONO_RATIO = .001           # L-R power at least 30 dB below average channel power
 
 
 ROOM_TONE_NOISE_VERSION = 'room-tone-noise-v2-fast-length'
@@ -321,15 +339,42 @@ def _room_tone_noise(quiet_blocks, frame, length, seed):
     return noise / level if level > 0 else noise
 
 
-def fill_room_tone(bed, original, envelope, rate):
+def _room_context(original, vocals, removal, active, frame, low, first, last, high):
+    """Whole contiguous blocks only. A kept voice on either channel disqualifies the block."""
+    import numpy as np
+    from .speech_activity import ABS_SPEECH_DB
+    clean = []
+    for a, b in ((low, first), (last, high)):
+        n = (b-a) // frame
+        if not n:
+            continue
+        if b == first:
+            a = b - n*frame
+        else:
+            b = a + n*frame
+        keep = ~active[a:b].reshape(n, frame).any(axis=1)
+        # If the separator is also subtracting this sound from the mix,
+        # synthesizing noise at its original level would amplify the error.
+        for signal in (vocals, removal):
+            levels = signal[a:b].reshape(n, frame, -1)
+            keep &= np.max(np.mean(levels**2, axis=1), axis=1) <= 10**(ABS_SPEECH_DB/10)
+        if keep.any():
+            clean.append(original[a:b].reshape(n, frame, -1)[keep])
+    return np.concatenate(clean) if clean else None
+
+
+def fill_room_tone(bed, original, envelope, rate, *, room_vocals=None, removal=None):
     """(bed, runs_filled). Removing the original speech can take the whole sound with it (a loud line, a quiet scene): the bed inside a
     replaced run falls to digital silence while the surroundings have a room tone, and the listener hears the sound drop out completely
     for the length of the original line. Where the bed of a run falls clearly under the room tone measured in the 0.8 s before and after
     it (outside every replaced run), noise with that room tone's spectrum is added, only as much as is missing. Nothing outside a
-    replaced run changes, and a bed that already holds its room tone is returned unchanged."""
+    replaced run changes, and a bed that already holds its room tone is returned unchanged.
+    With isolated vocals, exclude kept dialogue from the estimate and keep dual mono coherent."""
     import numpy as np
     out = np.array(bed, copy=True)
     frames, channels = out.shape
+    if room_vocals is not None and (room_vocals.shape != original.shape or removal is None or removal.shape != original.shape):
+        raise ValueError('Room-tone vocals must share the original timeline and channels')
     active = np.asarray(envelope) > 0
     index = np.flatnonzero(active)
     if not index.size:
@@ -347,15 +392,35 @@ def fill_room_tone(bed, original, envelope, rate):
             continue
         low, high = max(0, first - context), min(frames, last + context)
         touched = False
+        mono = False
+        if room_vocals is not None:
+            clean = _room_context(original, room_vocals, removal, active, frame, low, first, last, high)
+            if clean is None or len(clean) < 3:
+                # Consecutive lines often fill the entire immediate context.
+                # Use the nearest wider quiet surroundings; never use a kept
+                # voice or a different movie chunk to estimate ambient sound.
+                reach = int(2.4 * rate)
+                clean = _room_context(original, room_vocals, removal, active, frame,
+                                      max(0, first-reach), first, last, min(frames, last+reach))
+                if clean is None or len(clean) < 3:
+                    continue
+            if channels == 2:
+                pair = original[low:high]
+                mono = np.mean((pair[:, 0]-pair[:, 1])**2) <= ROOM_TONE_MONO_RATIO * np.mean(pair**2)
+                if mono:
+                    clean = clean.mean(axis=2, keepdims=True)
         for channel in range(channels):
-            sides = [original[a:b, channel][~active[a:b]] for a, b in ((low, first), (last, high)) if (~active[a:b]).any()]
-            if not sides:
-                continue
-            reference = np.concatenate(sides).astype(np.float64)
-            count = len(reference) // frame
-            if count < 3:
-                continue
-            blocks = reference[:count * frame].reshape(count, frame)
+            if room_vocals is not None:
+                blocks = clean[:, :, 0 if mono else channel].astype(np.float64)
+            else:
+                sides = [original[a:b, channel][~active[a:b]] for a, b in ((low, first), (last, high)) if (~active[a:b]).any()]
+                if not sides:
+                    continue
+                reference = np.concatenate(sides).astype(np.float64)
+                count = len(reference) // frame
+                if count < 3:
+                    continue
+                blocks = reference[:count * frame].reshape(count, frame)
             rms = np.sqrt(np.mean(blocks ** 2, axis=1))
             floor = float(np.percentile(rms, 25))
             if floor < 1e-5:                                   # the surroundings are digital silence as well: nothing to keep
@@ -372,7 +437,7 @@ def fill_room_tone(bed, original, envelope, rate):
             deficit = np.convolve(np.pad(deficit, 2, mode='edge'), np.ones(5) / 5, mode='valid')
             gain = np.interp(np.arange(length), (np.arange(n) + .5) * frame, deficit)
             quiet = blocks[rms <= np.percentile(rms, 50)]
-            noise = _room_tone_noise(quiet if len(quiet) >= 2 else blocks, frame, length, seed=first * 8 + channel)
+            noise = _room_tone_noise(quiet if len(quiet) >= 2 else blocks, frame, length, seed=first * 8 + (0 if mono else channel))
             out[first:last, channel] = (segment + noise * gain).astype(out.dtype)
             touched = True
         filled += int(touched)
@@ -398,7 +463,7 @@ def duck_envelope(frames, rate, origin, spans, depth_db, fade_seconds=BED_DUCK_F
     return (1.0 - (1.0 - 10 ** (-depth / 20)) * shape).astype(np.float32)
 
 
-def replace_dialogue(original, speech, generated, envelope, rate=None, bed_out=None, bed_gain=None):
+def replace_dialogue(original, speech, generated, envelope, rate=None, bed_out=None, bed_gain=None, *, room_vocals=None):
     """Preserve unscheduled samples; reduce only the added voice if peaks collide. With ``rate`` the room tone is kept where the
     removal of the original speech would leave the bed silent (see fill_room_tone). ``bed_out`` (a list, F08) receives the bed
     this mix was built on (original minus the removed speech, room tone filled, ducked when ``bed_gain`` is given), before any
@@ -410,7 +475,7 @@ def replace_dialogue(original, speech, generated, envelope, rate=None, bed_out=N
     bed = original - speech*envelope[:,None]
     room_tone_runs = 0
     if rate:
-        bed, room_tone_runs = fill_room_tone(bed, original, envelope, rate)
+        bed, room_tone_runs = fill_room_tone(bed, original, envelope, rate, room_vocals=room_vocals, removal=speech)
     ducked = None
     if bed_gain is not None:
         bed_gain = np.asarray(bed_gain, dtype=np.float32)

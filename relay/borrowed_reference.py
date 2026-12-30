@@ -199,7 +199,7 @@ def choose_reference_donors(cues, refused_ids, usable, speech_regions, *, max_ga
 
 
 def check_reply_donors(cues, picks, turns, refused, reviewed, evidence, similarity, usable):
-    """Recheck an isolated reply against the audio that will actually condition it.
+    """Recheck an unverified loan or isolated reply against the audio that will actually condition it.
 
     A clean-probe match already carries acoustic proof. For label-only or
     pitch-based picks, try up to three strict candidates before retaining
@@ -208,9 +208,11 @@ def check_reply_donors(cues, picks, turns, refused, reviewed, evidence, similari
     decisions = {}
     for cue in cues:
         cid = cue['id']
-        if not cue.get('isolated_reply') or cid in reviewed or cid not in refused:
-            continue
         first = picks.get(cid)
+        # For YouTube, every unreviewed loan needs acoustic proof. A rapid
+        # reply may inherit both the raw label and pitch of the questioner.
+        if cid in reviewed or cid not in refused or (not first and not cue.get('isolated_reply')):
+            continue
         if first and evidence.get(cid, {}).get('donor') == first['donor']['id']:
             decisions[cid] = dict(result='verified-probe', donor=first['donor']['id'])
             continue

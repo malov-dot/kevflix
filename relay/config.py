@@ -671,7 +671,7 @@ class Config:
                    'verified_speech','progressive_actor','live_mux','asr_rescue',
                    'original_audio_policy','short_utterance_policy','media','store',
                    # owner-approved dubbing behaviour (2026-10-19): speed fit, speech-only removal, non-speech lines
-                   'take_fit','speech_activity','nonverbal','loudness_reference','audio_evidence','audio_events','borrowed_reference','take_deess','take_quality','movie_voices','actor_surround',
+                   'take_fit','speech_activity','nonverbal','loudness_reference','audio_evidence','audio_events','borrowed_reference','take_deess','take_quality','movie_voices','tone_fit','actor_surround',
                    # owner decision 2026-10-20: slow a take that ends before the original speaker stopped (relay/slot_fill.py)
                    'slot_fill',
                    # owner decision 2026-10-19/20: Diart film-global speaker turns (opt-in actor_beta.diart_turns)
