@@ -436,6 +436,14 @@ class MoviePipeline:
             self.stop('failed')
             self.close()                             # stops workers/engines, unregisters the hub, then closes it
 
+    def _check_separator_idle(self):
+        # A slow render can block admission of the next window. Idle time in
+        # the separator alone then says nothing about whether the dub is idle.
+        # Keep ordinary idle release for paused, cancelled and yielded work.
+        active = any(not r.requeue and r.pending_settle is None and not r.owner.cancelled.is_set()
+                     for r in self.records.values())
+        self.resident.idle_check(active=active)
+
     def _run(self):
         self.start_workers()
         self.emit('coordinator_started', max_inflight=self.max_inflight,
@@ -443,7 +451,7 @@ class MoviePipeline:
         fence_at = 0.0
         while not self.stop_event.is_set() and not self.jobs.stop_event.is_set():
             now = time.monotonic()
-            self.resident.idle_check()
+            self._check_separator_idle()
             self.analysis.idle_check()
             self._release_idle_models(now)
             self._retry_resources(now)

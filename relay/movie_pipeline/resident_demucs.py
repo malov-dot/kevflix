@@ -492,14 +492,19 @@ class ResidentDemucs:
         finally:
             self.lock.release()
 
-    def idle_check(self):
-        """Unload the model and release the lease view after idle_seconds without a request (non-blocking)."""
-        if (self.child is None and not self.zombies) or time.monotonic() - self.last_used < self.idle_seconds:
+    def idle_check(self, *, active=False):
+        """Count downstream work as use, including the gap before the next claim."""
+        if self.child is None and not self.zombies:
+            return False
+        if not active and time.monotonic() - self.last_used < self.idle_seconds:
             return False
         if not self.lock.acquire(blocking=False):
             return False
         try:
             self._reap()
+            if active and self.child is not None:
+                self.last_used = time.monotonic()
+                return False
             if self.child is not None and time.monotonic() - self.last_used >= self.idle_seconds:
                 self._close_locked('idle')
                 return True

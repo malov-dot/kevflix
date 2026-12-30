@@ -20,6 +20,14 @@ class ProcessOwner:
         self._lock = threading.Lock()
         self.priority = None      # "below_normal": run() starts its children below normal priority (far-ahead TV encodes)
 
+    def _resume_slow_encode(self, child, elapsed):
+        grace = getattr(self, "priority_grace", None)
+        if grace is None or elapsed < grace or self.priority != "below_normal" or child.poll() is not None:
+            return
+        from . import background_gate as gate
+        if gate.set_priority_class(child.pid, gate.NORMAL_PRIORITY_CLASS, gate.BELOW_NORMAL_PRIORITY_CLASS):
+            self.priority = None
+
     def check(self):
         if self.cancelled.is_set():
             raise Cancelled("Operation cancelled")
@@ -97,7 +105,10 @@ class ProcessOwner:
                     break
                 except subprocess.TimeoutExpired:
                     first = False
-                    if time.monotonic() - started > timeout:
+                    elapsed = time.monotonic() - started
+                    if os.name == "nt":
+                        self._resume_slow_encode(child, elapsed)
+                    if elapsed > timeout:
                         raise TimeoutError("Owned process exceeded its allowed duration")
             self.check()
             if child.returncode:

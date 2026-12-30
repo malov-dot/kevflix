@@ -23,6 +23,7 @@ from .process import ProcessOwner, Cancelled
 from .plex_browse import PlexBrowse
 from .tv_probe import ProbeClips, SPEC_VERSION as PROBE_SPEC
 from .buffer_policy import buffer_metrics, next_request, note_heartbeat
+from . import background_gate as _gate
 from . import producer_policy as _producer
 from . import embedded_subtitles as _subs
 from . import youtube_stream as _ystream
@@ -233,6 +234,7 @@ class TVService:
         _producer.LIGHT_ROWS = self._tv_cfg().get("light_chunk_states", True) is not False     # F09 switch
         self.lock = threading.RLock()
         self.sessions, self.nodes, self.codes, self.attempts = {}, {}, {}, {}
+        self._raised_for_youtube = False
         self.active_owner, self.active_session = None, None
         self.stop_event, self.wake = threading.Event(), threading.Event()
         self.thread = None
@@ -468,8 +470,22 @@ class TVService:
             spec.update(plex_window_seconds=spec["segment_seconds"], segment_seconds=5)
         with self.lock:
             self.sessions[ident] = spec
+            if spec.get("yt_range"):
+                self._youtube_priority_locked()
         self.wake.set()
         return self.status(ident, device)
+
+    def _youtube_priority_locked(self):
+        # Windows Task Scheduler can start the server below normal. New playback
+        # workers inherit that class even when a movie has no playable lead.
+        watching = any(s.get("yt_range") for s in self.sessions.values())
+        raised = getattr(self, "_raised_for_youtube", False)
+        if watching and not raised:
+            self._raised_for_youtube = _gate.set_priority_class(
+                os.getpid(), _gate.NORMAL_PRIORITY_CLASS, _gate.BELOW_NORMAL_PRIORITY_CLASS)
+        elif raised and not watching:
+            _gate.set_priority_class(os.getpid(), _gate.BELOW_NORMAL_PRIORITY_CLASS, _gate.NORMAL_PRIORITY_CLASS)
+            self._raised_for_youtube = False
 
     def youtube_source(self):
         with self._yt_lock:
@@ -1391,6 +1407,8 @@ class TVService:
     def stop(self, ident):
         with self.lock:
             value = self.sessions.pop(ident, None)
+            if value and value.get("yt_range"):
+                self._youtube_priority_locked()
         timing = value.get("_status_timing") if value else None
         if timing and timing[0]:
             # F09: what status() cost during this session (it runs on every heartbeat, under the session lock).
@@ -2528,6 +2546,10 @@ class TVService:
         owner = ProcessOwner()
         if low_priority:
             owner.priority = "below_normal"
+            if value.get("yt_range"):
+                # A speculative encode can become the playback blocker. Allow
+                # at most half a segment of yielding before resuming normal work.
+                owner.priority_grace = min(3.0, value["segment_seconds"] * 0.5)
         with self.lock:
             if value["generation"] != generation or self.sessions.get(ident) is not value:
                 return False
