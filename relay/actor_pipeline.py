@@ -3038,7 +3038,9 @@ class ActorPipeline:
         else:self._speech(owner,analysis_wav)
         asr=time.perf_counter()-stamp
         owner.check()
-        stamp=time.perf_counter();self._speaker_client(owner).analyze(analysis_wav,origin,**_diart.analyze_options(self.config,source_identity))
+        stamp=time.perf_counter()
+        speaker=self._speaker_client(owner)
+        getattr(speaker,'warm_analyze',speaker.analyze)(analysis_wav,origin,**_diart.analyze_options(self.config,source_identity))
         return {'state':'warmed','asr':asr,'speakers':time.perf_counter()-stamp,'elapsed_seconds':time.perf_counter()-started}
 
     def process(self,source_wav,origin,captions,folder,store,job_id,owner,*,render_start=None,render_end=None,revision=1,
@@ -3387,6 +3389,18 @@ class ActorPipeline:
         if line_voice_mode:
             raw_source_cues=copy.deepcopy(cues)
             youtube = isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
+            if youtube and not review_doc and policy_knobs['fragment_seconds']:
+                def segment_probe(c):
+                    return segment_vectors.get((round((c['start']-origin)*16000),round((c['end']-origin)*16000)))
+                def can_clone(c):
+                    try:
+                        plan=line_reference_plan(c,turns,origin=origin,end=end,rate=rate,
+                            limit=self.config['actor_reference_seconds'],neighbor_cues=cues)
+                    except ValueError:
+                        return False
+                    a,b=plan['source_interval']
+                    return a>=c['start']-.15 and b<=c['end']+.15
+                movie_voices.mark_replies(cues,nonverbal_record,segment_probe,can_clone)
             cues,issues=_units.group_spoken_dialogue(cues,selected,turns,origin=origin,end=end,
                 evidence=nonverbal_record if youtube and not review_doc else None,segments=segments,
                 render_start=render_start,render_end=render_end,

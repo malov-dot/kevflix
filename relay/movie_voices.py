@@ -206,6 +206,8 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                     break
                 if seed is None:
                     continue
+            supported = (supported_run(items, ident, bank, probe, report, all_cues or cues)
+                         if mode=='base' and seed is None and len(items)>=3 else set())
             for cue, info, _, raw in items:
                 short = cue['end'] - cue['start'] < 1.5
                 gap = distance(info['hz'], anchor['hz'])
@@ -217,14 +219,93 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                         if (raw != raw_seed or not vector or cosine(vector, probe(seed)) < (.72 if short else .62)
                                 or not reference_match(ident, vector, bank.known, short=short, anchor=probe(seed))):
                             continue
-                    elif not reference_match(ident, probe(cue), bank.known, short=short):
+                    elif cue['id'] not in supported and not reference_match(ident, probe(cue), bank.known, short=short):
                         continue
                 cue['speaker'] = key
                 cue['voice_source'].update(mode='bank', delivery=mode, line_reason=None,
                                             reference_pitch=anchor['hz'])
                 audit[cue['id']] = dict(actor=ident, delivery=mode, sample=key,
                                          source_hz=info['hz'], reference_hz=anchor['hz'],
-                                         origin='current' if seed else 'frozen')
+                                         origin='current' if seed else 'frozen', supported_run=cue['id'] in supported)
     if audit:
         report['movie_voices'] = audit
     return cuts
+
+
+def mark_replies(cues, evidence, probe, can_clone):
+    """Do not put an acoustically different question inside the preceding actor's prompt."""
+    from .speakers import cosine
+    from .dialogue_units import non_english_source
+    if not evidence:
+        return
+    for left, right in zip(cues, cues[1:]):
+        if (not left.get('speaker') or right.get('speaker') or not left['text'].rstrip().endswith(('.', '!','…'))
+                or not right['text'].rstrip().endswith('?') or not -.001 <= right['start']-left['end'] <= .6
+                or left['end']-left['start'] < 1 or not .7 <= right['end']-right['start'] <= 2.5
+                or not non_english_source(left.get('language')) or left.get('language') != right.get('language')
+                or any(c.get(k) for c in (left,right) for k in
+                       ('unclear','singing','nonverbal','overlapped','turn_overlap','caption','overlap_intervals'))
+                or any((c.get('probability') or 0) < .7 or (classify(c,evidence) or {}).get('Speech',0)<.3
+                       for c in (left,right))):
+            continue
+        a,b = probe(left),probe(right)
+        if a and b and cosine(a,b) < .30 and can_clone(left) and can_clone(right):
+            right['separate_reply'] = True
+
+
+def supported_run(items, ident, bank, probe, report, all_cues):
+    """Extend an independently verified base only across corroborated speech.
+    Require agreement with both the fixed movie reference and the actor's
+    independent embedding. A leave-one-out test prevents self-confirmation.
+    """
+    import numpy as np
+    from .speakers import cosine
+    decisions = report.get('speaker_binding_evidence', {}).get('local_decisions', {})
+    positions = {c['id']:i for i,c in enumerate(all_cues)}
+    groups = []
+    for c, f, ev, raw in sorted(items, key=lambda x:x[0]['start']):
+        local = c.get('local_speaker')
+        decision = decisions.get(local) or {}
+        if (decision.get('decision') != ident or decision.get('reason') != 'bound_existing'
+                or (decision.get('best') or 0)<.73 or (decision.get('margin') or 0)<.15
+                or c['end']-c['start']<1.2 or ev.get('Speech',0)<.4
+                or len(c.get('source_cue_ids') or [])>1 or c.get('separate_reply')):
+            continue
+        if groups:
+            prev, label = groups[-1][-1]
+            between = all_cues[positions[prev['id']]+1:positions[c['id']]]
+            if (label == raw and prev.get('local_speaker') == local
+                    and -.001 <= c['start']-prev['end'] <= (1.6 if between else .4)
+                    and (not between or len(between)==1 and between[0].get('separate_reply'))
+                    and c['end']-groups[-1][0][0]['start']<=14):
+                groups[-1].append((c,raw))
+                continue
+        groups.append([(c,raw)])
+    accepted = set()
+    for group in groups:
+        if len(group)<3:
+            continue
+        vectors = [probe(c) for c,_ in group]
+        if not all(vectors) or not any(reference_match(ident, v, bank.known, short=False)
+                                       for v,(c,_) in zip(vectors,group) if c['end']-c['start']>=1.5):
+            continue
+        data = np.asarray(vectors, dtype=float)
+        norms = np.linalg.norm(data, axis=1, keepdims=True)
+        if not np.isfinite(norms).all() or np.min(norms)<=0:
+            continue
+        total = (data / norms).sum(axis=0)
+        if not reference_match(ident, total.tolist(), bank.known, short=False):
+            continue
+        def agrees(vec, floor, margin):
+            scores = {k:cosine(vec,row['embedding']) for k,row in bank.known.items()
+                      if row.get('embedding') and len(row['embedding'])==len(vec)}
+            best = scores.pop(ident, -1.)
+            return best>=floor and best>=max(scores.values(),default=-1.)+margin
+        if not agrees(total.tolist(), .70, .15):
+            continue
+        if not all(agrees(v,.44,.12) and cosine(v,(total-u).tolist())>=.5
+                   and max(cosine(v,ref) for ref in bank.known[ident]['reference_vectors'])>=.35
+                   for v,u in zip(vectors,data/norms)):
+            continue
+        accepted.update(c['id'] for c,_ in group)
+    return accepted

@@ -308,7 +308,8 @@ def qwen3_policy(quantization='none', *, batch=QWEN3_MAX_BATCH):
               'hymt_policy': hashlib.sha256(Path(hymt.__file__).read_bytes()).hexdigest(),
               'chat_template': 'tokenizer.apply_chat_template(tokenize=False, add_generation_prompt=True, enable_thinking=False)',
               'decoding': {'do_sample': False, 'max_new_tokens': QWEN3_MAX_NEW_TOKENS},
-              'batching': 'left padded, at most %d rows per generate(); rows are independent' % batch,
+              'batching': ('left padded, independent rows, %d full prompts' % batch
+                           + (' or up to four short Hy-MT prompts within the same reservation' if batch==2 else '')),
               'limits': {'input_chars': QWEN3_MAX_INPUT_CHARS, 'input_tokens': QWEN3_MAX_INPUT_TOKENS},
               'output': 'surrounding quote pair and <think> block removed; empty or truncated output is refused'}
     if check_quantization(quantization) == 'int8':
@@ -924,8 +925,18 @@ class Qwen3Translator:
                 else:
                     sized.append((tokens, (text, code, words, fuller, context, before, after), indices))
             sized.sort(key=lambda item: item[0])         # similar lengths share a batch: less padding
-            for start in range(0, len(sized), self.batch):
-                chunk = sized[start:start + self.batch]
+            start = 0
+            while start < len(sized):
+                count = self.batch
+                if self.hymt and self.batch == 2 and len(sized)-start > 2:
+                    try:
+                        widths = [len(self.tokenizer(self._chat_prompt(item), add_special_tokens=False)['input_ids'])
+                                  for _,item,_ in sized[start:start+4]]
+                        count = self._short_batch_rows(widths)
+                    except Exception:
+                        count = self.batch  # ordinary generation handles any invalid prompt per row
+                chunk = sized[start:start + count]
+                start += count
                 outcomes = self._run([item for _, item, _ in chunk])
                 for (_, _, indices), outcome in zip(chunk, outcomes):
                     self._settle(results, indices, outcome)
@@ -954,14 +965,29 @@ class Qwen3Translator:
             return qwen3_prompt(text, code, words, fuller, topic, before, after)
         return hymt.message(russian.normalize(text) if code == 'ru' else text, code, words, fuller, topic, before, after)
 
+    def _chat_prompt(self, item):
+        return self.tokenizer.apply_chat_template([{'role': 'user', 'content': self._message(*item)}],
+                    tokenize=False, add_generation_prompt=True, enable_thinking=False)
+
+    def _short_batch_rows(self, widths):
+        for n in range(min(4,len(widths)), self.batch, -1):
+            if hymt.short_batch_fits(getattr(self.model, 'config', None), n, max(widths[:n]),
+                                    reserved_rows=self.batch, reserved_width=self.max_input+QWEN3_PROMPT_OVERHEAD_TOKENS,
+                                    new_tokens=QWEN3_MAX_NEW_TOKENS):
+                return n
+        return self.batch
+
     def _generate(self, items):
         import torch
         tokenizer, model = self.tokenizer, self.model
-        prompts = [tokenizer.apply_chat_template([{'role': 'user', 'content': self._message(text, code, words, *rest)}], tokenize=False,
-                                                 add_generation_prompt=True, enable_thinking=False)
-                   for text, code, words, *rest in items]          # rest: the optional minimum word budget (fuller variant)
+        prompts = [self._chat_prompt(item) for item in items]
         options = {'add_special_tokens': False, 'return_token_type_ids': False} if self.hymt else {}      # its template writes them itself
-        encoded = tokenizer(prompts, return_tensors='pt', padding=True, **options).to(self.device_name)
+        encoded = tokenizer(prompts, return_tensors='pt', padding=True, **options)
+        if len(items)>self.batch and (not self.hymt or
+                self._short_batch_rows([encoded['input_ids'].shape[-1]] * len(items)) != len(items)):
+            # A tokenizer may add padding. Split before transferring anything to CUDA.
+            return self._run(items[:self.batch]) + self._run(items[self.batch:])
+        encoded = encoded.to(self.device_name)
         with torch.no_grad():
             generated = model.generate(**encoded, max_new_tokens=QWEN3_MAX_NEW_TOKENS, do_sample=False)
         new = generated[:, encoded['input_ids'].shape[-1]:]

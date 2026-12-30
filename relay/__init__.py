@@ -1,5 +1,5 @@
 """Movie Dub Relay: isolated PC processing and Plex delivery."""
-__version__ = "0.4.105"
+__version__ = "0.4.106"
 
 
 

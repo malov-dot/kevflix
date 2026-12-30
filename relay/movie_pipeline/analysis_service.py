@@ -73,6 +73,7 @@ READY_TIMEOUT_S = 600.0          # a first start hashes model files once and loa
 QUEUE_TIMEOUT_S = 1800.0         # waiting behind other (possibly abandoned) requests before this one started
 STOP_WAIT_S = 15.0
 POLL_S = 0.2
+WARM_SPEAKER_GRACE_S = 2.0
 IDLE_UNLOAD_S = 150.0
 MEASURE_INTERVAL_S = 10.0
 # F21: when no outside reader can see the worker, its own report is used: PyTorch reserved memory plus this allowance for
@@ -163,6 +164,7 @@ class _Slot:
         self.reply = None
         self.temps = list(temps)
         self.abandoned = False
+        self.readback = False
 
 
 class _Gen:
@@ -174,6 +176,7 @@ class _Gen:
         self.lock = threading.Lock()
         self.write_lock = threading.Lock()
         self.pending = {}
+        self.reword_sent = threading.Event()
         self.ready = _Slot(())
         self.ready_info = None
         self.init_failure = None
@@ -760,6 +763,29 @@ class AnalysisService:
                 self._warming = False
 
     # ---- requests -------------------------------------------------------------------------------------------------
+    def _yield_warm_speaker(self, owner):
+        """A speculative CUDA speaker pass can block a one-line rewrite for 10 s.
+
+        If a finished line is being checked, let its rewrite enter the serial
+        queue first. Wait outside all locks and only before submitting the
+        speculative RPC. Neither the request nor the worker cache key changes.
+        """
+        gen = self._gen
+        # Match worker startup: LeaseView.device is None for the default card.
+        if gen is None or (getattr(gen.view, 'device', None) or 'cuda') != 'cuda':
+            return
+        with gen.lock:
+            if not any(s.readback and not s.abandoned for s in gen.pending.values()):
+                return
+            gen.reword_sent.clear()
+        until = time.monotonic() + WARM_SPEAKER_GRACE_S
+        while not self._closed and not gen.dead.is_set() and not _ended(gen.view):
+            if owner is not None and owner.cancelled.is_set():
+                raise AnalysisCancelled('window_cancelled', 'speaker prefetch cancelled')
+            remaining = until - time.monotonic()
+            if remaining <= 0 or gen.reword_sent.wait(min(POLL_S, remaining)):
+                break
+
     def call(self, op, args, owner=None, *, timeout=None):
         """One RPC; returns the decoded JSON result or raises a relay.movie_faults error. No service lock is held
         while waiting for the child."""
@@ -776,6 +802,8 @@ class AnalysisService:
                 self._await_ready(gen, owner)
                 rid = next(self._ids)
                 slot = _Slot(temps, timeout)
+                slot.readback = (op == 'speech' and args.get('finished_line') is True and args.get('language') == 'en'
+                                 and args.get('task', 'transcribe') == 'transcribe')
                 with gen.lock:
                     if owner.cancelled.is_set():
                         raise AnalysisCancelled('window_cancelled', 'analysis %s cancelled' % op)
@@ -790,6 +818,11 @@ class AnalysisService:
         self.last_used = time.monotonic()
         try:
             self._send(gen, {'id': rid, 'op': op, 'deadline_s': timeout + CHILD_DEADLINE_MARGIN_S, **payload})
+            if op == 'english_batch':
+                rows = args.get('rows')
+                if (isinstance(rows, list) and len(rows) == 1 and isinstance(rows[0], dict)
+                        and ('max_words' in rows[0] or 'min_words' in rows[0])):
+                    gen.reword_sent.set()
         except BaseException:
             # Settle THIS registered request. If the send stopped the generation, its slot was already failed and its
             # files moved to the generation (removed after exit); otherwise the child never received it.
@@ -1239,6 +1272,11 @@ class LanguageClient(_Client):
 
 class SpeakerClient(_Client):
     """SpeakerAnalyzer call signatures and return shapes, served by the lease-owned worker."""
+
+    def warm_analyze(self, wav, offset=0.0, source_fingerprint=None):
+        """Only next-window prefetch may yield to the current window's line checks."""
+        self._service._yield_warm_speaker(self._owner)
+        return self.analyze(wav, offset, source_fingerprint)
 
     def analyze(self, wav, offset=0.0, source_fingerprint=None):
         args = {'wav': _FileArg(wav), 'offset': float(offset)}

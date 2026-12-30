@@ -91,6 +91,29 @@ def read_index(path):
     return index
 
 
+def short_batch_fits(config, count, width, *, reserved_rows, reserved_width, new_tokens):
+    """Fit short dialogue in the existing lease. Bound prefill and decode separately.
+    Allow up to four rows, reserving the full output length for every row, including
+    padded positions. Leave 10 percent spare on each of the two variable terms.
+    """
+    if reserved_rows != 2 or not 2 < count <= 4 or not 0 < width <= reserved_width:
+        return False
+    try:
+        hidden, inter, layers, vocab, heads, dim = (
+            int(getattr(config, k)) for k in ('hidden_size', 'intermediate_size', 'num_hidden_layers',
+                                              'vocab_size', 'num_key_value_heads', 'head_dim'))
+    except (TypeError, ValueError, AttributeError):
+        return False
+    if min(hidden, inter, layers, vocab, heads, dim) <= 0:
+        return False
+    kv = 4 * layers * heads * dim
+    def terms(n, w):
+        return (n * (w * (kv + (4 * inter + 4 * hidden) * 2) + vocab * 8),
+                n * ((w + new_tokens) * kv + vocab * 8))
+    return all(10 * used <= 9 * limit for used, limit in
+               zip(terms(count, width), terms(reserved_rows, reserved_width)))
+
+
 def report(model_dir, *, batch, input_tokens, new_tokens, overhead_tokens):
     """Static check and memory estimate, in the shape of relay.language.qwen3_model_report. No model library, no weights read."""
     path, problems = Path(model_dir), []

@@ -241,7 +241,13 @@ var SemTvProbe=(function(){
     // Loaded stream paused only by buffering: resume iff wanted and allowed; never while playing or a play() is pending.
     // Heartbeat state: a wanted-but-paused video reports 'buffering' (not 'paused'), so a server that infers
     // paused_intent from playing/paused keeps the explicit control('play') until a fresh status allows resume.
-    function heartbeatState(o){return o.ended?'ended':o.loading||(o.wantedPlay&&o.paused)?'buffering':o.paused?'paused':'playing';}
+    // A growing EVENT playlist can run out of pieces well before the VOD ends.
+    function partialEnd(s,pos){return !!(s&&s.youtube&&!s.live&&num(s.duration)!==null&&num(pos)!==null&&pos<s.duration-1&&
+      !(s.ready_through>=s.duration&&pos>=s.duration-s.segment_seconds));}
+    function heartbeatState(o){
+      if(o.ended&&!o.partial)return 'ended';
+      return o.loading||(o.wantedPlay&&(o.paused||o.partial))?'buffering':o.paused||o.partial?'paused':'playing';
+    }
     function autoResume(gate,s,o){return !!(o&&o.loaded&&o.paused&&!o.ended&&!o.busy&&!o.error)&&canResume(gate,s,o.wantedPlay);}
     function localSeekable(s,loadedGeneration,target,seekable,mediaStart){
       var rt=num(s.ready_through),base=num(s.base),t=num(target);
@@ -263,7 +269,7 @@ var SemTvProbe=(function(){
       parts.push(wantedPlay&&s.paused_intent!==true?'Playback starts when ready.':'Paused · stays paused when ready.');
       return parts.join(' · ');
     }
-    return {create:create,accept:accept,markSeek:markSeek,evaluate:evaluate,loadable:loadable,shouldPlay:shouldPlay,canResume:canResume,autoResume:autoResume,heartbeatState:heartbeatState,
+    return {create:create,accept:accept,markSeek:markSeek,evaluate:evaluate,loadable:loadable,shouldPlay:shouldPlay,canResume:canResume,autoResume:autoResume,heartbeatState:heartbeatState,partialEnd:partialEnd,
       localSeekable:localSeekable,describe:describe,SEEK_LEAD_DEFAULT:SEEK_LEAD_DEFAULT};
   }());
   if(typeof module!=='undefined'&&module.exports)module.exports=SemBufferGate;
@@ -671,6 +677,7 @@ var SemTvProbe=(function(){
     if(loadedGeneration!==session.generation)return desiredPosition;
     return Math.min(session.duration,session.base+Math.max(0,(Number(video.currentTime)||0)-mediaStart));
   }
+  function atYoutubeEdge(){return video.ended&&SemBufferGate.partialEnd(session,position());}
   function showControls(){
     $('player-controls').classList.remove('controls-hidden');clearTimeout(hideTimer);
     if(session&&wantedPlay&&!video.paused&&!reportedError)
@@ -786,6 +793,14 @@ var SemTvProbe=(function(){
     change:function(action,fields){return (action==='subtitles'||action==='watch'||action==='watch_mode'||action==='progress_sync')?setting(action,fields||{}):change(action,fields||{});},
     dub:function(){$('dub').click();},leave:function(){return leave();},message:playerMessage,
     onStatus:function(fn){uiHooks.status.push(fn);},onMessage:function(fn){uiHooks.message.push(fn);}};
+  // Capture before the controls' autoplay listener. Let the playlist grow in place.
+  video.addEventListener('ended',function(event){
+    if(!session||!session.youtube||session.live)return;
+    if(!loading&&loadedGeneration===session.generation&&!SemBufferGate.partialEnd(session,position()))return;
+    event.stopImmediatePropagation();
+    if(wantedPlay)bufferView('Buffering','Waiting for the next part of the video...',null);
+    void poll();
+  },true);
   if(window.KevFlixControls&&window.KevFlixControls.attach)window.KevFlixControls.attach(window.KevFlixPlayerUI);
   async function openMovie(item,restart,quiet){
     if(item.plex&&item.playable===false){message('This library item is available to browse. KevFLIX currently plays videos.');return;}
@@ -1039,10 +1054,12 @@ var SemTvProbe=(function(){
   // watchStall/failurePlan live on the decoder INSTANCE (proofDecoder), not on the SemProofDecoder module: calling them on the module threw
   // "SemProofDecoder.watchStall is not a function" inside poll() before every heartbeat, so the PC stopped the playback as idle.
   function checkStall(){
-    if(!session||loading||loadedGeneration!==session.generation||!wantedPlay||video.paused||video.ended||session.ready!==true){stallWatch=null;return;}
+    var edge=atYoutubeEdge();
+    if(!session||loading||loadedGeneration!==session.generation||!wantedPlay||session.ready!==true||
+        (edge?!SemBufferGate.canResume(bufferGate,session,wantedPlay):video.paused||video.ended)){stallWatch=null;return;}
     var time=Number(video.currentTime)||0;
     if(!engineConfirmed&&progressMark!==null&&time>progressMark+2){
-      engineConfirmed=true;rememberEngine(proofDecoder.engine()==='hls.js');
+      engineConfirmed=true;if(session.youtube)switchedEngine=false;rememberEngine(proofDecoder.engine()==='hls.js');
     }
     // F19: after 30 s of real progress tell the PC once what is on screen (codec of this playback, picture size, decoded and dropped frames).
     if(!pictureReported&&progressMark!==null&&time>progressMark+30){
@@ -1060,6 +1077,7 @@ var SemTvProbe=(function(){
     switchedEngine=true;
     var wasOwn=proofDecoder.engine()==='hls.js';
     playerMessage('The TV player did not start the stream. Trying the other decoder…');
+    if(edge){desiredPosition=position();engineConfirmed=false;} // Preserve the current clock at a temporary end.
     loadedGeneration=0;
     void loadStream(wasOwn?'native':'own',true);
   }
@@ -1101,7 +1119,7 @@ var SemTvProbe=(function(){
     var id=session.id,number=operation;
     try{
       checkStall();
-      var state=SemBufferGate.heartbeatState({ended:video.ended,loading:loading||loadedGeneration!==session.generation,wantedPlay:wantedPlay,paused:video.paused});
+      var state=SemBufferGate.heartbeatState({ended:video.ended,partial:atYoutubeEdge(),loading:loading||loadedGeneration!==session.generation,wantedPlay:wantedPlay,paused:video.paused});
       var value=await api('heartbeat',{id:id,position:position(),state:state,generation:session.generation,intent:wantedPlay?'play':'pause'});
       if(number===operation&&session&&session.id===id)updateStatus(value);
     }catch(error){if(number===operation)playerMessage(error.message);}
@@ -1129,7 +1147,7 @@ var SemTvProbe=(function(){
   async function playPause(){
     if(!session)return;
     wantedPlay=!wantedPlay;
-    if(wantedPlay&&loadedGeneration===session.generation&&SemBufferGate.canResume(bufferGate,session,wantedPlay)){try{await playVideo();}catch(e){playerMessage(e.message);}}
+    if(wantedPlay&&!atYoutubeEdge()&&loadedGeneration===session.generation&&SemBufferGate.canResume(bufferGate,session,wantedPlay)){try{await playVideo();}catch(e){playerMessage(e.message);}}
     else video.pause();
     setPlayState();showControls();
     var intentId=session.id;api('control',{id:intentId,action:wantedPlay?'play':'pause'}).catch(function(e){playerMessage(e.message);}).then(function(){if(session&&session.id===intentId)void poll();});
@@ -1148,9 +1166,9 @@ var SemTvProbe=(function(){
       var saved=position();resumeMap[selectedItem.id]={position:saved>session.duration-30?0:saved};
       try{localStorage.setItem('kevflix-resume',JSON.stringify(resumeMap));}catch(ignore){}
       selectedItem.resume=resumeMap[selectedItem.id].position;
-      if(video.ended)selectedItem.watched=true;
+      if(video.ended&&!atYoutubeEdge())selectedItem.watched=true;
     }
-    var old=session,last=old?{id:old.id,position:position(),state:video.ended?'ended':'paused',generation:old.generation}:null;
+    var old=session,last=old?{id:old.id,position:position(),state:video.ended&&!atYoutubeEdge()?'ended':'paused',generation:old.generation}:null;
     operation++;clearInterval(pollTimer);clearTimeout(hideTimer);
     if(loadAbort)loadAbort.abort();loading=false;loadSerial++;
     session=null;window.KevFlixDub=null;wantedPlay=false;loadedGeneration=0;uiEmit('status',null);

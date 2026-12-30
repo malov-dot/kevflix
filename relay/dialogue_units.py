@@ -570,7 +570,8 @@ is NOT sentence-final, i.e. when one sentence is demonstrably still open, and ne
         joined_stub = bridged = one_voice = False
         while indices[-1] + 1 < len(raw):
             previous, following = raw[indices[-1]], raw[indices[-1] + 1]
-            if previous.get('isolated_reply') or stop_join(previous, following) or another_voice(previous, following):
+            if (previous.get('isolated_reply') or previous.get('separate_reply') or following.get('separate_reply')
+                    or stop_join(previous, following) or another_voice(previous, following)):
                 break
             stub = fragment_seconds > 0 and min(_span(previous)[1] - _span(previous)[0],
                                                 _span(following)[1] - _span(following)[0]) < fragment_seconds

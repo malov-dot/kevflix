@@ -1306,6 +1306,13 @@ class TVService:
             raise ValueError("Invalid playback position")
         with self.lock:
             value["position"] = max(0, min(value["duration"], position))
+            # A growing HLS EVENT can temporarily exhaust its published pieces.
+            # Older TVs report this as ended, which would delete their resume point.
+            if (state == "ended" and value.get("youtube") and not value.get("live")
+                    and value["position"] < value["duration"] - 1
+                    and not (value.get("segments") and self.ready_through(value) >= value["duration"]
+                             and value["position"] >= value["duration"] - value["segment_seconds"])):
+                state = "paused" if value.get("paused_intent") else "buffering"
             value["state"] = state if state in ("playing", "paused", "buffering", "ended") else "paused"
             # F11: the HTTP log no longer lists every heartbeat; one line per state change and per minute says where
             # the viewer is (the old lines carried neither position nor state).
