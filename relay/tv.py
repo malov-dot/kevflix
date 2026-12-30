@@ -509,6 +509,36 @@ class TVService:
             self.stop(ident)
         return bool((self._yt_source is not None and self._yt_source.cancel(video_id)) or pending)
 
+    def youtube_recent(self):
+        from . import youtube_progress
+        if not self.config["youtube"].get("enabled") or not self.config["youtube"].get("handoff", True):
+            return []
+        directory = getattr(self.config, "state", None)
+        try:
+            return youtube_progress.list_recent(directory) if directory else []
+        except OSError:
+            logging.warning("Could not read YouTube progress")
+            return []
+
+    def _save_youtube_progress(self, value):
+        from . import youtube_progress
+        video = value.get("youtube") or {}
+        directory = getattr(self.config, "state", None)
+        if not video.get("id") or not directory or value.get("live"):
+            return
+        state = value["state"]
+        if state not in ("playing", "paused", "ended"):
+            return
+        now = time.monotonic()
+        if state == "playing" and now - value.get("_yt_saved", -10.) < 5:
+            return
+        try:
+            youtube_progress.save(directory, video["id"], value.get("title"), value["position"],
+                                  value["duration"], ended=state == "ended")
+            value["_yt_saved"] = now
+        except OSError:
+            logging.warning("Could not save YouTube progress")
+
     def open_youtube(self, device, video_id, wait=None):
         """Hand a video picked in the YouTube view to the player.
 
@@ -523,7 +553,13 @@ class TVService:
         deadline = time.monotonic() + max(0.0, float(self._yt_opt("open_wait_seconds") if wait is None else wait))
         while True:
             reply = self._open_youtube_once(device, video_id)
-            if not reply.get("preparing") or time.monotonic() >= deadline:
+            if not reply.get("preparing"):
+                if not reply.get("live") and reply.get("youtube"):
+                    saved = next((r for r in self.youtube_recent() if r["video_id"] == video_id), None)
+                    if saved and saved["position"] < float(reply.get("duration") or 0):
+                        reply["youtube_resume"] = saved["position"]
+                return reply
+            if time.monotonic() >= deadline:
                 return reply
             time.sleep(0.04)
 
@@ -1295,6 +1331,8 @@ class TVService:
             **({"caption_request": value.get("subtitles"), "job_revision": value.get("job_revision"),
                 "ready_through": self.ready_through(value)} if value.get("yt_range") and value.get("dub") else {}),
             "dub": value["dub"], "watch": value["watch"], "watch_mode": value["watch_mode"]})
+        if value.get("youtube"):
+            self._save_youtube_progress(value)
         if value["sync_progress"] and value["plex_key"] and (state == "ended" or time.time() - value.get("progress_at", 0) >= 15):
             value["progress_at"] = time.time()
             self._queue_plex_report(value, "stopped" if value["state"] == "ended" else value["state"],

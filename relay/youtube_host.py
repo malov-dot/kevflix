@@ -54,6 +54,7 @@ DEFAULT_SETTINGS = {
 MAX_USERSCRIPT_BYTES = 4 * 1024 * 1024
 HANDOFF_MAX_SECONDS = 12 * 3600          # a hand-off the TV never ended (crash) stops protecting Chrome from the idle watchdog after this
 KEY_WAIT_SECONDS = 0.2                   # after an OK press: how long key() waits to learn that the page navigated to a video (kept short: the TV sends keys one at a time, so this delay would slow every OK; the TV also polls status each second)
+PICK_MAX_AGE_SECONDS = 20                # tv/app/youtube.js PLAY_MAX_AGE_S
 BLOCKED_MEDIA = ["*://*.googlevideo.com/videoplayback*"]
 PAUSE_PAGE_VIDEO = ("(function(){var v=document.querySelectorAll('video');for(var i=0;i<v.length;i++){try{v[i].pause();v[i].muted=true;}catch(e){}}})()")
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
@@ -378,8 +379,9 @@ class YouTubeHost:
     """One lazily started background Chrome showing youtube.com/tv. All public methods are thread-safe (the HTTP server
     is threaded); the DevTools client runs on a private asyncio loop thread that exists only while Chrome runs."""
 
-    def __init__(self, settings=None, launcher=None, clock=time.monotonic, watch_interval=1.0):
+    def __init__(self, settings=None, launcher=None, clock=time.monotonic, watch_interval=1.0, *, session_count=None):
         self.settings = {**DEFAULT_SETTINGS, **(settings or {})}
+        self._session_count = session_count
         self._ready_scripts = []
         self._launcher, self._clock, self._watch_interval = launcher, clock, float(watch_interval)
         self._lifecycle = threading.Lock()                       # one start/stop at a time -> one instance only
@@ -410,6 +412,12 @@ class YouTubeHost:
         with self._lifecycle:
             if self.state == "running" and self._proc and self._proc.poll() is None:
                 self.touch()
+                # A TV reload can strand a selection which the viewer no longer
+                # accepts. Resume the browser only, never cancel TV playback.
+                if (self._handoff and self._loop and self._session_count is not None
+                        and self._clock() - self._handoff_since > PICK_MAX_AGE_SECONDS
+                        and self._session_count() == 0):
+                    self._call(self._recover_handoff(self._play_seq), 10)
                 return self._opened()
             self._shutdown_locked()
             self.state, self.error, self._closing = "starting", "", False
@@ -768,6 +776,13 @@ class YouTubeHost:
             self._cdp.post("Network.enable")
             self._cdp.post("Network.setBlockedURLs", {"urls": BLOCKED_MEDIA})
             self._cdp.post("Runtime.evaluate", {"expression": PAUSE_PAGE_VIDEO, "silent": True})
+
+    async def _recover_handoff(self, seq):
+        # Recheck on the Chrome loop: a viewer or a new pick can race open().
+        if (self._handoff and self._play_seq == seq and not self._clients
+                and self._clock() - self._handoff_since > PICK_MAX_AGE_SECONDS
+                and self._session_count() == 0):
+            await self._resume()
 
     async def _resume(self):
         was, self._handoff = self._handoff, False

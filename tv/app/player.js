@@ -515,7 +515,38 @@ var SemTvProbe=(function(){
       $('alphabet').hidden=!letters.length;
     }catch(e){if(number===browseSerial)message('The letter index is unavailable. Title sorting and search are still available.');}
   }
+  var recentSerial=0;
+  async function refreshYoutubeRecent(){
+    var box=$('youtube-recent'),row=$('youtube-recent-row'),number=++recentSerial;
+    if(!token||page!=='home'){box.hidden=true;return;}
+    try{
+      var list=await api('youtube/recent');
+      if(number!==recentSerial||page!=='home'||!Array.isArray(list))return;
+      var focused=row.contains(document.activeElement);
+      var buttons=list.slice(0,3).map(function(entry){
+        var b=document.createElement('button'),title=document.createElement('strong'),time=document.createElement('span'),bar=document.createElement('i');
+        title.textContent=entry.title;
+        time.textContent='▶  Resume at '+clock(entry.position)+'  /  '+clock(entry.duration);
+        bar.style.width=Math.min(100,100*entry.position/entry.duration)+'%';
+        b.appendChild(title);b.appendChild(time);b.appendChild(bar);
+        b.onclick=function(){
+          if(session||youtubeOpening||b.disabled)return;
+          b.disabled=true;
+          window.KevFlixPlayer.openYoutube(entry.video_id,entry.position).catch(function(e){
+            if(e.message!=='Cancelled')message(e.message||'Unable to open YouTube.');
+            b.focus();
+          }).then(function(){b.disabled=false;if(!session){resumePosters();b.focus();}});
+        };
+        return b;
+      });
+      row.textContent='';
+      buttons.forEach(function(b){row.appendChild(b);});
+      box.hidden=!buttons.length;
+      if(focused&&buttons.length)buttons[0].focus();
+    }catch(ignore){}
+  }
   async function initializeLibrary(){
+    void refreshYoutubeRecent();
     var value=await api('settings');
     if(value.video_probe)setTimeout(function(){void autoProbe();},5000);   // F19: this TV has not proved yet what it decodes
     if(value.plex_url){$('plex-admin').hidden=false;$('plex-admin').onclick=function(){window.open(value.plex_url.replace(/\/$/,'')+'/web/','_blank');};}
@@ -734,7 +765,7 @@ var SemTvProbe=(function(){
   }
   // The OK that picked the video in the YouTube view is the viewer's own Play: apply the saved sound choice now (the player starts muted and a library film
   // is unmuted by its Play button's click, which a YouTube pick never presses: without this the video played silently).
-  window.KevFlixPlayer={openYoutube:function(id){try{if(window.KevFlixAudio)window.KevFlixAudio.apply();}catch(ignore){}var item={id:String(id),youtube:true,title:'YouTube video'};if(!(session&&session.youtube))return openMovie(item,true,false);youtubeSwitch=item;return openMovie(item,true,true).then(function(value){if(youtubeSwitch===item)youtubeSwitch=null;return value;},function(error){if(youtubeSwitch===item)youtubeSwitch=null;throw error;});},   // from inside a playing YouTube video (Next / Previous / autoplay) the player screen stays up, and until the new video is open no key reaches the library behind it (youtubeSwitch)
+  window.KevFlixPlayer={openYoutube:function(id,resumeAt){try{if(window.KevFlixAudio)window.KevFlixAudio.apply();}catch(ignore){}var item={id:String(id),youtube:true,title:'YouTube video',youtubeResume:Number(resumeAt)||0};if(!(session&&session.youtube))return openMovie(item,true,false);youtubeSwitch=item;return openMovie(item,true,true).then(function(value){if(youtubeSwitch===item)youtubeSwitch=null;return value;},function(error){if(youtubeSwitch===item)youtubeSwitch=null;throw error;});},   // from inside a playing YouTube video (Next / Previous / autoplay) the player screen stays up, and until the new video is open no key reaches the library behind it (youtubeSwitch)
     // Give YouTube all the TV's image decoding capacity until the library returns.
     pausePosters:pausePosters,resumePosters:resumePosters,
     // Next / Previous episode from the Plex skin: opens the Plex item exactly as the library does (openMovie with item.plex and id = the Plex key), from the start.
@@ -770,12 +801,16 @@ var SemTvProbe=(function(){
     try{
     var mine=item.youtube?(youtubeOpening={cancelled:false,videoId:item.id}):null;
     var value=item.youtube?await openYoutubeValue(item,number,mine):await api('open',item.plex?{plex_key:item.id,resume:!restart,prefs:sent}:{node:item.id,prefs:sent});
+    var ytOffset=item.youtube&&!value.live?Number(value.youtube_resume||item.youtubeResume):0;
+    if(!(ytOffset>0&&ytOffset<value.duration))ytOffset=0;
     if(!value.prefs_applied){     // a server without F24 ignored "prefs": send them as before
     if(!item.plex&&!restart&&item.resume>10)value=await api('control',{id:value.id,action:'seek',position:item.resume});
     if(prefs.quality!==value.quality||prefs.upscale!==value.upscale||prefs.hdr_mode!==value.hdr_mode||(prefs.surround||'auto')!==value.surround)
       value=await api('control',{id:value.id,action:'quality',quality:prefs.quality,upscale:prefs.upscale,hdr_mode:prefs.hdr_mode,surround:prefs.surround||'auto',position:value.position});
     if(prefs.encoder!=='default')value=await api('control',{id:value.id,action:'processing',encoder:prefs.encoder,encoder_threads:prefs.threads||2,position:value.position});
-    if(item.youtube?(value.youtube&&value.youtube.dub_default):prefs.dub)value=await api('control',{id:value.id,action:'dub',enabled:true,position:value.position});
+    if(item.youtube?(value.youtube&&value.youtube.dub_default):prefs.dub)
+      value=await api('control',{id:value.id,action:'dub',enabled:true,position:ytOffset||value.position});
+    else if(ytOffset)value=await api('control',{id:value.id,action:'seek',position:ytOffset});
     if(prefs.watch)value=await api('control',{id:value.id,action:'watch',enabled:true});
     if(!item.youtube)value=await api('control',{id:value.id,action:'watch_mode',watch_mode:prefs.commentary});          // a YouTube video has neither commentary nor Plex progress: two round trips less before it starts
     if(!item.youtube)value=await api('control',{id:value.id,action:'progress_sync',enabled:item.plex&&prefs.progress_sync!==false});
@@ -1124,7 +1159,10 @@ var SemTvProbe=(function(){
     $('playback-panel').hidden=true;captionKey='';
     if(last){
       var stopSent=false,sendStop=function(){if(!stopSent){stopSent=true;tell('control',{id:old.id,action:'stop'});}};
-      tell('heartbeat',last).then(sendStop);setTimeout(sendStop,5000);   // the stop follows the last position, and goes no later than 5 s after leaving
+      tell('heartbeat',last).then(function(){
+        sendStop();
+        if(old.youtube&&!quiet){void refreshYoutubeRecent();if(!window.KevFlixYoutube||!window.KevFlixYoutube.active())resumePosters();}
+      });setTimeout(sendStop,5000);   // the stop follows the last position, and goes no later than 5 s after leaving
     }
     if(old&&selectedItem&&!old.youtube)showDetails(selectedItem,selectedCard);
     if(!quiet)if(old&&old.youtube&&window.KevFlixYoutube)window.KevFlixYoutube.resume();   // the hand-off is over: back to the YouTube view
@@ -1188,6 +1226,10 @@ var SemTvProbe=(function(){
   function focusMove(direction){
     var scope=!$('choice-panel').hidden?$('choice-panel'):!$('info-panel').hidden?$('info-panel'):!$('movie-options').hidden?$('movie-options'):!$('pair-panel').hidden?$('pair-panel'):session?($('playback-panel').hidden?$('player-controls'):$('playback-panel')):!$('details').hidden?$('details'):document;
     var active=document.activeElement;
+    if(scope===document&&page==='home'&&!$('youtube-recent').hidden){
+      if(active===$('youtube-tile')&&direction===40){$('youtube-recent-row').firstElementChild.focus();return;}
+      if($('youtube-recent-row').contains(active)&&direction===38){$('youtube-tile').focus();return;}
+    }
     // D-pad moves inside the grid should cost the same at title 10 and title 1,000.
     if(scope===document&&$('library').contains(active)&&active.dataset.index!==undefined){
       var index=Number(active.dataset.index),width=columns(),col=index%width,dest=-1;
@@ -1319,7 +1361,7 @@ var SemTvProbe=(function(){
     if(setupOnly)message('Setup-only mode: pairing is available. Playback and dubbing are disabled.');
   }).catch(function(){});
   function navigate(next,load){
-    page=next;if(window.KevFlixYoutube)window.KevFlixYoutube.page(next);$('heading').textContent={home:'Home',movies:'Libraries',search:'Search',settings:'Settings'}[next];
+    page=next;void refreshYoutubeRecent();if(window.KevFlixYoutube)window.KevFlixYoutube.page(next);$('heading').textContent={home:'Home',movies:'Libraries',search:'Search',settings:'Settings'}[next];
     $('settings-page').hidden=next!=='settings';$('library-panel').hidden=next==='settings';$('search-bar').hidden=next!=='search';
     Array.prototype.forEach.call(document.querySelectorAll('[data-page]'),function(b){b.classList.toggle('active',b.dataset.page===next);});
     renderLibraryNav();

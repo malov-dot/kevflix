@@ -11,7 +11,7 @@ const { chromium } = require('playwright-core');
   try {
     const p = await browser.newPage({viewport:{width:1920,height:1080}});
     const errors = [], changes = [];
-    let status, live = false;
+    let status, live = false, resumeAt=0;
     p.on('pageerror', e => errors.push(e.message));
     await p.addInitScript(() => {
       localStorage.setItem('sem-tv-token', 'test');
@@ -26,6 +26,7 @@ const { chromium } = require('playwright-core');
       if (key === 'version') return send({version:'0.4.86',player_release:'bundled'});
       if (key === 'settings') return send({plex_configured:false});
       if (key === 'youtube/status') return send({enabled:true});
+      if (key === 'youtube/recent') return send([{video_id:'abcDEF12345',position:74.9,duration:130,title:'Тест'}]);
       if (key === 'youtube/info') return send({captions:[]});
       if (key === 'open') {
         status = {id:live?'live1':'vod1', live, generation:1, title:'Test', duration:130,
@@ -39,7 +40,7 @@ const { chromium } = require('playwright-core');
         changes.push(body.action);
         if (body.action === 'subtitles') status.subtitles = body.subtitles;
         if (body.action === 'dub') {
-          status.dub = body.enabled; status.generation++;
+          resumeAt=body.position; status.dub = body.enabled; status.generation++;
           status.dub_blocked = body.enabled ? {code:'lease_keystone_unreachable'} : null;
         }
         if (body.action === 'retry_dub') return send({retried:true});
@@ -59,7 +60,16 @@ const { chromium } = require('playwright-core');
       return s.opacity==='1' && s.visibility==='visible' && box.width>0 && box.bottom<=innerHeight &&
         document.elementFromPoint(box.left+15,box.top+15)===button;
     });
-    await open();
+    const recent=p.locator('#youtube-recent-row button');
+    await recent.waitFor({state:'visible',timeout:3000});
+    assert.match(await recent.textContent(),/Тест.*1:14/);
+    await p.locator('#youtube-tile').waitFor({state:'visible',timeout:3000});
+    await p.evaluate(()=>document.getElementById('youtube-tile').focus());
+    await key(40);
+    assert.equal(await p.evaluate(()=>document.activeElement.parentElement.id),'youtube-recent-row');
+    await key(13);
+    await p.waitForFunction(()=>!!window.KevFlixPlayerUI.session(),null,{polling:30,timeout:3000});
+    assert.equal(resumeAt,74.9);
     assert.deepEqual(changes,['dub']);
     assert.equal(await p.locator('#buffering').isVisible(),false);
     assert.equal(await p.locator('.sk-hold-title').isVisible(),true);

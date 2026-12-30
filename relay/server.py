@@ -63,7 +63,7 @@ class Application:
         with self._youtube_lock:
             if self._youtube is None and create:
                 from .youtube_host import YouTubeHost
-                self._youtube = YouTubeHost(self.config["youtube"])
+                self._youtube = YouTubeHost(self.config["youtube"], session_count=self.tv.session_count)
             return self._youtube
 
     def start(self):
@@ -500,6 +500,8 @@ class Handler(BaseHTTPRequestHandler):
                 device = self.tv_device()
                 if path == "/tv-api/youtube/status":
                     return self.youtube_api(path, {})
+                if path == "/tv-api/youtube/recent":
+                    return self.json_response(self.app.tv.youtube_recent())
                 if path == "/tv-api/youtube/info":
                     return self.youtube_info(query)
                 if path == "/tv-api/library":

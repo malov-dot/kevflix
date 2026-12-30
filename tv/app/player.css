@@ -62,6 +62,14 @@
 #eyebrow{display:none}
 #heading{font-size:2.35vw;letter-spacing:-.06vw;margin:0}
 #worker-mode{margin-left:auto;font-size:1vw}
+#youtube-recent{margin-bottom:1.15vw}
+#youtube-recent h2{font-size:1.18vw;margin:0 0 .6vw;color:#ddd}
+#youtube-recent-row{display:flex;gap:.8vw}
+#youtube-recent-row button{min-width:0;flex:1;max-width:42vw;overflow:hidden;text-align:left;background:#262930;border:0;border-radius:.55vw;color:white;padding:.75vw 1vw;position:relative}
+#youtube-recent-row button:focus{background:white;color:#15161a;outline:none}
+#youtube-recent-row strong,#youtube-recent-row span{display:block;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;font-size:1.18vw}
+#youtube-recent-row span{font-size:1vw;font-weight:500;opacity:.85;margin-top:.3vw}
+#youtube-recent-row i{height:.2vw;background:#efad35;position:absolute;bottom:0;left:0}
 #youtube-tile{display:flex;align-items:center;gap:.6vw;background:#282b33;border:0;padding:.62vw .9vw;font-size:1.15vw;font-weight:700}
 #youtube-tile span{display:inline-block;background:#e82529;border-radius:.32vw;padding:.16vw .52vw;font-size:.77vw}
 .browse-tools{gap:.55vw;margin:0 0 1vw}

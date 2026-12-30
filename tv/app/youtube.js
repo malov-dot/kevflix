@@ -14,7 +14,7 @@
   var queue = [], sending = false, failures = 0, enabled = false, pageName = 'home';
   // Hand-off (stage 3): when the picked video's id reaches us (key reply or the 1 s status poll) the picture stream stops and KevFLIX's own
   // player (player.js, window.KevFlixPlayer.openYoutube) downloads and plays it; its exit (Back / end of video / any error) calls resume().
-  var seenSeq = 0, handoff = false, notice = '';
+  var seenSeq = 0, seenTicket = '', handoff = false, notice = '';
   // Picture transport. Pull (/tv-api/youtube/frame): ONE picture per request and the next is asked for only after the last arrived, so a slow
   // Wi-Fi link can never queue seconds of pictures (the old push stream, one endless multipart <img>, did, which felt like a laggy menu).
   // The TV also reports how long each picture took (download + decode) so the PC can send smaller pictures when the link is slow.
@@ -414,8 +414,12 @@
     }
     if (sending || !queue.length) return;
     sending = true;
-    var item = queue.shift();
-    call('youtube/key', item, 8000).then(function (value) { failures = 0; if (value && value.play) considerPlay(value.play); }, function () {
+    var item = queue.shift(), mine = serial;
+    call('youtube/key', item, 8000).then(function (value) {
+      if (mine !== serial) return;
+      failures = 0; if (value && value.play) considerPlay(value.play);
+    }, function () {
+      if (mine !== serial) return;
       failures += 1;
       if (failures >= 3 && active && state === 'live') setState('error', 'Lost the connection to YouTube on the PC. Press OK to retry, or Back to return.');
     }).then(function () { sending = false; pump(); });
@@ -438,7 +442,9 @@
       if (mine !== serial || !active) return;
       ticket = result.screen_ticket || '';
       pullOk = result.frame_pull === true && typeof fetch === 'function' && typeof URL === 'function' && typeof URL.createObjectURL === 'function';
-      seenSeq = Math.max(seenSeq, result.play_seq || 0);         // a selection made before this view opened is not a new pick
+      // A restarted host numbers selections from zero. Ignore picks predating this open.
+      seenSeq = Math.max(ticket === seenTicket ? seenSeq : 0, result.play_seq || 0);
+      seenTicket = ticket;
       videoOffered = result.video === true; videoForced = result.video_forced === true;
       menuSocket = result.menu_socket === true;
       path = choosePath();                                       // F20: video through the TV's decoder when it can, else the pictures
@@ -546,7 +552,9 @@
     clearInterval(statusTimer);
     statusTimer = setInterval(function () {
       if (!active || state !== 'live') return;
+      var mine = serial;
       call('youtube/status', undefined, 6000).then(function (value) {
+        if (mine !== serial) return;
         if (active && state === 'live' && value.state !== 'running') setState('error', 'YouTube stopped on the PC. Press OK to start it again, or Back to return.');
         else if (value.play) considerPlay(value.play);
       }).catch(function () {});
