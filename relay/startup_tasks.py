@@ -35,7 +35,7 @@ def powershell_exe():
     return Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe'
 
 
-def task_xml(*, user, command, arguments, working_directory, delay, description, restart=False):
+def task_xml(*, user, command, arguments, working_directory, delay, description, restart=False, priority=7):
     """Task Scheduler XML (schema 1.2) for a logon task of `user`."""
     restart_xml = '<RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure>' if restart else ''
     return (
@@ -48,9 +48,9 @@ def task_xml(*, user, command, arguments, working_directory, delay, description,
         '  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>'
         '<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable>'
         '<RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>true</Enabled><Hidden>false</Hidden>'
-        '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>7</Priority>%s</Settings>\n'
+        '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>%d</Priority>%s</Settings>\n'
         '  <Actions Context="Author"><Exec><Command>%s</Command><Arguments>%s</Arguments><WorkingDirectory>%s</WorkingDirectory></Exec></Actions>\n'
-        '</Task>\n') % (escape(description), escape(user), delay, escape(user), restart_xml,
+        '</Task>\n') % (escape(description), escape(user), delay, escape(user), int(priority), restart_xml,
                         escape(str(command)), escape(arguments), escape(str(working_directory)))
 
 
@@ -59,7 +59,7 @@ def definitions(root, user=None):
     root = Path(root)
     user = user or current_user()
     server = task_xml(user=user, command=server_python(root), arguments='"%s"' % (root / 'scripts' / 'run_worker.py'),
-                      working_directory=root, delay=SERVER_DELAY, restart=True,
+                      working_directory=root, delay=SERVER_DELAY, restart=True, priority=5,
                       description='Starts the KevFLIX PC worker (dubbing server for the TV) when you log in.')
     tray = task_xml(user=user, command=powershell_exe(),
                     arguments='-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%s"' % (root / 'scripts' / 'tray.ps1'),

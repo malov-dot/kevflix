@@ -134,6 +134,7 @@
     sessionFailed[path] = why;
     if (strike) { memory.bad[path] = { n: strike === 2 ? 2 : mark.n + 1, why: String(why).slice(0, 60) }; saveMemory(memory); }
     stopVideo();
+    if (state === 'live') setState('connecting', 'Restoring the YouTube picture…');
     path = choosePath();
     startPath(serial, why);
   }
@@ -191,6 +192,10 @@
         $('youtube-screen').hidden = true;
         canvas.hidden = false;
         clearTimeout(drawTimer);
+        if (state !== 'live' && blankMenu(canvas)) {
+          if (!wsSend({ t: 'shown', n: n })) failPath('socket');
+          return;
+        }
         pictureShown(mine, { n: n, bytes: buffer.byteLength - 8, at: at });
         if (socket === sock && !wsSend({ t: 'shown', n: n })) failPath('socket');
       } finally { bitmap.close(); }
@@ -433,7 +438,30 @@
   }
 
   // ---- the view -----------------------------------------------------------------------------------------------------
-  function connect() {
+  var reconnects = 0, reconnectTimer = 0, statusFailures = 0, liveSince = 0, lastPictureAt = 0;
+  function recoverMenu(mine) {
+    if (mine !== serial || !active || handoff) return;
+    var next = ++serial;
+    releaseAll(false);
+    queue = []; sending = false;
+    stopPicture();
+    if (liveSince && Date.now() - liveSince >= 30000 && lastPictureAt - liveSince >= 15000) reconnects = 0;
+    liveSince = 0;
+    if (reconnects >= 2) {
+      setState('error', 'YouTube is unavailable. Press OK to retry or Back to exit.');
+      return;
+    }
+    reconnects += 1;
+    setState('connecting', 'Reconnecting to YouTube…');
+    reconnectTimer = setTimeout(function () {
+      if (next === serial && active && !handoff) connect(true);
+    }, reconnects * 1000);
+  }
+  function connect(retrying) {
+    clearTimeout(reconnectTimer);
+    if (!retrying) reconnects = 0;
+    statusFailures = 0;
+    liveSince = lastPictureAt = 0;
     var mine = ++serial;
     ticket = '';
     stopPicture();
@@ -451,11 +479,31 @@
       startPath(mine, '');
     }).catch(function (error) {
       if (mine !== serial || !active) return;
+      if (retrying && reconnects < 2) { recoverMenu(mine); return; }
       setState('error', ((error && error.message) || 'YouTube could not start') + '. Press OK to retry, or Back to return.');
     });
   }
-  function firstPicture(mine) {
-    if (mine !== serial) return;
+  // Chrome can emit a solid black page before the TV menu paints.
+  // Keep the startup message over that page. Still ACK and request the next
+  // frame, and never sample during ordinary browsing or movie playback.
+  function blankMenu(source) {
+    if (!source || state === 'live') return false;
+    try {
+      var sample = document.createElement('canvas');
+      sample.width = 32; sample.height = 18;
+      var ctx = sample.getContext('2d');
+      ctx.drawImage(source, 0, 0, 32, 18);
+      var data = ctx.getImageData(0, 0, 32, 18).data;
+      for (var i = 0; i < data.length; i += 4) {
+        if (data[i] > 36 || data[i + 1] > 36 || data[i + 2] > 36) return false;
+      }
+      return true;
+    } catch (ignore) { return false; }
+  }
+  function firstPicture(mine, source) {
+    if (mine !== serial || blankMenu(source)) return;
+    lastPictureAt = Date.now();
+    if (!liveSince) liveSince = lastPictureAt;
     clearTimeout(firstFrameTimer);
     if (state !== 'live') {
       startStats();
@@ -467,6 +515,7 @@
   }
   function stopPicture() {
     stopVideo();
+    clearTimeout(firstFrameTimer);
     if (pullAbort) { try { pullAbort.abort(); } catch (ignore) {} pullAbort = null; }
     if (pullUrl) { try { URL.revokeObjectURL(pullUrl); } catch (ignore) {} pullUrl = ''; }
     lastCounter = 0; lastMs = 0; pullFailures = 0;
@@ -499,7 +548,7 @@
       clearTimeout(timeout);
       if (mine !== serial || !active) return;
       pullFailures += 1;
-      if (pullFailures >= 4) { clearTimeout(firstFrameTimer); setState('error', 'The YouTube picture stopped. Press OK to retry, or Back to return.'); return; }
+      if (pullFailures >= 4) { recoverMenu(mine); return; }
       setTimeout(function () { pullPicture(mine); }, 250 * pullFailures);
     });
   }
@@ -517,7 +566,7 @@
       clearTimeout(drawTimer);
       var shownAt = Date.now();
       lastMs = shownAt - headersAt;                                // download + decode of this picture, reported with the next request
-      firstPicture(mine);
+      firstPicture(mine, image);
       notePicture(blob.size, requestAt, headersAt, blobAt, shownAt);
       pullPicture(mine);
     };
@@ -532,11 +581,11 @@
       pullPicture(mine);
       clearTimeout(firstFrameTimer);
       firstFrameTimer = setTimeout(function () {
-        if (mine === serial && state !== 'live') setState('error', 'YouTube did not show a picture in time. Press OK to retry, or Back to return.');
+        if (mine === serial && state !== 'live') recoverMenu(mine);
       }, FIRST_FRAME_MS);
       return;
     }
-    image.onload = function () { firstPicture(mine); };
+    image.onload = function () { firstPicture(mine, image); };
     image.onerror = function () {
       if (mine !== serial || !active) return;
       clearTimeout(firstFrameTimer);
@@ -555,9 +604,14 @@
       var mine = serial;
       call('youtube/status', undefined, 6000).then(function (value) {
         if (mine !== serial) return;
-        if (active && state === 'live' && value.state !== 'running') setState('error', 'YouTube stopped on the PC. Press OK to start it again, or Back to return.');
-        else if (value.play) considerPlay(value.play);
-      }).catch(function () {});
+        if (!active || state !== 'live') return;
+        if (value.state !== 'running') { recoverMenu(mine); return; }
+        statusFailures = 0;
+        if (value.play) considerPlay(value.play);
+      }).catch(function () {
+        if (mine === serial && state === 'live' && ++statusFailures >= 2 &&
+            Date.now() - lastPictureAt > 8000) recoverMenu(mine);
+      });
     }, STATUS_MS);
   }
   // ---- hand-off to the KevFLIX player ---------------------------------------------------------------------------------
@@ -619,6 +673,7 @@
     var wasBack = backHeld;
     releaseAll(true);
     active = false; serial += 1; state = 'idle'; lastBackAt = 0;
+    clearTimeout(reconnectTimer);
     clearTimeout(hintTimer); clearTimeout(firstFrameTimer); clearInterval(statusTimer);
     stopPicture();                                                 // closes the stream; the PC stops it when no client is left
     $('youtube-view').hidden = true;

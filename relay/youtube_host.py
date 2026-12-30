@@ -4,7 +4,7 @@ screen is streamed to the KevFLIX TV app as MJPEG and the TV remote keys are sen
 Owner requirements, enforced here and asserted by tests/youtube/:
   * never a visible window, taskbar entry or focus steal: Chrome runs with --headless=new, CREATE_NO_WINDOW and a hidden
     startup window; keys reach the page ONLY through CDP Input.dispatchKeyEvent (no operating-system input, no global hotkeys);
-  * low impact: BELOW_NORMAL priority, a Windows Job Object (dies with the server, optional memory cap), a dedicated
+  * interactive menu: NORMAL priority, a Windows Job Object (dies with the server, optional memory cap), a dedicated
     --user-data-dir, one renderer process, ~20 fps screencast cap, screencast stopped while no TV client is watching,
     Chrome closed after youtube.idle_seconds without a client, ONE instance, DevTools bound to 127.0.0.1 only;
   * audio is muted and media keys / notifications / permission prompts are disabled;
@@ -169,13 +169,13 @@ def build_command(chrome, port, settings, profile_dir):
 
 
 def popen_kwargs():
-    """Hidden, low-priority child: no console, no window (SW_HIDE), BELOW_NORMAL, its own process group."""
+    """Hidden menu child: no console, no window (SW_HIDE), normal priority, its own process group."""
     kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
     if os.name == "nt":
         info = subprocess.STARTUPINFO()
         info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
         info.wShowWindow = 0                                   # SW_HIDE
-        kwargs.update(startupinfo=info, creationflags=CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS | CREATE_NEW_PROCESS_GROUP)
+        kwargs.update(startupinfo=info, creationflags=CREATE_NO_WINDOW | subprocess.NORMAL_PRIORITY_CLASS | CREATE_NEW_PROCESS_GROUP)
     return kwargs
 
 
@@ -264,7 +264,7 @@ def _make_job(memory_limit_mb):
 
 
 def launch_chrome(command, memory_limit_mb=0):
-    """Default launcher: start Chrome hidden at BELOW_NORMAL priority and put it in a kill-on-close Job Object."""
+    """Default launcher: start Chrome hidden at normal priority and put it in a kill-on-close Job Object."""
     popen = subprocess.Popen(command, **popen_kwargs())
     job = None
     if os.name == "nt":
@@ -401,6 +401,13 @@ class YouTubeHost:
         self._video_clients, self._cast, self._recasting = 0, None, False
 
     # ---- thread-safe API ---------------------------------------------------------------------------------------
+    def menu_busy(self):
+        """An open menu is a viewer even before a playback session exists."""
+        with self._cond:
+            return bool(self._clients or self.state == "starting" or
+                        (self.state == "running" and (self._handoff_active() or
+                         self._clock() - self._last_activity < float(self.settings["idle_seconds"]))))
+
     def status(self):
         with self._cond:
             return {"enabled": True, "state": self.state, "width": self._size[0], "height": self._size[1],

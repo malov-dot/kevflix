@@ -578,7 +578,9 @@ class Handler(BaseHTTPRequestHandler):
             if not self.authorized():
                 return self.json_response({"error": "Authentication required"}, 401)
             if path == "/api/status":
-                return self.json_response({"version": __version__, "setup_only": self.app.config["setup_only"], "config": self.app.config.public(),
+                menu = self.app.youtube_host(create=False)
+                return self.json_response({"youtube_menu_busy": bool(menu and menu.menu_busy()),
+                    "version": __version__, "setup_only": self.app.config["setup_only"], "config": self.app.config.public(),
                     "jobs": self.app.store.jobs(), "sessions": self.app.store.records("sessions"),
                     "leases": self.app.store.records("leases"), "plex_error": self.app.plex.last_error,
                     "watch_enabled": self.app.plex.watch_enabled, "validation": "Unvalidated build; owner deferred testing"})
