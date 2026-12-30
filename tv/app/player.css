@@ -115,7 +115,7 @@
 .history-top h1{margin:.25vw 0;font-size:2.5vw;line-height:1.12}
 #history-status{font-size:1.35vw;color:#ccc}
 #history-status:empty{display:none}
-#history-grid{min-height:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:1.35vw;overflow:auto;padding:.4vw;scrollbar-width:none}
+#history-grid{min-height:0;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));grid-auto-rows:19.2vw;align-content:start;gap:1.35vw;overflow:auto;padding:.4vw;scrollbar-width:none}
 #history-grid button{position:relative;text-align:left;border:0;border-radius:.7vw;padding:13.1vw .85vw .85vw;overflow:hidden;background:#22242b;color:#fff}
 #history-grid img{width:100%;height:12.15vw}
 #history-grid strong{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;height:3vw;font-size:1.22vw;line-height:1.5vw}

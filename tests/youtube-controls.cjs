@@ -27,8 +27,8 @@ const { chromium } = require('playwright-core');
       if (key === 'settings') return send({plex_configured:false});
       if (key === 'youtube/status') return send({enabled:true});
       if (key === 'youtube/recent') return send([{video_id:'abcDEF12345',position:74.9,duration:130,title:'Тест'}]);
-      if (key === 'youtube/history') return send(Array.from({length:11},(_,i)=>({
-        video_id:'abcDEF1234'+String.fromCharCode(65+i),position:i?0:74.9,
+      if (key === 'youtube/history') return send(Array.from({length:100},(_,i)=>({
+        video_id:i<26?'abcDEF1234'+String.fromCharCode(65+i):'abcDEF123'+i,position:i?0:74.9,
         duration:130,title:'История '+i,ended:!!i
       })));
       if (key === 'youtube/forget') { removed++;return send({removed:true}); }
@@ -78,7 +78,9 @@ const { chromium } = require('playwright-core');
     await key(37); await key(13);
     const history=p.locator('#history-grid button');
     await history.first().waitFor({state:'visible',timeout:3000});
-    assert.equal(await history.count(),11);
+    assert.equal(await history.count(),100);
+    assert.ok(await history.first().evaluate(card=>
+      card.querySelector('span').getBoundingClientRect().bottom<=card.getBoundingClientRect().bottom));
     assert.match(await history.first().textContent(),/История 0.*1:14/);
     assert.match(await history.nth(1).textContent(),/Watch again/);
     await key(38);await key(37);await key(13);await key(13);
@@ -99,6 +101,9 @@ const { chromium } = require('playwright-core');
     await key(13);await history.first().waitFor({state:'visible',timeout:3000});
     await key(39); await key(40); await key(40);
     assert.equal(await history.nth(9).evaluate(b=>document.activeElement===b),true);
+    for(let i=0;i<24;i++)await key(40);
+    assert.ok(await history.nth(97).evaluate(b=>document.activeElement===b&&b.getBoundingClientRect().bottom<=innerHeight));
+    assert.ok(await p.locator('#history-grid img').count()<=20);
     await key(10009);
     assert.equal(await p.locator('#youtube-history').isVisible(),false);
     assert.equal(await p.evaluate(()=>document.activeElement.id),'youtube-history-button');
