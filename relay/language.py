@@ -1180,9 +1180,9 @@ class LanguageTools:
                                                    num_workers=2, local_files_only=True)
         return self.first_listener
 
-    def _listen_first(self, wav):
+    def _listen_first(self, wav, *, beam_size=1):
         """One finished line as the small recognizer hears it, or None (too long, nothing heard, the same words over and over): the
-        large one listens then. It is given the line and one second of silence instead of the usual 30 s: 0.2 s for a line, not 1.2."""
+        large one listens then. It is given a short silence after the line instead of a fixed 30 s window."""
         from faster_whisper.audio import decode_audio, pad_or_trim
         from faster_whisper.tokenizer import Tokenizer
         samples = decode_audio(str(wav), sampling_rate=16000)
@@ -1191,13 +1191,19 @@ class LanguageTools:
             return None
         model = self.first_listener
         tokenizer = Tokenizer(model.hf_tokenizer, True, task='transcribe', language='en')
-        frames = int((seconds + 1) * 50) * 2
+        # Give short phrases enough quiet context to avoid decoding
+        # fragments twice. Use a different context on a doubtful first pass.
+        padding = 6 if beam_size > 1 else (3 if seconds < 3 else 1)
+        frames = min(3000, int((seconds + padding) * 50) * 2)
         features = pad_or_trim(model.feature_extractor(samples)[:, :-1], frames)
         limit = 16 + int(seconds * 8)
-        found = model.model.generate(model.encode(features), [[*tokenizer.sot_sequence, tokenizer.no_timestamps]], beam_size=1,
+        found = model.model.generate(model.encode(features), [[*tokenizer.sot_sequence, tokenizer.no_timestamps]], beam_size=beam_size,
                                      max_length=min(224, 2 * limit), return_scores=True, return_no_speech_prob=True)[0]
         text = tokenizer.decode(found.sequences_ids[0]).strip()
-        if not text or len(found.sequences_ids[0]) > limit:
+        tokens = text.casefold().split()
+        repeated = any(tokens[-n:]==tokens[-2*n:-n] for n in range(2,len(tokens)//2+1))
+        if (not text or len(found.sequences_ids[0]) > limit or repeated
+                or (beam_size>1 and (found.no_speech_prob>.55 or found.scores[0]<-1.0))):
             return None
         return [{"start": 0.0, "end": seconds, "text": text, "log_probability": float(found.scores[0]),
                  "no_speech_probability": float(found.no_speech_prob), "words": []}], {"language": 'en', "probability": 1.0}
@@ -1310,6 +1316,13 @@ class LanguageTools:
                 # On 69 finished lines the small one's closer listen settled exactly as many doubts as the large one's, in a third of
                 # the time (one second against three, on the processor).
                 found = self._listen_first(wav) if beam_size == 1 else None
+                if beam_size == 5:
+                    # Same decoder and beam search, with a short interval of trailing
+                    # silence instead of padding each short line out to 30 s.
+                    found = self._listen_first(wav,beam_size=5)
+                    if found:
+                        found[1]['readback_beam_size']=5
+                        found[1]['compact_readback']=True
                 return found or self._listen_closer(wav, vad)
             if source_language in ('und', 'unknown', 'auto'):
                 source_language = ''

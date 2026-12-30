@@ -155,6 +155,68 @@ def edge_question(segments, cut, duration, reread, *, next_pause=None):
     return segments,[]
 
 
+def restore_gaps(segments, turns, origin, render_start, render_end, reread):
+    """Re-listen to continuous solo speech with a hole between two short utterances.
+
+    Reading just the hole clips words. Require both flanks to match in full,
+    keep their original words and times, and accept only new interior words.
+    """
+    out = list(segments)
+    checks = []
+    used = set()
+    for i,(left,right) in enumerate(zip(segments,segments[1:])):
+        if len(checks) >= 2:
+            break
+        first, last = left.get('words'), right.get('words')
+        if (i in used or not first or not last or len(first)+len(last)<3
+                or any(s.get(k) for s in (left,right) for k in ('singing','unclear','nonverbal','overlapped'))
+                or any((s.get('no_speech_probability') or 0) > .5 for s in (left,right))
+                or not .85 <= right['start']-left['end'] <= 2.2):
+            continue
+        a,b = origin+left['start'],origin+right['end']
+        overlapping = [t for t in turns if t['start'] < b and t['end'] > a]
+        if len(overlapping)!=1 or not render_start <= a < b <= render_end:
+            continue
+        t = overlapping[0]
+        if (not t.get('speaker') or t['start'] > a+.15 or t['end'] < right['start']+origin-.10
+                or t['end']-t['start'] > 6 or a-t['start']>.6 or t['end']-b>.6):
+            continue
+        start = max(0.,round(t['start']-origin-.16,2))
+        stop = min(render_end-origin,round(max(b,t['end'])-origin+.06,2))
+        check = dict(kind='continuous_speech_gap',start=start,end=stop,added=0)
+        checks.append(check)
+        decoded = reread(start,stop,False)
+        if any((row.get('no_speech_probability') or 0) > .5 or row.get('singing') for row in decoded):
+            continue
+        fresh = [w for row in decoded for w in row.get('words',())]
+        if (len(fresh)<len(first)+len(last)+2
+                or any(not _word(w) or (w.get('probability') or 0)<.70 for w in fresh)
+                or list(map(_word,first)) != list(map(_word,fresh[:len(first)]))
+                or list(map(_word,last)) != list(map(_word,fresh[-len(last):]))):
+            continue
+        middle = fresh[len(first):-len(last)]
+        if (len(middle)>6 or any(_word(w).isdigit() for w in middle)
+                or any(u['end']>v['start'] for u,v in zip(fresh,fresh[1:]))
+                or abs(start+fresh[len(first)-1]['end']-left['end'])>.20
+                or abs(start+fresh[-len(last)]['start']-right['start'])>.20):
+            continue
+        inserted = [dict(w,start=max(left['end'],start+w['start']),
+                         end=min(right['start'],start+w['end'])) for w in middle]
+        if any(w['end']-w['start']<.04 for w in inserted):
+            continue
+        # If the detector ends before the second phrase, keep the new
+        # words as a separate cue. No borrowed syllables across the edge.
+        separate = t['end'] < b-.22
+        words = inserted if separate else inserted+last
+        found = dict(right,start=words[0]['start'],end=words[-1]['end'],words=words,
+                     text=' '.join(w['text'].strip() for w in words),
+                     recognition_pass='continuous_speech_gap')
+        out[i+1] = (found,right) if separate else found
+        check['added'] = len(inserted)
+        used.add(i+1)
+    return [row for entry in out for row in (entry if isinstance(entry,tuple) else (entry,))],checks
+
+
 def restore_turns(segments, turns, origin, render_start, render_end, reread):
     """Recover fast alternating speakers where unpunctuated ASR ran across pauses.
 
@@ -636,6 +698,11 @@ def alone(row):
 
 def request(row, **budgets):
     result = {k:row[k] for k in ('text','language','context','before','after') if k in row} | budgets
+    # Short questions are easily completed with the other person's
+    # answer. Keep preceding context, but hide the not-yet-spoken reply.
+    if (result.get('language') in ('ru','rus') and '?' in result.get('text','')
+            and len(result['text'].split()) <= 4):
+        result.pop('after',None)
     # Resolve malformed ASR only when an oath precedes the conditional and
     # the reply asks about belief. Keep the recorded words for the audit.
     if (result.get('language') in ('ru','rus')
@@ -866,7 +933,9 @@ def names(text):
             for m in [re.search(r'\b(?:'+pat+r')\b',text,re.I)] if m]
 
 INSTRUCTION = ('Dub this Russian speech into English: say it the way a native speaker really would, natural and idiomatic, with '
-               'contractions, never word by word. The text comes from a speech recognizer, so punctuation may be missing and a word '
+               'contractions where appropriate. Match the speaker’s level of formality. Avoid adding slang or enthusiasm. '
+               'Translate only the current line. A reply may be spoken by a different person. Keep short replies brief. '
+               'The text comes from a speech recognizer, so punctuation may be missing and a word '
                'may be misheard. Drop stutters, repeated words and empty fillers, but keep the whole meaning, the tone, who did what, '
                'names, brands, questions, negatives and numbers. Never turn praise into criticism or the reverse. '
                'Keep digits as digits. Do not invent missing words. Output only the translation.')

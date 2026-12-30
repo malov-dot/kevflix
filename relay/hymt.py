@@ -279,6 +279,10 @@ def message(text, language, words=None, fuller=None, topic='', before='', after=
     tasks = ['Write natural spoken English for a voice actor. Match the register and emotion. Use English equivalents for idioms and terms of affection.',
              'Keep every sentence and reply, including questions, exclamations, negatives, names, numbers, family relationships, who is a man or a woman and who does what to whom. '
              'Use contractions. Omit only stutters and empty fillers. Do not add information.']
+    if language in ('ru','rus','Russian'):
+        tasks[0] = ('Write concise English a person could say in the same time. Keep the tone and level of formality. '
+                    'Avoid adding slang. Use idiomatic phrasing. Keep short replies short. '
+                    'The context may be a different speaker. Never include their words.')
     if words and fuller:
         tasks.append('Use between %d and %d words.' % (min(words, fuller), max(words, fuller)))
     elif words:

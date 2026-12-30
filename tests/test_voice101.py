@@ -23,6 +23,13 @@ class VoiceReferences(unittest.TestCase):
         return ap.line_reference_plan(self.cue, self.turns, neighbor_cues=[self.cue, *others],
                                       **self.options, **options)
 
+    def test_never_render_a_short_foreign_reply_with_neighbor_syllables(self):
+        cue = dict(self.cue,language='ru')
+        neighbors = [cue,self.previous,self.following]
+        with tempfile.TemporaryDirectory() as folder, self.assertRaisesRegex(ValueError,'reference_too_short'):
+            ap.make_line_reference(np.ones((48000,2)),cue,self.turns,10.,16000,Path(folder)/'mixed.wav',
+                                   limit=5,neighbor_cues=neighbors)
+
     def test_shift_either_direction_without_moving_the_line(self):
         original = copy.deepcopy(self.cue)
         for neighbor, expected in [(self.previous, [10.95, 11.95]), (self.following, [10.55, 11.55])]:

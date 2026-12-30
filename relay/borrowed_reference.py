@@ -335,14 +335,7 @@ def borrowed_voice(cue, voices, all_cues):
     if not isinstance(donor, dict) or donor.get('speaker') != ident:
         return None
     if source.get('label_relation') == 'reviewed-actor':
-        # Both local annotations are matched against the Russian words and timestamp
-        # of this upload. The source voice still needs its original admission above.
-        role = cue.get('reviewed_actor')
-        if (type(role) is not int or not 1 <= role <= 128 or type(donor.get('reviewed_actor')) is not int
-                or donor['reviewed_actor'] != role or donor.get('reviewed_sample') is not True
-                or any(c.get('language') not in ('ru', 'rus') or c.get('turn_overlap')
-                       or c.get('unclear') or c.get('overlapped') for c in (cue, donor))):
-            return None
+        return None  # Legacy per-upload assignments are never evidence.
     elif source.get('label_relation') == 'scene':
         if (not source.get('same_raw_label') or source.get('pitch_mismatch') is not False
                 or not source.get('bank_ident') or source['bank_ident'] != (donor.get('voice_source') or {}).get('bank_ident')

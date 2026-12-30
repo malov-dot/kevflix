@@ -701,7 +701,7 @@ class TVService:
         streams = self._yt_stream_dicts(info["formats"])
         metadata = {"streams": streams, "audio": streams[1:], "duration": float(info["duration"])}
         # The session path changes on every play. Carry the stable upload ID
-        # on the selected audio stream for local, time-scoped ASR corrections.
+        # on the selected audio stream to identify a YouTube playback session.
         streams[1]["kevflix_youtube_id"] = info["video_id"]
         route = _ystream.RangeSession(source.media_dir, source.range_inputs(info["video_id"]), metadata)
         try:
@@ -1024,6 +1024,8 @@ class TVService:
             if selection in ("dub", "dub_gaps") and not value["job_id"]:
                 raise ValueError("Turn English dubbing on before choosing its subtitles")
             value["subtitles"] = selection
+            if value.get("yt_range"):
+                value["yt_caption_choice"] = selection
         elif action == "progress_sync":
             value["sync_progress"] = bool(enabled)
         elif action in ("seek", "dub", "audio", "compatibility", "quality", "processing"):
@@ -1129,6 +1131,11 @@ class TVService:
                     value["job_attached_at"] = time.time() if job else 0.0
                     if not value["dub"] and value["subtitles"] in ("dub", "dub_gaps"):
                         value["subtitles"] = "off"
+                    elif (value.get("yt_range") and value["dub"] and value["job_id"]
+                          and value["subtitles"] == "off"):
+                        choice = value.get("yt_caption_choice", "dub_gaps")
+                        if choice in ("dub", "dub_gaps"):
+                            value["subtitles"] = choice
             if self.active_session == ident and self.active_owner:
                 self.active_owner.cancel()
             self._cancel_encodes(ident)     # run-ahead encodes of the old generation (epoch rule); no-op otherwise
@@ -2443,8 +2450,13 @@ class TVService:
             with self.lock:
                 if self.sessions.get(ident) is value and value["generation"] == snapshot["generation"]:
                     state["checking_intro"] = None
-                    state["quiet_windows"] = max(state.get("quiet_windows", 0), index + quiet)
-                    state["intro_done"] = quiet < batch
+                    # Avoid launching on a few seconds of quiet followed by
+                    # a cold first dialogue window. Wait for stronger proof.
+                    too_short = (value.get("yt_range") and not index
+                                 and quiet * value["segment_seconds"] < 15)
+                    if not too_short:
+                        state["quiet_windows"] = max(state.get("quiet_windows", 0), index + quiet)
+                    state["intro_done"] = bool(too_short or quiet < batch)
                     logging.info("tv opening segment %d: %d/%d pieces clear", index, quiet, batch)
                     self.wake.set()
 

@@ -52,6 +52,67 @@ def add_dialogue_context(rows, cues):
 
 
 
+def separate_turns(segments, turns, origin):
+    """Separate sequential speakers before recognition segments become voice references.
+
+    Only cut between complete timed words. A short diarizer blip, overlap,
+    non-speech marker or ambiguous boundary leaves the recognition intact.
+    """
+    def divide(row):
+        words = row.get('words') or []
+        if (len(words)<4 or row.get('singing') or row.get('nonverbal')
+                or row.get('unclear') or (row.get('no_speech_probability') or 0) > .5
+                or any(w.get('start') is None or w.get('end') is None
+                       or w['end']<=w['start'] for w in words)
+                or any(a['end']>b['start'] for a,b in zip(words,words[1:]))):
+            return [row]
+        text = row['text'].strip()
+        joiner = '' if ''.join(w['text'] for w in words).strip()==text else ' '
+        def spoken(part):
+            return joiner.join(w['text'] for w in part).strip()
+        if spoken(words)!=text:
+            return [row]
+        lo,hi = origin+words[0]['start'], origin+words[-1]['end']
+        regions = sorted((max(lo,t['start']),min(hi,t['end']),t.get('speaker'))
+                         for t in turns if t['end']>lo and t['start']<hi and t.get('speaker'))
+        joined = []
+        for a,b,label in regions:
+            if joined and joined[-1][2]==label and a <= joined[-1][1]+.12:
+                joined[-1] = (joined[-1][0],max(b,joined[-1][1]),label)
+            else:
+                joined.append((a,b,label))
+        regions = joined
+        if len(regions)<2 or any(a[1]>b[0] for a,b in zip(regions,regions[1:])):
+            return [row]
+        cuts = [0]
+        for (a,b,label),(c,d,other) in zip(regions,regions[1:]):
+            if label==other:
+                continue
+            if min(b-a,d-c)<.75 or c-b>.8:
+                return [row]
+            edge = (b+c)/2-origin
+            j = min(range(1,len(words)),key=lambda i:abs((words[i-1]['end']+words[i]['start'])/2-edge))
+            if (words[j-1]['end']>edge+.26 or words[j]['start']<edge-.26
+                    or (words[j-1]['start']+words[j-1]['end'])/2>edge
+                    or (words[j]['start']+words[j]['end'])/2<edge
+                    or words[j-1]['end']<edge-.65 or words[j]['start']>edge+.65
+                    or min(words[j-1].get('probability') or 0,words[j].get('probability') or 0) < .60):
+                return [row]
+            cuts.append(j)
+        if len(cuts)==1:
+            return [row]
+        parts = []
+        for i,j in zip(cuts,cuts[1:]+[len(words)]):
+            part = words[i:j]
+            if (len(part)<2 or part[-1]['end']-part[0]['start']<1.0
+                    or not spoken(part) or not any(ch.isalpha() for ch in spoken(part))):
+                return [row]
+            parts.append(dict(row,start=part[0]['start'],end=part[-1]['end'],
+                              text=spoken(part),words=part,turn_boundary=True))
+        return parts
+    return [part for row in segments for part in divide(row)]
+
+
 def recover_early_onsets(cues, turns, start, end, voiced):
     """Recover an isolated first syllable when the word tracker starts late.
 

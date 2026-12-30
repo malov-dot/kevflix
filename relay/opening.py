@@ -75,6 +75,77 @@ _music = OrderedDict()
 _music_lock = Lock()
 
 
+_isolated = OrderedDict()
+
+
+def isolated_quiet(original, vocals, rate, offset, duration, detect):
+    """Validate the exact window and surrounding context on both stereo signals."""
+    import numpy as np
+    from .audio_evidence import to_mono_16k
+    if (rate != 48000 or original.ndim != 2 or original.shape[1] != 2
+            or original.shape != vocals.shape or not 0 <= offset <= 5
+            or not 10 <= duration <= 30 or len(original) < round((duration+offset+1)*rate)):
+        return False
+    peaks = []
+    for audio in (vocals,original):
+        peak = 0.
+        for col in audio.T:
+            pcm = to_mono_16k(col, rate)
+            if not np.isfinite(pcm).all():
+                return False
+            samples = np.pad(pcm,(0,-len(pcm)%512))
+            scores = np.asarray(detect(samples)).reshape(-1)
+            if len(scores)!=len(samples)//512 or not np.isfinite(scores).all():
+                return False
+            # Keep recurrent context from the entire extraction. Exclude only
+            # the neighbor's samples outside the boundary safety margin.
+            begin = max(0,math.floor((offset-.75)/.032))
+            end = math.ceil((offset+duration+1)/.032)
+            peak = max(peak,float(scores[begin:end].max()))
+        peaks.append(peak)
+    voice,mix = peaks
+    return (voice < .06 and mix < .20) or (mix < .06 and voice < .10)
+
+
+def note_isolated(owner, job, window, original, rate, bundle, captions):
+    """Reuse already separated opening audio. Never fetch or publish another window."""
+    if (not window['audio_stream'].get('kevflix_youtube_id') or captions
+            or original.shape[1]!=2):
+        return
+    start = window['chunk']['start']
+    end = window['chunk']['end']
+    spec = window['spec']
+    if start < 0 or end > 60 or end%5 or not spec.get('source_fingerprint'):
+        return
+    key = (job,spec.get('revision',1),spec['source_fingerprint'])
+    try:
+        import soundfile as sf
+        from faster_whisper.vad import get_vad_model
+        vocals,sr = sf.read(bundle['raw_vocals']['wav'],dtype='float32',always_2d=True)
+        if sr != rate or not isolated_quiet(original,vocals,rate,start-window['origin'],end-start,get_vad_model()):
+            return
+    except Exception as exc:
+        # Optional ONNX evidence must not take the normal separator down.
+        # Preserve owner cancellation, resource holds and deadlines.
+        from .process import Cancelled
+        from .resource_budget import ResourceYield
+        owner.check()
+        if (isinstance(exc,(Cancelled,ResourceYield,InterruptedError,TimeoutError,MemoryError))
+                or getattr(exc,'fault_kind',None) in ('resource','cancelled')):
+            raise
+        return
+    owner.check()
+    now = monotonic()
+    with _music_lock:
+        when,through = _isolated.get(key,(0.,0))
+        if start and (start != through or now-when > 120):
+            return
+        _isolated[key] = (now,end)
+        _isolated.move_to_end(key)
+        if len(_isolated)>32:
+            _isolated.popitem(last=False)
+
+
 def record_music(job, revision, source, seconds):
     if not job or not source:
         return
@@ -122,7 +193,11 @@ def music_pieces(value, job):
     key = (value.get('job_id'), spec.get('revision'), spec.get('source_fingerprint'))
     with _music_lock:
         when, seconds = _music.get(key, (0., 0))
-    return int(seconds // 5) if monotonic() - when < 120 else 0
+        checked, through = _isolated.get(key, (0., 0))
+    now = monotonic()
+    # Only start on the additional proof when there is substantial runway.
+    return max(int(seconds//5) if now-when < 120 else 0,
+               int(through//5) if now-checked < 120 and through >= 60 else 0)
 
 
 def instrumental_prefix(original, vocals, rate, segments, captions, classify, *, detect=None):

@@ -166,6 +166,9 @@ def separate_window(config, store, claim, owner):
                                        frames=len(original), scope=scope)
         if bundle is None:
             raise ValueError('demucs_first_pass is off; the trial requires the first pass')
+        if claim.index < 6 and w['audio_stream'].get('kevflix_youtube_id'):
+            from ..opening import note_isolated
+            note_isolated(owner,claim.job_id,w,original,rate,bundle,captions)
         bundle_path = Path(w['directory']) / 'first-pass' / 'first-pass-bundle.json'
         return Separated(claim=claim, ok=True, original_wav=str(w['original']), original_sha256=file_hash(w['original']),
                          bundle_sha256=file_hash(bundle_path),

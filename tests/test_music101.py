@@ -11,6 +11,43 @@ class MusicalIntro(unittest.TestCase):
         self.events = dict(Music=.68, Speech=.025)
         self.classify = Mock(return_value=[self.events] * 5)
 
+    def test_both_channels_and_the_isolated_voice_must_be_quiet(self):
+        def test(a,b,c,d):
+            peaks = iter([a,b,c,d])
+            return opening.isolated_quiet(self.audio,self.audio,48000,0,25,
+                lambda samples: np.full(len(samples)//512,next(peaks)))
+        self.assertTrue(test(.01,.04,.15,.03))
+        self.assertFalse(test(.21,.04,.04,.03))
+        self.assertFalse(test(.02,.3,.04,.03))
+        self.assertFalse(test(.01,.01,.2,.04))
+        self.assertFalse(test(.01,.01,.01,float('nan')))
+        self.assertFalse(opening.isolated_quiet(self.audio,self.audio,48000,0,30,Mock()))
+
+    def test_check_sequential_windows_for_this_revision_only(self):
+        spec = dict(revision=4,source_fingerprint='sound-d')
+        value = dict(yt_range=True,dub=True,position=0,job_id='isolated-d',job_revision=4,segment_seconds=5)
+        def note(start, captions=None):
+            window=dict(chunk=dict(start=start,end=start+30),audio_stream=dict(kevflix_youtube_id='example'),
+                        spec=spec,origin=start)
+            opening.note_isolated(Mock(),'isolated-d',window,self.audio,48000,
+                                  dict(raw_vocals=dict(wav='sample')),captions)
+        query = lambda: opening.music_pieces(value,dict(payload=spec))
+        with patch('soundfile.read',return_value=(self.audio,48000)), \
+             patch('faster_whisper.vad.get_vad_model'),patch.object(opening,'isolated_quiet',return_value=True):
+            with patch.object(opening,'isolated_quiet',side_effect=AssertionError('detector offline')):
+                note(0)
+            note(30)
+            self.assertEqual(query(),0)
+            note(0)
+            note(30,[dict(text='Someone talks')])
+            self.assertEqual(query(),0)
+            note(30)
+            self.assertEqual(query(),12)
+            value['seek_latch'] = True
+            self.assertEqual(query(),0)
+            value.update(seek_latch=False,job_revision=5)
+            self.assertEqual(query(),0)
+
     def scan(self, **changes):
         args = dict(original=self.audio, vocals=self.audio, rate=48000,
                     segments=[dict(start=27.4)], captions=[],

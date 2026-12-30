@@ -36,6 +36,20 @@ class ReadbackDispatch(unittest.TestCase):
         self.assertEqual(info['readback_beam_size'],5)
         self.assertEqual(tools.first_listener.transcribe.call_args.kwargs['beam_size'],5)
 
+    def test_compact_second_pass_and_uncertainty_fallback(self):
+        tools = language.LanguageTools.__new__(language.LanguageTools)
+        tools.first_listener = object()
+        tools._listen_first = Mock(return_value=([{'text':'Yes'}], {}))
+        tools._listen_closer = Mock(return_value=([], {'language':'en'}))
+        rows, info = tools.speech('sample.wav','en',beam_size=5,finished_line=True)
+        self.assertEqual(rows[0]['text'],'Yes')
+        self.assertEqual(info['readback_beam_size'],5)
+        self.assertTrue(info['compact_readback'])
+        tools._listen_closer.assert_not_called()
+        tools._listen_first.return_value = None
+        tools.speech('sample.wav','en',beam_size=5,finished_line=True)
+        tools._listen_closer.assert_called_once()
+
     def test_listener_load_and_reuse_are_independent_of_gpu_lock(self):
         fake = Mock()
         with patch.object(language, 'prepare_model_runtime'), patch.object(language, 'require_runtime'), \

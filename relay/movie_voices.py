@@ -253,14 +253,19 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                     if not base.get('reference'):
                         # Never freeze an actor from one possibly atypical line.
                         # Corroborate it on independent speech in the same register.
-                        support = [c for c,f,ev,label in items if label == raw and c is not candidate
+                        support = [(c,abs(distance(f['hz'],features['hz'])))
+                                   for c,f,ev,label in items if label == raw and c is not candidate
                                    and (c['end'] <= candidate['start'] or c['start'] >= candidate['end'])
                                    and c['end']-c['start'] >= 1.2 and ev.get('Speech',0) >= .45
                                    and abs(f['db']-features['db']) <= 5
-                                   and abs(distance(f['hz'], features['hz'])) <= 3]
-                        if not any((peer := probe(c)) and cosine(vector, peer) >= .60
+                                   and abs(distance(f['hz'], features['hz'])) <= 3.5]
+                        support.sort(key=lambda pair: pair[1] > 3)
+                        # Extra range requires long independent speech and a stronger voice match.
+                        if not any((gap <= 3 or (len(items) >= 3 and c['end']-c['start'] >= 3
+                                                and candidate['end']-candidate['start'] >= 3))
+                                   and (peer := probe(c)) and cosine(vector, peer) >= (.60 if gap <= 3 else .65)
                                    and reference_match(ident, vector, bank.known, short=False, anchor=peer)
-                                   for c in support[:3]):
+                                   for c,gap in support[:3]):
                             continue
                     elif not reference_match(ident, vector, bank.known, short=False):
                         continue

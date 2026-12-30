@@ -125,3 +125,21 @@ def carve(intervals, cores, turns, **options):
     after = sum(b - a for a, b in merge(carved))
     touched = [z for z in zones if any(min(b, z[1]) > max(a, z[0]) for a, b in merge(intervals))]
     return carved, touched, before - after
+
+
+def reply_onsets(spans, placements, committed, origin):
+    """Leave a short lead-in for a reply when the preceding dub has finished.
+
+    The final Russian consonant or first vowel can precede the ASR boundary.
+    Limit this to immediate handoffs and never touch an English placement.
+    """
+    clear = []
+    occupied = [(p['start'],p['end']) for c,p in placements]+list(committed)
+    for a,b in spans:
+        start = a-.12
+        if (start < origin or b-a < .25
+                or not any(abs(c['end']-a)<.05 and p['end'] <= start-.04 for c,p in placements)
+                or any(lo<a+.02 and hi>start-.04 for lo,hi in occupied)):
+            continue
+        clear.append((start,a))
+    return clear

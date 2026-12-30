@@ -49,10 +49,27 @@ class VoiceIntegrity(unittest.TestCase):
         q = profile(np.random.default_rng(42).normal(0,.1,self.rate),self.rate)
         self.assertEqual(defect(p,q),'lost_voicing')
         self.assertIsNone(defect(q,q))
+
         thin = dict(p, low=-23,regular=.59,weak=.40,strong=.70)
         self.assertEqual(defect(p,thin),'thin_irregular_voice')
         self.assertIsNone(defect(p,dict(thin,weak=.1)))
         self.assertIsNone(defect(p,dict(thin,strong=p['strong'])))
+
+    def test_register_outlier_requires_reliable_non_octave_evidence(self):
+        p = profile(self.speech,self.rate)
+        self.assertAlmostEqual(p['pitch'],200,delta=4)
+        for hz in (148,295):
+            self.assertEqual(defect(p,dict(p,pitch=hz)),'register_shift')
+        for hz in (None,100,185,207,225):
+            self.assertIsNone(defect(p,dict(p,pitch=hz)))
+        self.assertIsNone(defect(dict(p,regular=.58),dict(p,pitch=145)))
+
+    def test_large_register_change_needs_independent_spectral_evidence(self):
+        p = profile(self.speech,self.rate)
+        ref = dict(p,pitch=145,fundamental=150)
+        up = dict(p,pitch=285,fundamental=275)
+        self.assertEqual(defect(ref,up),'register_shift')
+        self.assertIsNone(defect(ref,dict(up,fundamental=None)))
 
     def test_exclusions_and_missing_evidence(self):
         for extra in (dict(language='en'),dict(singing=True),dict(turn_overlap=True),

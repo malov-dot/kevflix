@@ -141,36 +141,8 @@ blocking and SponsorBlock by rewriting the page's own data; download its `dist/u
 repository (the reference install uses `C:/KevFLIX-Runtime/youtube-mods/tizentube/`), and list its path in `youtube.userscripts`. Running a GPL
 script privately on your own PC does not change KevFLIX's own licence; do not redistribute it inside a KevFLIX release.
 
-## Local Russian speech corrections
+## Live dialogue
 
-When you hear the wrong name or word in a streaming YouTube dub, you can supply the Russian words you heard. Save a UTF-8 JSON file next to the server configuration under `russian-corrections/<video_id>.json`. Use the 11-character YouTube video ID with its original capitalization. This example is for a fictional upload.
+KevFLIX translates recognized speech as the video plays. The upload ID identifies the stream for playback and history. No per-upload file can select wording, speakers, song classifications or split points. Previously saved local override files are ignored.
 
-```json
-{
-  "video_id": "Fiction_123",
-  "corrections": [
-    {"at": 21.2, "heard": "Марина", "intended": "Карина"}
-  ]
-}
-```
-
-- `at` is the time of the word in seconds from the beginning of the upload. The time must fall inside the speech cue or within half a second of it.
-- `heard` is the recognizer's literal Russian wording. `intended` is the corrected Russian wording. Use up to eight Russian words per field, separated by spaces or hyphens. Leave out punctuation. Only one whole-word match, ignoring case, qualifies. Conflicting edits are skipped.
-- Restart the video after editing to create a fresh stream. Removing the file disables the corrections on the next play.
-- Corrections affect translation, surrounding dialogue context and shorter takes. The original recognition, source timing and speaker references remain unchanged. Applied changes appear under `russian_corrections` in the local actor receipt. There is no extra recognition pass or subtitle lookup.
-
-These local files stay in your profile. Other uploads of the same film have different IDs and require separate files.
-
-### Reviewing a line after listening
-
-The same local JSON file can include a `reviewed_lines` array. Each entry needs the cue start time in seconds as `at` and the whole recognized speech as `source`. Use `english` for a concise spoken translation, or `kind` set to `song` or `dialogue` to correct a song or speech classification. An entry can have both a dialogue classification and wording. These decisions apply only to one matching upload and one unambiguous cue within 0.55 seconds of the recorded start. If recognition or grouping changes, the entry may no longer match.
-
-English wording is checked for obvious meaning errors. It skips automatic rewording. Actor reference, pronunciation, timing and mix checks still apply. Removing an entry and reopening the video restores automatic handling. The file contains local review decisions only and is never used to train a model.
-
-### Rapid exchanges in Russian dialogue
-
-When listening confirms that recognition joined two speakers, set `split_at_word` to the number of words spoken by the first actor. The next word begins a separate cue. Each part keeps its measured word times and can have its own review entry. The split is skipped for uncertain or conflicting boundaries. When a line crosses into a new window, KevFLIX can also recognize an already dubbed prefix and translate the remaining words separately.
-
-To identify an actor in a particular upload, give the matching lines the same integer `actor` from 1 to 128. Set `sample` to `true` on a clean example. A short reply can reuse that example only within the current analysis window, after KevFLIX has verified the sample against the original recording. Set `use_sample` to `true` on a line where the reference contains a second actor and the reviewed example should be preferred. These fields never select an external voice file.
-
-Start a new playback session after editing. A matched English line can still fall back to the original when the spoken take runs long or fails verification.
+When a line spans two processing windows, the measured word times and previously committed audio determine which words still need translation. A missing or ambiguous voice reference keeps the original dialogue audible.

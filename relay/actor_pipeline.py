@@ -596,24 +596,29 @@ def _check_caption_failure(error):
         error = error.__cause__ or error.__context__
 
 
-def translate_original_dialogue(rows, extra, cues, translate, report):
+def translate_original_dialogue(rows, extra, cues, translate, report, *, batched=None):
     """Optional text is isolated from speech decisions, retries and failure handling."""
-    if not rows or not extra:
+    if (not rows and batched is None) or not extra:
         return  # Do not cold-start a translator solely for display text.
-    extra = extra[:3]  # One small batch, no retries or speech synthesis.
+    if batched is None:
+        extra = extra[:3]
     try:
-        by_id = {row['id']: dict(row) for row in rows}
-        by_id.update({row['id']: dict(row) for row in extra})
-        combined = [by_id[c['id']] for c in cues if c['id'] in by_id]
-        russian.add_context(combined, cues)
-        russian.add_neighbours(combined, cues)
-        _units.add_dialogue_context(combined, cues)
+        if batched is None:
+            by_id = {row['id']: dict(row) for row in rows}
+            by_id.update({row['id']: dict(row) for row in extra})
+            combined = [by_id[c['id']] for c in cues if c['id'] in by_id]
+            russian.add_context(combined, cues)
+            russian.add_neighbours(combined, cues)
+            _units.add_dialogue_context(combined, cues)
         # A bare numeric transcript already displays in English. Never invent
         # an interjection, unit, time or currency around an isolated number.
         display = {r['id']: r['text'].strip() for r in extra
                    if re.fullmatch(r'[0-9]{1,12}[.!?]?', r['text'].strip())}
         extra = [r for r in extra if r['id'] not in display]
-        answers = translate([russian.request(by_id[r['id']]) for r in extra]) if extra else []
+        if batched is not None:
+            answers = [batched[r['id']] for r in extra]
+        else:
+            answers = translate([russian.request(by_id[r['id']]) for r in extra]) if extra else []
         if len(answers) != len(extra):
             raise ValueError('Incomplete optional translation batch')
         for row, answer in zip(extra, answers):
@@ -633,6 +638,42 @@ def translate_original_dialogue(rows, extra, cues, translate, report):
     except Exception as error:
         _check_caption_failure(error)
         report['optional_caption_error'] = type(error).__name__
+
+
+def live_dialogue_batch(rows, extra, cues, translate, report):
+    """Batch short unvoiced replies alongside spoken lines, never synthesize them.
+
+    Restore chronological context for both speakers. Return only the requested
+    spoken answers, in their original order, including per-line failures.
+    """
+    by_id = {row['id']:row for row in rows}
+    by_id.update({row['id']:row for row in extra})
+    sequence = [by_id[c['id']] for c in cues if c['id'] in by_id]
+    russian.add_context(sequence,cues)
+    russian.add_neighbours(sequence,cues)
+    _units.add_dialogue_context(sequence,cues)
+    # Keep spoken lines first for scheduling, and use the same model request.
+    batch = rows + extra
+    requests = [russian.request(row) for row in batch]
+    try:
+        answers = list(translate(requests))
+    except MovieContentFallback as error:
+        if not extra:
+            raise
+        _check_caption_failure(error)
+        report['optional_caption_error'] = error.fault_code
+        answers = []
+    if extra and len(answers) != len(batch):
+        report.setdefault('optional_caption_error','incomplete_batch')
+        extra = []
+        batch = rows
+        answers = list(translate(requests[:len(rows)])) if rows else []
+    if len(answers)!=len(batch):
+        raise MovieConfigurationError('translation_batch_mismatch','Incomplete dialogue translation batch')
+    if extra:
+        translate_original_dialogue(rows,extra,cues,None,report,
+            batched={row['id']:value for row,value in zip(extra,answers[len(rows):])})
+    return answers[:len(rows)]
 
 
 def keeps_the_line(source,english,shorter,language='ru'):
@@ -2225,6 +2266,14 @@ def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow
     import soundfile as sf
     plan=line_reference_plan(cue,speech_regions,origin=origin,end=origin+len(speech)/rate,rate=rate,limit=limit,
                              allow_extension=allow_extension,neighbor_cues=neighbor_cues)
+    # The diarizer can merge both sides of an exchange into one turn.
+    # Never clone a short YouTube response from another line's syllables,
+    # even if the raw label is identical and the plan has no cleaner cut.
+    if neighbor_cues and plan.get('raw_turn') and _units.non_english_source(cue.get('language')):
+        lo,hi = plan['source_interval']
+        if any(row['id']!=cue['id'] and row['start']<hi-1/rate and row['end']>lo+1/rate
+               for row in neighbor_cues):
+            raise ValueError('reference_too_short')
     a,b=plan['sample_span'];excerpt=speech[a:b]
     if not np.all(np.isfinite(excerpt)):raise ValueError('reference_nonfinite_audio')
     channel=int(np.argmax(np.sum(np.square(excerpt,dtype=np.float64),axis=0)))
@@ -3203,9 +3252,8 @@ class ActorPipeline:
         if protection:key_parts.append(protection.key)
         if first_pass is not None:key_parts.append(_fpf.record(first_pass))
         from . import russian_corrections
-        review_doc = russian_corrections.document(self.config, source_channel_layout)
-        if review_doc:
-            key_parts.append({'review_sha256':hashlib.sha256(json.dumps(review_doc,sort_keys=True).encode()).hexdigest()})
+        if isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id'):
+            key_parts.append({'youtube_dialogue':'live-audio-v1'})
         if caption_inputs is not None:key_parts.append(_ctf.key_part(caption_inputs))
         if fix_record is not None:key_parts.append(fix_record)
         unit_policy=({'version':_units.POLICY_VERSION,'helper_sha256':file_hash(Path(_units.__file__)),
@@ -3347,6 +3395,9 @@ class ActorPipeline:
                 segments,edge_checks=russian.edge_question(segments,edge-origin,len(recognition)/16000.,
                                                             reread,next_pause=pause)
                 russian_checks.extend(edge_checks)
+            if isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id'):
+                segments,gap_checks=russian.restore_gaps(segments,turns,origin,render_start,render_end,reread)
+                russian_checks.extend(gap_checks)
             segments,turn_checks=russian.restore_turns(segments,turns,origin,render_start,render_end,reread)
             russian_checks.extend(turn_checks)
             elapsed=time.perf_counter()-review_start
@@ -3357,7 +3408,7 @@ class ActorPipeline:
             segments,second_readings=self._second_readings(owner,recognition,segments,turns,origin,language,folder,whisper_rule)
         if (first_pass is not None and prepare_only and not origin and not render_start and not canonical
                 and isinstance(source_channel_layout, dict) and source_channel_layout.get('kevflix_youtube_id')
-                and source_identity and not review_doc):
+                and source_identity):
             from . import opening
             def music_events(pcm, spans):
                 import tempfile
@@ -3370,6 +3421,10 @@ class ActorPipeline:
                     return []
             opening.check_music(owner, job_id, revision, source_identity, original, speech,
                                 rate, segments, captions, music_events)
+        if (line_voice_mode and isinstance(source_channel_layout,dict)
+                and source_channel_layout.get('kevflix_youtube_id')
+                and _units.non_english_source(language['language'])):
+            segments=_units.separate_turns(segments,turns,origin)
         identity_units=speaker_units(segments,aligned,captions,origin,whisper_no_speech=whisper_rule)
         owner.check()
         refined,refined_vectors,speaker_evidence=self._speaker_client(owner).refine_utterances(recognition,16000,identity_units,vectors,origin,speech_regions=turns,known_speakers=known_speakers,
@@ -3391,7 +3446,6 @@ class ActorPipeline:
             if reason:cue['unclear']=True;cue['nonverbal']=reason
         window_language=language['language']
         nonverbal_record={}
-        edits = {}
         for cue in cues:
             cue['language'],cue['language_from_audio']=cue_language(cue,language_spans,origin,window_language)
             if cue['language_from_audio'] and cue['language']=='en' and window_language!='en' and not cue.get('unclear'):
@@ -3399,7 +3453,6 @@ class ActorPipeline:
         if policy_knobs['nonverbal_audio']:
             nonverbal_record=self._nonverbal_audio(owner,speech,rate,origin,cues,folder,
                 background=fp_arrays['background'] if first_pass is not None else None)
-            edits = russian_corrections.classify(review_doc, cues, nonverbal_record)
         raw_source_cues=None
         if line_voice_mode:
             cues,overlap_issues=_units.annotate_overlaps(cues,turns,span_seconds=policy_knobs['span_seconds'],span_fraction=policy_knobs['span_fraction'])
@@ -3427,7 +3480,7 @@ class ActorPipeline:
         if line_voice_mode:
             raw_source_cues=copy.deepcopy(cues)
             youtube = isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
-            if youtube and not review_doc and policy_knobs['fragment_seconds']:
+            if youtube and policy_knobs['fragment_seconds']:
                 def segment_probe(c):
                     return segment_vectors.get((round((c['start']-origin)*16000),round((c['end']-origin)*16000)))
                 def can_clone(c):
@@ -3444,18 +3497,18 @@ class ActorPipeline:
                             and not any(t['id']!=c['id'] and t['start']<b-eps and t['end']>a+eps for t in cues))
                 movie_voices.mark_replies(cues,nonverbal_record,segment_probe,can_clone)
             cues,issues=_units.group_spoken_dialogue(cues,selected,turns,origin=origin,end=end,
-                evidence=nonverbal_record if youtube and not review_doc else None,segments=segments,
+                evidence=nonverbal_record if youtube else None,segments=segments,
                 render_start=render_start,render_end=render_end,
                 issues=issues,merged_labels={i['speaker'] for i in issues if i.get('kind')=='possible_merged_speakers'},
                 caption_edge_pause=CAPTION_EDGE_PAUSE_SECONDS,fragment_seconds=policy_knobs['fragment_seconds'])
-            if review_doc or (youtube and (caption_rules or canonical)):
+            if youtube and (caption_rules or canonical):
                 cuts = (russian_corrections.previous_cuts(folder,protection.scope,revision,render_start)
                         if youtube and caption_rules and protection and
                         any(c['start'] < render_start < c['end'] for c in cues) else ())
-                cues=russian_corrections.split_exchanges(review_doc,cues,issues,canonical,render_start,
+                cues=russian_corrections.split_exchanges(cues,issues,canonical,render_start,
                     window=(origin,render_end,end) if youtube and caption_rules else None,
                     prepared=cuts,revision=revision)
-            if youtube and not review_doc:
+            if youtube:
                 from .speech_activity import span_activity_intervals
                 def active_onset(a,b):
                     return span_activity_intervals(speech,rate,a,b,origin,pad_before=0.,pad_after=0.,lfe_index=lfe)
@@ -3550,7 +3603,6 @@ class ActorPipeline:
         if language_corrections:report['language_corrections']=language_corrections
         if second_readings:report['asr_second_readings']=second_readings
         if russian_checks:report['russian_checks']=russian_checks
-        if edits:report['reviewed_audio_events'] = edits
         if nonverbal_record:report['nonverbal_evidence']=nonverbal_record
         if unit_policy is not None:
             report['dialogue_unit_policy']=dict(unit_policy)
@@ -3773,7 +3825,7 @@ class ActorPipeline:
                 report['film_speakers']={'state':film_state,'map':film_map,'lines':_film_speakers.annotate(cues,film_map),
                                          'covered_until':(film_artifact or {}).get('covered_until')}
             refused=report.get('line_reference_refusals') or {}
-            if (refused or review_doc or youtube_scene) and overlap_policy(self.config)['borrow_reference']:
+            if (refused or youtube_scene) and overlap_policy(self.config)['borrow_reference']:
                 def has_voice(other):
                     ident=other.get('speaker')
                     return isinstance(ident,str) and (ident in line_voices or
@@ -3784,11 +3836,6 @@ class ActorPipeline:
                 periodic=retry_pitch_donors(active,refused,picks,has_voice,turns,speech,origin,rate)
                 evidence=recover_short_references(active,refused,picks,turns,line_voices,speech,origin,rate,
                     lambda samples:self._embedding(owner,samples))
-                if review_doc:
-                    matches=russian_corrections.match_actors(review_doc,active,refused,line_voices,picks)
-                    if matches:report['reviewed_actor_matches']=matches
-                    periodic={k:v for k,v in periodic.items() if k in picks and k not in matches}
-                    evidence={k:v for k,v in evidence.items() if k in picks and k not in matches}
                 if periodic:report['second_pitch_matches']=periodic
                 if evidence:report['short_reference_matches']=evidence
                 if youtube_scene:
@@ -3808,16 +3855,15 @@ class ActorPipeline:
                             return segment_vectors[key]
                         left,right=features(c),features(donor)
                         return cosine(left,right) if left is not None and right is not None else None
-                    reviewed_ids={k for k,r in russian_corrections.reviewed(review_doc,active).items() if r.get('actor')}
                     # A short answer may share an unreliable raw label with the
                     # preceding speaker. Require actual acoustic corroboration.
-                    decisions=check_reply_donors(active,picks,turns,refused,reviewed_ids,evidence,scene_similarity,has_voice)
+                    decisions=check_reply_donors(active,picks,turns,refused,set(),evidence,scene_similarity,has_voice)
                     if decisions:
                         report['reply_voice_checks']=decisions
                         for cid,decision in decisions.items():
                             if periodic.get(cid,{}).get('donor')!=decision.get('donor'):
                                 periodic.pop(cid,None)
-                    stable=stabilize_scene(active,line_voices,picks,turns,reviewed_ids,scene_pitch,scene_similarity,refused,
+                    stable=stabilize_scene(active,line_voices,picks,turns,set(),scene_pitch,scene_similarity,refused,
                                            report.setdefault('scene_voice_checks',{}))
                     if stable:
                         report['scene_voice_matches']=stable
@@ -3825,7 +3871,7 @@ class ActorPipeline:
                             decisions[cid].update(result='scene',donor=stable[cid]['donor'])
                     # Pitch, embedding and scene retries must pass the same sample check.
                     for cid, pick in list(picks.items()):
-                        if pick.get('label_relation') == 'reviewed-actor' or not contaminated_reference(pick['donor'], all_cues, turns):
+                        if not contaminated_reference(pick['donor'], all_cues, turns):
                             continue
                         picks.pop(cid)
                         for key in ('second_pitch_matches', 'short_reference_matches', 'scene_voice_matches'):
@@ -3852,7 +3898,7 @@ class ActorPipeline:
                     report['line_reference_borrowed']=borrowed
             report['line_reference_outcomes']=line_reference_outcomes(active,report.get('line_reference_refusals') or {},
                                                                       report.get('line_reference_borrowed') or {})
-        if line_voice_mode and youtube and not review_doc and not caption_plan and _beta.actor_engine(self.config)=='vox':
+        if line_voice_mode and youtube and not caption_plan and _beta.actor_engine(self.config)=='vox':
             new_probes = set()
             def probe(c):
                 a=max(0,round((c['start']-origin)*16000))
@@ -3891,14 +3937,14 @@ class ActorPipeline:
                 issues.append({'kind':'uncertain_transcript','cue':cue['id'],**({'reason':cue['nonverbal']} if cue.get('nonverbal') else {})})
             else:
                 translation_rows.append({'id':cue['id'],'text':cue['text'],'language':cue.get('language') or language['language']})
-        if translation_rows:
-            rules = russian_corrections.vocabulary(review_doc)
-            changes = russian_corrections.apply(translation_rows, active, rules)
-            if changes:
-                report['russian_corrections'] = changes
-            russian.add_context(translation_rows,active)
-            russian.add_neighbours(translation_rows,active)
-            _units.add_dialogue_context(translation_rows,active)
+        extra=[]
+        if isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id'):
+            extra=original_dialogue_rows(cues,report.get('beta_original_fallback') or {})
+        if translation_rows or extra:
+            request=folder/'translation-input.json';response=folder/'translation-output.json'
+            save('translating')
+            owner.check()
+            answers=live_dialogue_batch(translation_rows,extra,cues,self._language_client(owner).english_batch,report)
             # Timing retries during render must see the same boundaries and
             # topic as preparation, even after a prepared-plan reload.
             hints={r['id']:russian.request(r) for r in translation_rows if r['language'] in ('ru','rus')}
@@ -3906,18 +3952,12 @@ class ActorPipeline:
             nearby={r['id']:russian.request(r) for r in translation_rows if r['id'] not in hints
                     and (r.get('before') or r.get('after'))}
             if nearby:report['dialogue_inputs']=nearby
-            request=folder/'translation-input.json';response=folder/'translation-output.json'
             atomic_json(request,translation_rows)
-            save('translating')
             # One batched call through the current owner's language client (AnalysisService GPU child, cached there).
             # A cue the translator cannot translate keeps its original audio (cue-scoped issue); the rest of the window
             # is still dubbed. Whole-call problems (model cannot load, lease ended, cancel) still raise as before.
             owner.check()
             line_seconds={c['id']:float(c['end'])-float(c['start']) for c in active}
-            answers=russian_corrections.translated_batch(translation_rows,active,review_doc,
-                self._language_client(owner).english_batch)
-            if len(answers)!=len(translation_rows):
-                raise MovieConfigurationError('translation_batch_mismatch','Incomplete dialogue translation batch')
             # A model that rambles past its token budget or answers nothing for an ordinary short line is asked again with a
             # word budget that fits the line's own length (Owner 2026-10-19: every spoken line is dubbed).
             answers=list(answers)
@@ -3963,7 +4003,6 @@ class ActorPipeline:
                 translated_rows.append({'id':row['id'],'english':english,'translation':basis})
             sources={row['id']:row for row in translation_rows}
             overlong=[(row,words) for row in translated_rows if sources[row['id']].get('language') in ('ru','rus')
-                      and row.get('translation')!='reviewed-russian-speech'
                       for words in [overlong_translation(row['english'],line_seconds[row['id']])] if words]
             if overlong:
                 owner.check()
@@ -3988,14 +4027,6 @@ class ActorPipeline:
             translated={r['id']:r for r in json.loads(response.read_text(encoding='utf-8'))}
             for cue in active:
                 if cue['id'] in translated:cue.update(translated[cue['id']])
-            if (isinstance(source_channel_layout, dict) and source_channel_layout.get('kevflix_youtube_id')
-                    and not review_doc and translated):
-                extra = original_dialogue_rows(cues, report.get('beta_original_fallback') or {})
-                if extra and caption_reserve(store, job_id, revision, time.time()):
-                    owner.check()
-                    translate_original_dialogue(translation_rows, extra, cues,
-                                                self._language_client(owner).english_batch, report)
-                    owner.check()
         timing['translation']=time.perf_counter()-stamp
         # Translation is the last cue mutation, so this final policy is the one
         # persisted and later recomputed from the plan's own evidence.
@@ -4285,7 +4316,6 @@ class ActorPipeline:
         def concise_english(cue,window,budget=None):
             """The same line, translated again within a word budget that fits `window`, or within the given `budget` (F13: the
             shorter wording for a take that ends late). None: no budget applies, or the translator could not."""
-            if cue.get('translation')=='reviewed-russian-speech':return None
             if budget is None:budget=concise_budget(cue['english'],window)
             code=cue.get('language') or (report.get('language') or {}).get('language')      # the line's own language first
             if budget is None or not code or not cue.get('text'):return None
@@ -4309,7 +4339,6 @@ class ActorPipeline:
         def fuller_english(cue,minimum):
             """The same line, translated again with a MINIMUM word budget (fuller natural phrasing, same meaning, no new
             information); actor_beta.fuller_retranslation only. None: nothing to ask, or the translator could not."""
-            if cue.get('translation')=='reviewed-russian-speech':return None
             code=cue.get('language') or (report.get('language') or {}).get('language')      # the line's own language first
             if not code or not cue.get('text'):return None
             letters=sum(1 for ch in str(cue['text']) if ch.isalpha())
@@ -4813,6 +4842,13 @@ class ActorPipeline:
         intervals,kept_zones,kept_seconds=_kept.carve(intervals,[span for record in removed for span in _kept.record_spans(record)],
             report.get('raw_turns'),stem=activity,rate=rate,origin=origin,lfe_index=lfe)
         report['kept_speech']={'version':_kept.VERSION,'zones':[list(zone) for zone in kept_zones],'removal_returned_seconds':kept_seconds}
+        if beta_spans and (self._audio_stream or {}).get('kevflix_youtube_id'):
+            onsets=_kept.reply_onsets(beta_spans,[(c,p) for c,_,p,_,_ in pending],
+                [(x['start'],x['end']) for x in carry]+
+                [(x['start'],x['end']) for x in lines if x.get('canonical_id')],origin)
+            if onsets:
+                intervals=_kept.subtract(intervals,onsets)
+                report['kept_speech']['reply_onsets']=onsets
         envelope=replacement_envelope(len(original),rate,origin,merge_intervals(intervals),fade_seconds=.01)
         if carried_take_fix(self.config):
             # F01: a wall this render raised (a cue kept original) never covers a take that is already committed: the take

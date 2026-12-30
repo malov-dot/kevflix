@@ -1419,7 +1419,7 @@ var SemTvProbe=(function(){
   $('progress-sync').onchange=function(){void setting('progress_sync',{enabled:$('progress-sync').value==='on'});};
   function updateCaptions(force){
     if(!session||loadedGeneration!==session.generation)return;
-    var key=session.generation+':'+session.subtitles+':'+(session.subtitles==='dub'?session.ready_through:'');
+    var key=session.generation+':'+session.subtitles+':'+(session.subtitles==='dub'||session.subtitles==='dub_gaps'?session.ready_through:'');
     if(!force&&key===captionKey)return;captionKey=key;
     Array.prototype.forEach.call(video.querySelectorAll('track'),function(track){track.remove();});
     if(!session.caption_url)return;

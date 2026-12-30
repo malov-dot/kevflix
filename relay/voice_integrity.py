@@ -3,6 +3,8 @@
 CPU only. This detects severe changes in voicing and bandwidth, not speaker
 identity. It neither runs a second model nor adjusts the pitch of the voice.
 """
+import math
+
 from .dialogue_units import non_english_source
 
 
@@ -23,7 +25,7 @@ def profile(samples, rate):
     frames -= frames.mean(axis=1, keepdims=True)
     energy = np.mean(frames**2, axis=1)
     frames = frames[energy >= max(1.e-7, .05*np.quantile(energy,.9))]
-    if len(frames) < 12:
+    if len(frames) < 8:
         return None
     power = (abs(np.fft.rfft(frames*np.hanning(640)))**2).mean(axis=0)
     def band(lo, hi):
@@ -39,7 +41,24 @@ def profile(samples, rate):
     lag = np.arange(40,236)
     ac *= 2/(sums[:,640-lag]+sums[:,640,None]-sums[:,lag]+1.e-15)
     strength = ac.max(axis=1)
+    # Prefer the first strong peak to avoid counting a second cycle.
+    peaks = ((ac[:,1:-1] >= ac[:,:-2]) & (ac[:,1:-1] > ac[:,2:])
+             & (ac[:,1:-1] >= np.maximum(.65,.90*strength[:,None])))
+    voiced = peaks.any(axis=1)
+    frequencies = 16000/(41+np.argmax(peaks[voiced],axis=1))
+    hz = float(np.median(frequencies)) if voiced.sum() >= max(7,len(frames)*.38) else None
+    # A spectral peak at the same frequency provides independent support
+    # for a large change. Do not count an isolated harmonic as a new voice.
+    fundamental = None
+    if hz and 80 <= hz <= 365:
+        first = int(round(hz/25))
+        lo,hi = max(3,first-1),min(16,first+2)
+        peak = lo+int(np.argmax(power[lo:hi]))
+        if (abs(peak*25-hz) <= max(14,hz*.08) and power[peak] >= .4*power[3:17].sum()
+                and power[peak] > 4*power[max(1,round(first/2))]):
+            fundamental = peak*25
     return dict(low=band(75,425)-middle, high=band(4500,7100)-middle,
+                pitch=hz,fundamental=fundamental,
                 regular=float(np.median(strength)), strong=float(np.quantile(strength,.8)),
                 weak=float(np.mean(strength < .44)))
 
@@ -61,6 +80,25 @@ def defect(ref, take):
             and take['regular'] < .55 and ref['regular']-take['regular'] > .32
             and (ref['high']-take['high'] > 8 or lost_body > 10)):
         return 'irregular_spectral_loss'
+    # Base delivery only. Do not use apparent octaves as evidence on
+    # their own, since a harmonic can be mistaken for the fundamental.
+    if ref.get('pitch') and take.get('pitch') and take['regular'] >= .53:
+        gap = abs(12*math.log2(take['pitch']/ref['pitch']))
+        if (gap>9 and ref.get('fundamental') and take.get('fundamental')
+                and min(ref['regular'],take['regular']) >= .76
+                and abs(12*math.log2(take['fundamental']/ref['fundamental'])) > 8
+                and min(ref['pitch'],take['pitch']) < 180 < max(ref['pitch'],take['pitch'])):
+            return 'register_shift'
+        if (6 <= gap <= 9 and ref['regular'] >= .68 and ref['strong'] >= .83
+                and ref['pitch'] > 230 and take['pitch'] < 200):
+            return 'register_shift'
+        if ref['regular'] >= .72 and 4.75 <= gap <= 9 and (take['pitch'] > 275 or gap >= 6
+                                or (ref['pitch'] >= 190 and take['pitch'] < 160)):
+            return 'register_shift'
+    if (ref.get('pitch') and not take.get('pitch') and ref['regular'] > .80
+            and take['regular'] < .50 and ref['regular']-take['regular'] > .33
+            and (take['weak'] >= .35 or take['strong'] < .60)):
+        return 'lost_voicing'
     if ref['regular'] < .60 or ref['weak'] > .20:
         return None
     if (take['weak'] >= .57 and take['regular'] < .40 and take['strong'] < .60
