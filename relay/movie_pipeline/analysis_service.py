@@ -68,7 +68,6 @@ from . import analysis_child as _proto
 VERSION = 'kevflix-analysis-service-v2'
 HOLDER_NAME = 'kevflix movie analysis'
 CREATE_NO_WINDOW = 0x08000000
-BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 READY_TIMEOUT_S = 600.0          # a first start hashes model files once and loads three models
 QUEUE_TIMEOUT_S = 1800.0         # waiting behind other (possibly abandoned) requests before this one started
 STOP_WAIT_S = 15.0
@@ -357,7 +356,8 @@ class AnalysisService:
                                         'lease budget %s MiB minus %s MiB of residents is below the measured analysis '
                                         'peak %s MiB' % (budget, others, self.peak_mib))
             log = open(self.log_path, 'ab')
-            flags = {'creationflags': CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS} if os.name == 'nt' else {}
+            # BackgroundPriority owns temporary demotion so playback can resume at normal priority.
+            flags = {'creationflags': CREATE_NO_WINDOW | subprocess.NORMAL_PRIORITY_CLASS} if os.name == 'nt' else {}
             try:
                 popen = view.spawn([self.python, '-I', '-B', str(self.script)], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=log, cwd=str(self.script.parent),

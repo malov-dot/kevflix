@@ -69,3 +69,28 @@ now=104999; ctx.checkStall();
 assert.deepEqual(reloads,[]);
 now=105001; ctx.checkStall();
 assert.deepEqual(reloads,[2130.1]);
+
+// A non-ended decoder can also freeze inside a continuous buffered range.
+// Try a tiny seek first. Keep the actual playhead when rebuilding HLS.
+const seeks=[];
+Object.assign(s,{id:'movie',base:1100,position:1162.86,ready_through:1192.86,paused_intent:false});
+Object.assign(ctx,{loadedGeneration:s.generation,desiredPosition:s.base,switchedEngine:false,
+  change:(action,p)=>seeks.push([action,p.position]),progressMark:null});
+Object.assign(ctx.video,{currentTime:62.86,ended:false,paused:false,seeking:false,
+  buffered:{length:1,start:()=>40,end:()=>92}});
+ctx.proofDecoder.engine=()=> 'hls.js';
+now=110000;ctx.checkStall();
+now+=2000;ctx.checkStall();
+assert.ok(Math.abs(ctx.video.currentTime-63)<.001);
+assert.equal(reloads.length,1);
+s.position=1163;
+now+=2000;ctx.checkStall();
+now+=4000;ctx.checkStall();
+assert.equal(reloads.length,2);
+assert.equal(reloads[1],1163);
+assert.equal(ctx.loadedGeneration,0);
+assert.equal(ctx.restartYoutube(1163),true);
+assert.equal(ctx.restartYoutube(1163),false);
+assert.deepEqual(seeks,[['seek',1163]]);
+ctx.wantedPlay=false;
+assert.equal(ctx.restartYoutube(1300),false);

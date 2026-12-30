@@ -903,10 +903,19 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
     # A retry already exists. Prefer a materially closer pitch for the same
     # words only if readback, tempo demand and the timing gate do not regress.
     if pitch_distance and not best[0]['critical'] and not best[0]['overrun']:
+        def comparable_timing(entry):
+            if entry['factor']<=best[0]['factor']+.02:
+                return True
+            # A small line-end fit can cost more than .02 even when the
+            # unmodified take fits the window. Allow the preferred range
+            # only for clear speech with a comparable ending.
+            return (target is not None and entry['error']<=READBACK_ORDINARY_ERROR
+                    and entry['factor']<=PREFERRED_FIT_FACTOR
+                    and abs(entry['seconds']-target)<=abs(best[0]['seconds']-target)+LINE_FIT_TOLERANCE_SECONDS)
         peers=[item for item in usable if item[2]==best[2] and not item[0]['critical']
                and not item[0]['overrun'] and item[0]['error']<=best[0]['error']
                and item[0].get('tail_ok') is True and item[0]['fast']<=best[0]['fast']
-               and item[0]['factor']<=best[0]['factor']+.02]
+               and comparable_timing(item[0])]
         if len(peers)>1 and best[0].get('tail_ok') is True:
             for entry,take,_ in peers:
                 entry['pitch_delta_st']=pitch_distance(take[0])
@@ -2201,7 +2210,7 @@ def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow
             'seconds':checked['seconds'],'channel':channel,'line_reference':plan}
 
 
-def _periodic_pitch(samples, rate):
+def _periodic_pitch(samples, rate, *, track=None):
     """Estimate pitch from repeating low harmonics when the first tracker follows an overtone."""
     import numpy as np
     from scipy.signal import butter, resample_poly, sosfilt
@@ -2215,7 +2224,8 @@ def _periodic_pitch(samples, rate):
     frames = np.lib.stride_tricks.sliding_window_view(x, 400)[::120].copy()
     frames -= frames.mean(axis=1, keepdims=True)
     energy = (frames ** 2).sum(axis=1)
-    frames = frames[energy > max(1e-5, np.quantile(energy, .90) * .025)]
+    active = energy > max(1e-5, np.quantile(energy, .90) * .025)
+    frames = frames[active]
     if len(frames) < 12:
         return None
     # Normalize by the energy actually shared at each lag. The first strong
@@ -2233,6 +2243,8 @@ def _periodic_pitch(samples, rate):
     voiced = best[strength >= .67]
     if len(voiced) < max(10, len(frames) * .22):
         return None
+    if track is not None:
+        track.extend(zip(.025 + .015*np.flatnonzero(active)[strength >= .67], 8000/voiced))
     return round(float(np.median(8000 / voiced)), 1)
 
 
@@ -4303,10 +4315,34 @@ class ActorPipeline:
                     fitted=(fitted[0],dict(fitted[1],timing_overrun=float(fitted[1].get('seconds') or 0)>window,
                                            line_fit={'target_seconds':round(target,4),'window_seconds':round(window,4),
                                                      'line_seconds':round(line_span,4)}))
-                return deess_rendered_take(*fitted) if policy['deess_takes'] else fitted
+                if policy['deess_takes']:
+                    fitted=deess_rendered_take(*fitted)
+                if tone_target:
+                    from .tone_fit import stabilize
+                    fitted=stabilize(*fitted,target=tone_target,pitch=_periodic_pitch,
+                                     ffmpeg=self.config['ffmpeg'],runner=owner.run)
+                return fitted
             source_language=cue.get('language') or (report.get('language') or {}).get('language')
             ru=source_language in ('ru','rus')
             cfg=dict(policy['slot_fill'],dubbed=_units.non_english_source(source_language))
+            # Correct the private speech before the existing readback, never the
+            # final mix. Retry seeds get the same target and their own checks.
+            tone_target=None
+            source_pitch=[]
+            voice_info=cue.get('voice_source') or {}
+            if (speech is not None and (self._audio_stream or {}).get('kevflix_youtube_id')
+                    and _units.non_english_source(source_language) and line_span>=.8
+                    and receipt.get('engine')=='VoxCPM2/audio.cpp'
+                    and voice_info.get('delivery','base')=='base'
+                    and not any(cue.get(k) for k in ('overlapped','overlap_intervals','turn_overlap',
+                                  'overlap_relaxed','singing','nonverbal','unclear'))):
+                a=max(0,round((cue['start']-origin)*rate))
+                b=min(a+6*rate,round((cue['end']-origin)*rate))
+                measured=_periodic_pitch(speech[a:b],rate)
+                anchor=voice_info.get('reference_pitch')
+                if measured:
+                    tone_target=movie_voices.pitch_target(measured,anchor) if anchor else measured
+                    source_pitch.append(tone_target)
             first=fit(path,receipt)
             # Cadence admits only the primary take and retry 7.
             vox = _beta.actor_engine(self.config)=='vox'
@@ -4325,7 +4361,6 @@ class ActorPipeline:
                     budget-=1
                 asked_shorter=True
                 return concise_english(cue,window,budget)
-            source_pitch=[]
             def pitch_distance(audio):
                 if not source_pitch:
                     a=max(0,round((cue['start']-origin)*rate))

@@ -17,7 +17,7 @@ var SemProofDecoder=(function(){
     function detach(){if(hls){var old=hls;hls=null;old.destroy();}}
     function canFallback(){return !!Hls&&Hls.isSupported();}
     // preferOwn: use hls.js (MSE) even where the browser claims native HLS (a TV whose own HLS player refuses the stream).
-    function attach(url,preferOwn){
+    function attach(url,preferOwn,startAt){
       detach();failure=null;soft={stalled:0,nudge:0,hole:0,other:0};
       var native=!!video.canPlayType('application/vnd.apple.mpegurl');
       if(!isHls(url)||!canFallback()||(native&&preferOwn!==true)){
@@ -25,7 +25,7 @@ var SemProofDecoder=(function(){
         return !isHls(url)?'native-file':native?'native-hls':'native-unsupported';
       }
       if(video.getAttribute('src')){video.removeAttribute('src');video.load();}
-      var own=hls=new Hls({enableWorker:false,startPosition:0});
+      var own=hls=new Hls({enableWorker:false,startPosition:Math.max(0,Number(startAt)||0)});
       own.on(Hls.Events.ERROR,function(event,data){
         if(own===hls&&data&&!data.fatal){var d=String(data.details||'');if(d==='bufferStalledError')soft.stalled++;else if(d==='bufferNudgeOnStall')soft.nudge++;else if(d==='bufferSeekOverHole')soft.hole++;else soft.other++;}
         if(own!==hls||!data||!data.fatal)return;
@@ -729,7 +729,8 @@ var SemTvProbe=(function(){
     else if(value.resource_wait)playerMessage(value.resource_wait);
     if(changed){proofDecoder.detach();loadedGeneration=0;desiredPosition=value.position;video.pause();if(loadAbort)loadAbort.abort();loading=false;loadSerial++;switchedEngine=false;stallWatch=null;}
     var verdict=SemBufferGate.evaluate(bufferGate,value);
-    if(SemBufferGate.loadable(bufferGate,value)&&loadedGeneration!==value.generation&&!loading&&!value.error)void loadStream();
+    if(SemBufferGate.loadable(bufferGate,value)&&loadedGeneration!==value.generation&&!loading&&!value.error&&
+        !(value.youtube&&reportedError&&!changed))void loadStream();
     if(!value.ready){
       var waited=openedAt?Math.round((Date.now()-openedAt)/1000):0;
       bufferView(session.dub?'Preparing English dub':'Preparing video',
@@ -844,6 +845,7 @@ var SemTvProbe=(function(){
     }finally{if(opening&&switchOpening===item)switchOpening=null;if(mine&&youtubeOpening===mine)youtubeOpening=null;}
     if(number!==operation||(mine&&mine.cancelled)){await api('control',{id:value.id,action:'stop'}).catch(function(){});if(mine&&mine.cancelled)throw Error('Cancelled');return;}
     bufferGate=SemBufferGate.create();$('buffering').hidden=true;
+    youtubeRepair=null;
     uiItem=item;session=value;desiredPosition=value.position;wantedPlay=true;loadedGeneration=0;reportedError='';openedAt=Date.now();stallWatch=null;switchedEngine=false;engineConfirmed=false;progressMark=null;
     $('details').hidden=true;$('player').hidden=false;$('main').hidden=true;$('sidebar').hidden=true;message('');
     $('audio-track').replaceChildren.apply($('audio-track'),value.audio_tracks.map(function(track){
@@ -1053,6 +1055,40 @@ var SemTvProbe=(function(){
   var STALL_MS=15000,stallWatch=null,switchedEngine=false,engineConfirmed=false,progressMark=null,pictureReported=false;
   // watchStall/failurePlan live on the decoder INSTANCE (proofDecoder), not on the SemProofDecoder module: calling them on the module threw
   // "SemProofDecoder.watchStall is not a function" inside poll() before every heartbeat, so the PC stopped the playback as idle.
+  var youtubeRepair=null;
+  // Samsung can stop decoding at an HLS join even though both sides are
+  // already buffered. First wake the decoder locally, then refresh the
+  // stream from the current clock. Do not change the voice track or mix.
+  function repairYoutube(time,lead,now){
+    if(!session.youtube||session.live||!wantedPlay||session.paused_intent||video.ended||
+        video.seeking||!video.buffered||lead<1)return false;
+    var where=position(),ahead=0;
+    for(var i=0;i<video.buffered.length;i++){
+      if(video.buffered.start(i)<=time+.03&&video.buffered.end(i)>time)ahead=video.buffered.end(i)-time;
+    }
+    if(ahead<.5)return false;
+    var r=youtubeRepair;
+    if(!r||r.id!==session.id||Math.abs(r.where-where)>1){
+      youtubeRepair={id:session.id,where:where,time:time,at:now,step:0};return false;
+    }
+    if(Math.abs(time-r.time)>.015){r.at=now;}
+    r.time=time;
+    if(r.step===0&&now-r.at>=1800){
+      r.step=1;r.at=now;
+      // Less than one sixth of a second, wholly inside the buffered range.
+      try{video.currentTime=time+.14;}catch(ignore){}
+      return true;
+    }
+    if(r.step===1&&now-r.at>=3600){
+      r.step=2;r.at=now;
+      reportFailure('buffered-recovery',{error:'Fresh HLS at buffered playhead'});
+      stallWatch=null;engineConfirmed=false;progressMark=null;
+      desiredPosition=where;loadedGeneration=0;
+      void loadStream('own',false);
+      return true;
+    }
+    return false;
+  }
   function checkStall(){
     var edge=atYoutubeEdge();
     if(!session||loading||loadedGeneration!==session.generation||!wantedPlay||session.ready!==true||
@@ -1067,19 +1103,42 @@ var SemTvProbe=(function(){
       reportFailure('picture',{picture:{codec:plan.codec||'h264',w:video.videoWidth,h:video.videoHeight,adv:Math.round(time-progressMark),dec:shown?shown.totalVideoFrames:null,drop:shown?shown.droppedVideoFrames:null}});
     }
     var lead=(Number(session.ready_through)||0)-position();
+    if(repairYoutube(time,lead,Date.now()))return;
     stallWatch=proofDecoder.watchStall(stallWatch,{time:time,lead:lead},Date.now(),STALL_MS);
     if(!stallWatch.stalled)return;
     stallWatch=null;
     var spans=[];
     try{for(var i=0;i<video.buffered.length;i++)spans.push(video.buffered.start(i).toFixed(1)+'-'+video.buffered.end(i).toFixed(1));}catch(ignore){}
     reportFailure('stalled',{error:'no progress for '+STALL_MS/1000+' s, lead '+Math.round(lead)+' s, buffered '+(spans.join(',')||'none')+', time '+time.toFixed(1)});
-    if(switchedEngine)return;                  // both decoders stalled: reported above, nothing else to try (5.1 stays 5.1)
+    if(switchedEngine){
+      if(session.youtube&&!session.live)restartYoutube(position());
+      return;
+    }
     switchedEngine=true;
     var wasOwn=proofDecoder.engine()==='hls.js';
     playerMessage('The TV player did not start the stream. Trying the other decoder…');
-    if(edge){desiredPosition=position();engineConfirmed=false;} // Preserve the current clock at a temporary end.
+    if(session.youtube&&!session.live){
+      desiredPosition=position();engineConfirmed=false;progressMark=null;
+      // On Tizen the native decoder often refuses a growing EVENT playlist.
+      // Reopen a previously working hls.js stream before switching decoders.
+      if(wasOwn&&(!youtubeRepair||youtubeRepair.id!==session.id||youtubeRepair.step<2)){
+        youtubeRepair={id:session.id,where:desiredPosition,at:Date.now(),step:2};
+        loadedGeneration=0;void loadStream('own',false);return;
+      }
+    }
     loadedGeneration=0;
     void loadStream(wasOwn?'native':'own',true);
+  }
+  // One fresh server playlist if both TV decoder attempts failed. Keep
+  // the same dub job and start at the saved movie time, not playlist zero.
+  function restartYoutube(where){
+    if(!session||!session.youtube||session.live||!wantedPlay||session.paused_intent||
+        (youtubeRepair&&youtubeRepair.id===session.id&&youtubeRepair.step===3&&
+          Math.abs(youtubeRepair.where-where)<1))return false;
+    youtubeRepair={id:session.id,where:where,at:Date.now(),step:3};
+    desiredPosition=where;
+    void change('seek',{position:where});
+    return true;
   }
   async function loadStream(engine,second){
     if(!session)return;loading=true;
@@ -1089,7 +1148,7 @@ var SemTvProbe=(function(){
     try{
       video.pause();$('buffering').hidden=false;
       var ready=waitFor('loadedmetadata',number,second?30000:20000,signal);
-      proofDecoder.attach(session.url,own);await ready;
+      proofDecoder.attach(session.url,own,session.youtube&&!session.live?target:0);await ready;
       if(!session||id!==session.id||generation!==session.generation)return;
       loadedGeneration=generation;
       mediaStart=(session.dub||session.compatibility)&&video.seekable.length?video.seekable.start(0):0;
@@ -1109,7 +1168,9 @@ var SemTvProbe=(function(){
         reportFailure(own?'hls.js-failed':'native-failed',{error:error.message,hls:proofDecoder.lastError()});
         var plan=proofDecoder.failurePlan({ownEngine:own,secondAttempt:!!second,canFallback:proofDecoder.canFallback()});
         if(plan==='other-engine')retry=own?'native':'own';                           // one automatic retry with the other decoder
-        else{reportedError=error.message;playerMessage(error.message);showControls();}
+        else if(!restartYoutube(desiredPosition)){
+          reportedError=error.message;playerMessage(error.message);showControls();
+        }
       }
     }finally{if(serial===loadSerial)loading=false;}
     if(retry){playerMessage('The TV player could not start the stream. Trying the other decoder…');return loadStream(retry,true);}
@@ -1119,6 +1180,7 @@ var SemTvProbe=(function(){
     var id=session.id,number=operation;
     try{
       checkStall();
+      if(number!==operation||!session)return;
       var state=SemBufferGate.heartbeatState({ended:video.ended,partial:atYoutubeEdge(),loading:loading||loadedGeneration!==session.generation,wantedPlay:wantedPlay,paused:video.paused});
       var value=await api('heartbeat',{id:id,position:position(),state:state,generation:session.generation,intent:wantedPlay?'play':'pause'});
       if(number===operation&&session&&session.id===id)updateStatus(value);
@@ -1146,6 +1208,9 @@ var SemTvProbe=(function(){
   }
   async function playPause(){
     if(!session)return;
+    if(session.youtube&&!session.live&&reportedError&&!session.error&&!loading){
+      wantedPlay=true;youtubeRepair=null;restartYoutube(position());return;
+    }
     wantedPlay=!wantedPlay;
     if(wantedPlay&&!atYoutubeEdge()&&loadedGeneration===session.generation&&SemBufferGate.canResume(bufferGate,session,wantedPlay)){try{await playVideo();}catch(e){playerMessage(e.message);}}
     else video.pause();

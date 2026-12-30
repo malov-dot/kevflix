@@ -25,7 +25,8 @@ Protocol (JSON lines; stdin -> stdout; nothing else is printed to stdout):
   EOF on stdin -> exit 0.
 
 LeaseGuard replaces demucs_bed.Guard, whose Sem status.json rule can never admit Sem OFF:
-- Same bounds as that guard: MAX_WORKING_SET, MIN_AVAILABLE, BELOW_NORMAL priority, plus a per-request wall bound.
+- Same RAM bounds as that guard: MAX_WORKING_SET, MIN_AVAILABLE, plus a per-request wall bound.
+- Analysis and Demucs launch at normal priority. The pipeline lowers and restores them for background work.
 - Every 0.2 s it reads the movie GPU lease's cancel event: lease_client.cancel_is_set(name). The client is the app's
   pinned lease v2 client, relay.app_runtime.lease_client (W7).
 - In sem_mode 'absent' it also requires verified Sem process absence: lease_client.sem_processes(); an unverifiable
@@ -64,9 +65,8 @@ class LeaseGuard:
         self.done, self.ready = threading.Event(), threading.Event()
         self.lock = threading.Lock()
         self.telemetry = {'guard_checks': 0, 'peak_working_set': 0, 'min_ram_available': None,
-                          'priority': 'below_normal', 'interval_seconds': GUARD_INTERVAL_S,
+                          'priority': None, 'interval_seconds': GUARD_INTERVAL_S,
                           'lease_rule': 'movie lease cancel event not set', 'sem_mode': self.sem_mode, 'sem_scans': 0}
-        self.previous_priority = None
 
     def arm(self, abort_path, timeout):
         with self.lock:
@@ -126,10 +126,11 @@ class LeaseGuard:
 
     def __enter__(self):
         kernel = self.bed._kernel32()
-        handle = kernel.GetCurrentProcess()
-        self.previous_priority = kernel.GetPriorityClass(handle)
-        if not kernel.SetPriorityClass(handle, self.bed.BELOW_NORMAL):
-            raise OSError('SetPriorityClass failed')
+        # Observe admission priority only. BackgroundPriority may already have lowered this worker.
+        priority = kernel.GetPriorityClass(kernel.GetCurrentProcess())
+        if not priority:
+            raise OSError('GetPriorityClass failed')
+        self.telemetry['priority'] = {0x20: 'normal', self.bed.BELOW_NORMAL: 'below_normal'}.get(priority, priority)
         self.check()                     # admission before any model work
         threading.Thread(target=self._run, daemon=True, name='first-pass-lease-guard').start()
         if not self.ready.wait(5):
@@ -138,9 +139,6 @@ class LeaseGuard:
 
     def __exit__(self, *exc):
         self.done.set()
-        if self.previous_priority:
-            kernel = self.bed._kernel32()
-            kernel.SetPriorityClass(kernel.GetCurrentProcess(), self.previous_priority)
         return False
 
 

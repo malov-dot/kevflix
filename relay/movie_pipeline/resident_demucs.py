@@ -38,7 +38,6 @@ import time
 from pathlib import Path
 
 CREATE_NO_WINDOW = 0x08000000
-BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 READY_TIMEOUT_S = 180.0
 IDLE_UNLOAD_S = 150.0
 STOP_WAIT_S = 10.0
@@ -169,7 +168,7 @@ class ResidentDemucs:
             except OSError as error:            # path/permission: retrying unchanged cannot repair it
                 raise self._fatal('demucs_log_unavailable', 'resident Demucs log %s: %s'
                                   % (self.log_path, error)) from error
-            flags = {'creationflags': CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS} if os.name == 'nt' else {}
+            flags = {'creationflags': CREATE_NO_WINDOW | subprocess.NORMAL_PRIORITY_CLASS} if os.name == 'nt' else {}
             try:
                 child = view.spawn([self.python, '-I', '-B', self.script], stdin=subprocess.PIPE,
                                    stdout=subprocess.PIPE, stderr=self._log, cwd=str(Path(self.script).parent),

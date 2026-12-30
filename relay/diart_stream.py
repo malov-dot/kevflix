@@ -71,7 +71,6 @@ DEFAULT_WSL = {
 SERVER = Path(__file__).resolve().parents[1] / 'scripts' / 'diart_stream_server.py'
 MAX_HEADER = 1 << 20
 MAX_PAYLOAD = 256 << 20
-_BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 _CREATE_NO_WINDOW = 0x08000000
 
 
@@ -286,7 +285,7 @@ class _Mirror:
 
 # --------------------------------------------------------------------------------------------------------- manager
 class DiartStream:
-    """Owns ONE lazily spawned sidecar process (below-normal priority) and the per-source streams it serves."""
+    """Owns ONE lazily spawned sidecar process and the per-source streams it serves."""
 
     def __init__(self, config=None, *, command=None, call_timeout=None, start_wait=None, max_restarts=MAX_RESTARTS):
         beta = (_beta(config) or {}) if config is not None else {}
@@ -314,7 +313,7 @@ class DiartStream:
 
     def _spawn(self):
         command = self._command if self._command is not None else build_command(self._config)
-        flags = (_BELOW_NORMAL_PRIORITY_CLASS | _CREATE_NO_WINDOW) if os.name == 'nt' else 0
+        flags = (subprocess.NORMAL_PRIORITY_CLASS | _CREATE_NO_WINDOW) if os.name == 'nt' else 0
         try:
             proc = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                     creationflags=flags)
