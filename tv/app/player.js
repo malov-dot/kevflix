@@ -1131,8 +1131,8 @@ var SemTvProbe=(function(){
   }
   // One fresh server playlist if both TV decoder attempts failed. Keep
   // the same dub job and start at the saved movie time, not playlist zero.
-  function restartYoutube(where){
-    if(!session||!session.youtube||session.live||!wantedPlay||session.paused_intent||
+  function restartYoutube(where,manual){
+    if(!session||!session.youtube||session.live||!wantedPlay||(!manual&&session.paused_intent)||
         (youtubeRepair&&youtubeRepair.id===session.id&&youtubeRepair.step===3&&
           Math.abs(youtubeRepair.where-where)<1))return false;
     youtubeRepair={id:session.id,where:where,at:Date.now(),step:3};
@@ -1209,7 +1209,14 @@ var SemTvProbe=(function(){
   async function playPause(){
     if(!session)return;
     if(session.youtube&&!session.live&&reportedError&&!session.error&&!loading){
-      wantedPlay=true;youtubeRepair=null;restartYoutube(position());return;
+      var retryId=session.id,retryOp=operation,retryAt=position();
+      wantedPlay=true;youtubeRepair=null;
+      if(session.paused_intent){
+        try{await api('control',{id:retryId,action:'play'});}
+        catch(e){if(session&&session.id===retryId&&operation===retryOp)playerMessage(e.message);return;}
+        if(!session||session.id!==retryId||operation!==retryOp||!wantedPlay)return;
+      }
+      restartYoutube(retryAt,true);return;
     }
     wantedPlay=!wantedPlay;
     if(wantedPlay&&!atYoutubeEdge()&&loadedGeneration===session.generation&&SemBufferGate.canResume(bufferGate,session,wantedPlay)){try{await playVideo();}catch(e){playerMessage(e.message);}}

@@ -94,3 +94,14 @@ assert.equal(ctx.restartYoutube(1163),false);
 assert.deepEqual(seeks,[['seek',1163]]);
 ctx.wantedPlay=false;
 assert.equal(ctx.restartYoutube(1300),false);
+s.paused_intent=true;
+ctx.wantedPlay=true;
+assert.equal(ctx.restartYoutube(1300),false);
+vm.runInContext(src.slice(src.indexOf('async function playPause()'),src.indexOf('function tell(path,body)')),ctx);
+const intents=[];
+Object.assign(ctx,{operation:4,reportedError:'decode',loading:false,api:async(_,body)=>intents.push(body.action)});
+(async()=>{
+  await ctx.playPause();
+  assert.deepEqual(intents,['play']);
+  assert.deepEqual(seeks[1],['seek',1163]);
+})().catch(e=>{console.error(e);process.exitCode=1;});
