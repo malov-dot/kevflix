@@ -14,11 +14,11 @@
     <button id="nav-search" class="nav" data-page="search"><span class="symbol">⌕</span>Search</button>
     <button id="nav-settings" class="nav" data-page="settings"><span class="symbol">⚙</span>Settings</button>
   </nav>
-  <div class="sidebar-bottom"><span class="local-dot"></span> Local network<br><small id="version">0.4.110</small></div>
+  <div class="sidebar-bottom"><span class="local-dot"></span> Local network<br><small id="version">0.4.111</small></div>
 </aside>
 <main id="main">
   <header id="header"><div><small id="eyebrow">YOUR COLLECTION</small><h1 id="heading">Home</h1></div><span id="worker-mode"></span>
-    <div id="youtube-section" hidden><button id="youtube-tile" aria-label="YouTube"><span aria-hidden="true">▶</span>YouTube</button></div>
+    <div id="youtube-section" hidden><button id="youtube-history-button">Watch history</button><button id="youtube-tile" aria-label="YouTube"><span aria-hidden="true">▶</span>YouTube</button></div>
   </header>
   <section id="library-panel">
     <section id="youtube-recent" hidden aria-label="Continue watching on YouTube">
@@ -39,6 +39,14 @@
     <p class="muted" id="worker-address"></p><button id="forget">Forget this TV’s pairing</button>
   </section>
 </main>
+<section id="youtube-history" hidden role="dialog" aria-modal="true" aria-labelledby="history-heading">
+  <div class="history-top">
+    <div><small>YOUTUBE ON KEVFLIX</small><h1 id="history-heading">Watch history</h1></div>
+    <button id="history-remove" hidden>Edit history</button><button id="history-close">Back</button>
+  </div>
+  <p id="history-status" role="status"></p>
+  <div id="history-grid"></div>
+</section>
 <section id="pair-panel" class="modal pairing" hidden aria-label="Pair this TV">
   <div class="pair-card"><div class="brand">Kev<span>FLIX</span></div><h1>Connect your TV</h1><p>Use the arrow buttons and OK to enter the six-digit code from your PC.</p>
     <form id="pair-form" novalidate><input id="pair-code" aria-label="Pairing code" maxlength="6" readonly tabindex="-1">

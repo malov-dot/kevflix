@@ -11,6 +11,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var active = false, state = 'idle', ticket = '', serial = 0, returnFocus = null, firstFrameTimer = 0, statusTimer = 0;
   var held = {}, repeats = {}, downNow = {}, backHeld = false, backTimer = 0, swallowBack = false, lastBackAt = 0, hintTimer = 0;
+  var historyEnabled = false;
   var queue = [], sending = false, failures = 0, enabled = false, pageName = 'home';
   // Hand-off (stage 3): when the picked video's id reaches us (key reply or the 1 s status poll) the picture stream stops and KevFLIX's own
   // player (player.js, window.KevFlixPlayer.openYoutube) downloads and plays it; its exit (Back / end of video / any error) calls resume().
@@ -468,6 +469,7 @@
     setState('connecting', 'Starting YouTube on your PC…');
     call('youtube/open', {}, 15000).then(function (result) {
       if (mine !== serial || !active) return;
+      historyEnabled = result.history_enabled !== false;
       ticket = result.screen_ticket || '';
       pullOk = result.frame_pull === true && typeof fetch === 'function' && typeof URL === 'function' && typeof URL.createObjectURL === 'function';
       // A restarted host numbers selections from zero. Ignore picks predating this open.
@@ -507,7 +509,7 @@
     clearTimeout(firstFrameTimer);
     if (state !== 'live') {
       startStats();
-      setState('live', notice || 'Press Back twice, or hold Back, to return to KevFLIX');   // how to leave: a single Back belongs to YouTube
+      setState('live', notice || (historyEnabled ? 'Play/Pause for watch history  ·  Hold Back for KevFLIX' : 'Hold Back for KevFLIX'));   // how to leave: a single Back belongs to YouTube
       notice = '';
       clearTimeout(hintTimer);
       hintTimer = setTimeout(function () { if (active && state === 'live') setState('live', ''); }, HINT_MS);
@@ -619,9 +621,10 @@
     if (!active || state !== 'live' || handoff || !play || !play.video_id || !(play.seq > seenSeq)) return;
     seenSeq = play.seq;
     if (play.age > PLAY_MAX_AGE_S) return;                         // an old selection (for example after a reload) is not a request
+    if (window.KevFlixHistory && window.KevFlixHistory.visible()) return;
     startHandoff(play.video_id);
   }
-  function startHandoff(videoId) {
+  function startHandoff(videoId, resumeAt) {
     var player = window.KevFlixPlayer;
     handoff = true;
     releaseAll(false); queue = [];
@@ -632,7 +635,7 @@
     $('youtube-view').hidden = true;
     if (!player || typeof player.openYoutube !== 'function') { resume('The KevFLIX player is not ready.'); return; }
     var opened;
-    try { opened = player.openYoutube(videoId); } catch (error) { opened = Promise.reject(error); }
+    try { opened = player.openYoutube(videoId, resumeAt); } catch (error) { opened = Promise.reject(error); }
     Promise.resolve(opened).catch(function (error) {
       resume(error && error.message === 'Cancelled' ? '' : ((error && error.message) || 'This YouTube video could not be played.'));   // never trap the viewer: back to the YouTube view with the reason
     });
@@ -686,13 +689,24 @@
   // ---- keys ---------------------------------------------------------------------------------------------------------
   function onKeyDown(event) {
     var code = event.keyCode || event.which;
+    var history = window.KevFlixHistory;
+    if (history && history.visible()) {
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (!event.repeat || ARROWS[code]) history.key(code);
+      return;
+    }
     if (!active) {
       if (!event.repeat) downNow[code] = true;
       if (swallowBack && BACK[code]) { event.preventDefault(); event.stopImmediatePropagation(); }
       return;
     }
     event.preventDefault(); event.stopImmediatePropagation();
-    if (event.repeat || held[code]) return;                        // our own repeat timers drive held arrows
+    if (event.repeat || held[code]) return;
+    if (history && historyEnabled && state === 'live' && (code === 10252 || code === 19)) {
+      releaseAll(true);
+      history.open(startHandoff);
+      return;
+    }                        // our own repeat timers drive held arrows
     if (BACK[code]) {
       if (backHeld) return;
       if (state !== 'live') { backHeld = true; exit(); return; }   // nothing to forward to: any Back leaves at once
@@ -747,11 +761,12 @@
   // ---- home tile ----------------------------------------------------------------------------------------------------
   function applyTile() {
     $('youtube-section').hidden = !(enabled && pageName === 'home');
+    if ($('youtube-history-button')) $('youtube-history-button').hidden = !historyEnabled;
     if ($('nav-youtube')) $('nav-youtube').hidden = !enabled;     // the side menu entry, beside the libraries
   }
   function refresh() {
     if (!token()) { enabled = false; applyTile(); return Promise.resolve(); }
-    return call('youtube/status', undefined, 8000).then(function (value) { enabled = !!value.enabled; applyTile(); },
+    return call('youtube/status', undefined, 8000).then(function (value) { enabled = !!value.enabled; historyEnabled = value.history_enabled !== false; applyTile(); },
       function () { enabled = false; applyTile(); });
   }
   function setPage(next) { pageName = next; applyTile(); if (next === 'home') refresh(); }

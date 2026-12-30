@@ -11,7 +11,7 @@ const { chromium } = require('playwright-core');
   try {
     const p = await browser.newPage({viewport:{width:1920,height:1080}});
     const errors = [], changes = [];
-    let status, live = false, resumeAt=0;
+    let status, live = false, resumeAt=0, removed=0, thumbCalls=0;
     p.on('pageerror', e => errors.push(e.message));
     await p.addInitScript(() => {
       localStorage.setItem('sem-tv-token', 'test');
@@ -27,6 +27,16 @@ const { chromium } = require('playwright-core');
       if (key === 'settings') return send({plex_configured:false});
       if (key === 'youtube/status') return send({enabled:true});
       if (key === 'youtube/recent') return send([{video_id:'abcDEF12345',position:74.9,duration:130,title:'Тест'}]);
+      if (key === 'youtube/history') return send(Array.from({length:11},(_,i)=>({
+        video_id:'abcDEF1234'+String.fromCharCode(65+i),position:i?0:74.9,
+        duration:130,title:'История '+i,ended:!!i
+      })));
+      if (key === 'youtube/forget') { removed++;return send({removed:true}); }
+      if (key === 'youtube/thumbnail') {
+        if(++thumbCalls===1)return r.fulfill({status:503});
+        assert.equal(r.request().headers().authorization, 'Bearer test');
+        return r.fulfill({status:404});
+      }
       if (key === 'youtube/info') return send({captions:[]});
       if (key === 'open') {
         status = {id:live?'live1':'vod1', live, generation:1, title:'Test', duration:130,
@@ -65,7 +75,34 @@ const { chromium } = require('playwright-core');
     assert.match(await recent.textContent(),/Тест.*1:14/);
     await p.locator('#youtube-tile').waitFor({state:'visible',timeout:3000});
     await p.evaluate(()=>document.getElementById('youtube-tile').focus());
-    await key(40);
+    await key(37); await key(13);
+    const history=p.locator('#history-grid button');
+    await history.first().waitFor({state:'visible',timeout:3000});
+    assert.equal(await history.count(),11);
+    assert.match(await history.first().textContent(),/История 0.*1:14/);
+    assert.match(await history.nth(1).textContent(),/Watch again/);
+    await key(38);await key(37);await key(13);await key(13);
+    assert.equal(removed,0);
+    assert.match(await p.locator('#history-status').textContent(), /Press OK again/);
+    await key(10009);
+    assert.equal(await p.locator('#youtube-history').isVisible(),true);
+    await p.evaluate(()=>{
+      window.savedOpen=window.KevFlixPlayer.openYoutube;
+      window.KevFlixPlayer.openYoutube=async (id,position)=>{window.selected=[id,position];};
+    });
+    await key(39);await key(13);
+    assert.deepEqual(await p.evaluate(()=>window.selected),['abcDEF1234B',0]);
+    await key(13);await history.first().waitFor({state:'visible',timeout:3000});
+    await key(13);
+    assert.deepEqual(await p.evaluate(()=>window.selected),['abcDEF1234A',74.9]);
+    await p.evaluate(()=>{window.KevFlixPlayer.openYoutube=window.savedOpen;});
+    await key(13);await history.first().waitFor({state:'visible',timeout:3000});
+    await key(39); await key(40); await key(40);
+    assert.equal(await history.nth(9).evaluate(b=>document.activeElement===b),true);
+    await key(10009);
+    assert.equal(await p.locator('#youtube-history').isVisible(),false);
+    assert.equal(await p.evaluate(()=>document.activeElement.id),'youtube-history-button');
+    await key(39); await key(40);
     assert.equal(await p.evaluate(()=>document.activeElement.parentElement.id),'youtube-recent-row');
     await key(13);
     await p.waitForFunction(()=>!!window.KevFlixPlayerUI.session(),null,{polling:30,timeout:3000});

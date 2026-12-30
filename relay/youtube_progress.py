@@ -1,4 +1,4 @@
-"""Per-profile YouTube resume positions in seconds, newest change first."""
+"""Per-profile YouTube watch history and resume positions, newest change first."""
 import json
 import math
 import threading
@@ -10,6 +10,8 @@ from .youtube_source import VIDEO_ID
 
 _FILE = "youtube-progress.json"
 _LOCK = threading.Lock()
+_RECENT = 40
+_HISTORY = 100
 
 
 def _valid_id(value):
@@ -45,16 +47,50 @@ def _read(path):
         if not _valid_id(key) or key in seen:
             continue
         position, duration = _seconds(row.get("position")), _seconds(row.get("duration"))
-        if 0 < position < duration:
+        ended = row.get("ended") is True
+        if (ended and duration) or 0 < position < duration:
             result.append(dict(video_id=key, title=_title(row.get("title")) or key,
-                               position=position, duration=duration))
+                               position=0. if ended else position, duration=duration, ended=ended))
             seen.add(key)
     return result
 
 
-def list_recent(directory):
+def _rows(directory):
     with _LOCK:
         return _read(Path(directory) / _FILE)
+
+
+def list_recent(directory, *, limit=_RECENT):
+    # Preserve the original four-field response for older players.
+    return [{key: value for key, value in row.items() if key != "ended"}
+            for row in _rows(directory) if not row["ended"]][:limit]
+
+
+def remove(directory, video_id):
+    if not _valid_id(video_id):
+        raise ValueError("Invalid video ID")
+    path = Path(directory) / _FILE
+    with _LOCK:
+        rows = _read(path)
+        updated = [r for r in rows if r["video_id"] != video_id]
+        if len(rows) == len(updated):
+            return False
+        atomic_json(path, updated)
+        return True
+
+
+def list_history(directory):
+    return _rows(directory)[:_HISTORY]
+
+
+def _retained(rows):
+    # One atomic file for both views. Completions must not evict old resume points.
+    resumable = 0
+    for index, row in enumerate(rows):
+        if not row["ended"]:
+            resumable += 1
+        if index < _HISTORY or (not row["ended"] and resumable <= _RECENT):
+            yield row
 
 
 def save(directory, video_id, title, position, duration, *, ended=False):
@@ -67,12 +103,15 @@ def save(directory, video_id, title, position, duration, *, ended=False):
     path = Path(directory) / _FILE
     with _LOCK:
         rows = _read(path)
+        previous = next((row for row in rows if row["video_id"] == video_id), {})
+        duration = duration or previous.get("duration")
+        if not duration:
+            return False
+        ended = ended or position >= duration
         updated = [row for row in rows if row["video_id"] != video_id]
-        if not ended and position < duration:
-            previous = next((row["title"] for row in rows if row["video_id"] == video_id), video_id)
-            updated.insert(0, dict(video_id=video_id, title=_title(title) or previous,
-                                   position=position, duration=duration))
+        updated.insert(0, dict(video_id=video_id, title=_title(title) or previous.get("title") or video_id,
+                               position=0. if ended else position, duration=duration, ended=ended))
         if updated == rows:
             return False
-        atomic_json(path, updated[:40])
+        atomic_json(path, list(_retained(updated)))
         return True

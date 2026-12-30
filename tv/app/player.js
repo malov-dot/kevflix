@@ -521,6 +521,141 @@ var SemTvProbe=(function(){
       $('alphabet').hidden=!letters.length;
     }catch(e){if(number===browseSerial)message('The letter index is unavailable. Title sorting and search are still available.');}
   }
+  // Local history follows the paired KevFLIX profile. No signed-in YouTube account required.
+  var historyPanel=$('youtube-history'),historyGrid=$('history-grid'),historyBack=$('history-close');
+  var historySerial=0,historyFocus=null,historyPick=null,historyIndex=0;
+  var historyEdit=$('history-remove'),editing=false,removing=false,confirmEntry=null;
+  var previews=[],inFlight=0;
+  function pumpPreviews(){
+    while(inFlight<3&&previews.length){
+      var next=previews.shift();
+      if(document.contains(next.image))void loadPreview(next);
+    }
+  }
+  async function loadPreview(item){
+    inFlight++;
+    var abort=new AbortController(),timer=setTimeout(function(){abort.abort();},9000);
+    try{
+      var response;
+      for(var attempt=0;attempt<4;attempt++){
+        if(!document.contains(item.image))return;
+        response=await fetch('/tv-api/youtube/thumbnail?video='+encodeURIComponent(item.id),
+          {headers:{Authorization:'Bearer '+token},signal:abort.signal});
+        if(response.status!==503)break;
+        await new Promise(function(resolve){setTimeout(resolve,300*(attempt+1));});
+      }
+      if(!response.ok)return;
+      var picture=await response.blob(),image=item.image;
+      if(!document.contains(image)||picture.type!=='image/jpeg')return;
+      var src=URL.createObjectURL(picture);
+      image.onload=image.onerror=function(){URL.revokeObjectURL(src);};
+      image.src=src;
+    }catch(ignore){}finally{clearTimeout(timer);inFlight--;pumpPreviews();}
+  }
+  function preview(button,entry){
+    var image=document.createElement('img');
+    image.alt='';image.decoding='async';button.insertBefore(image,button.firstChild);
+    previews.push({id:entry.video_id,image:image});
+  }
+  function exitHistory(){
+    historySerial++;historyPanel.hidden=true;historyGrid.textContent='';historyPick=null;
+    if(historyFocus&&document.contains(historyFocus))historyFocus.focus();
+  }
+  function historyLoadNearby(){
+    // Retain decoded artwork for the visible rows and one row on each side.
+    var cards=historyGrid.children,row=Math.floor(historyIndex/4)*4;
+    for(var i=0;i<cards.length;i++){
+      var image=cards[i].querySelector('img');
+      if(i<row-8||i>=row+12){if(image)image.remove();continue;}
+      if(!image)preview(cards[i],cards[i].entry);
+    }
+    pumpPreviews();
+  }
+  function editHistory(on){
+    editing=on;confirmEntry=null;
+    historyEdit.textContent=on?'Done':'Edit history';
+    $('history-status').textContent=on?'Select a video to remove it and its saved position.':'';
+  }
+  async function forgetEntry(entry){
+    if(removing)return;
+    if(confirmEntry!==entry){
+      confirmEntry=entry;
+      $('history-status').textContent='Press OK again to remove “'+entry.title+'” and its saved position.';
+      return;
+    }
+    var serial=historySerial;removing=true;
+    try{
+      await api('youtube/forget',{video:entry.video_id});
+      void refreshYoutubeRecent();
+      if(serial!==historySerial)return;
+      var pick=historyPick;
+      exitHistory();void openHistory(pick);
+    }catch(e){
+      if(serial===historySerial)$('history-status').textContent='Could not remove this video. Try again.';
+    }finally{removing=false;}
+  }
+  function showHistoryEntry(entry){
+    if(editing){void forgetEntry(entry);return;}
+    var pick=historyPick;
+    exitHistory();
+    var at=entry.ended?0:entry.position;
+    if(pick){pick(entry.video_id,at);return;}
+    window.KevFlixPlayer.openYoutube(entry.video_id,at).catch(function(e){
+      if(e.message!=='Cancelled')message(e.message||'Unable to open YouTube.');
+      if(!session){resumePosters();$('youtube-history-button').focus();}
+    });
+  }
+  async function openHistory(pick){
+    if(session||youtubeOpening||!historyPanel.hidden)return;
+    var serial=++historySerial,status=$('history-status');
+    historyFocus=document.activeElement;historyPick=pick;historyIndex=0;
+    editHistory(false);historyEdit.hidden=true;historyPanel.hidden=false;historyBack.focus();status.textContent='Loading history…';
+    try{
+      var entries=await api('youtube/history');
+      if(serial!==historySerial)return;
+      if(!Array.isArray(entries))throw Error('History unavailable');
+      status.textContent=entries.length?'':'Videos you watch in KevFLIX will appear here.';
+      historyEdit.hidden=!entries.length;
+      entries.forEach(function(entry,index){
+        var card=document.createElement('button'),title=document.createElement('strong'),
+          time=document.createElement('span'),bar=document.createElement('i');
+        title.textContent=entry.title;
+        time.textContent=entry.ended?'Watch again  ·  '+clock(entry.duration):
+          'Resume at '+clock(entry.position)+'  /  '+clock(entry.duration);
+        bar.style.width=(entry.ended?100:Math.min(100,100*entry.position/entry.duration))+'%';
+        card.appendChild(title);card.appendChild(time);card.appendChild(bar);
+        card.entry=entry;
+        card.onfocus=function(){if(editing)editHistory(true);historyIndex=index;historyLoadNearby();card.scrollIntoView({block:'nearest'});};
+        card.onclick=function(){showHistoryEntry(entry);};
+        historyGrid.appendChild(card);
+      });
+      historyGrid.scrollTop=0;
+      if(entries.length)historyGrid.firstChild.focus();
+    }catch(e){if(serial===historySerial)status.textContent='History unavailable. Go back and try again.';}
+  }
+  function historyKey(key){
+    var active=document.activeElement,cards=historyGrid.children;
+    if([10009,8,27,10252,19].indexOf(key)>=0){if(editing){editHistory(false);return;}exitHistory();return;}
+    if(key===13){if(historyPanel.contains(active))active.click();return;}
+    if(!cards.length)return;
+    if(active===historyBack||active===historyEdit){
+      if(key===40)cards[historyIndex].focus();
+      if(key===37)historyEdit.focus();
+      if(key===39)historyBack.focus();
+      return;
+    }
+    var n=historyIndex;
+    if(key===38&&n<4){historyBack.focus();return;}
+    if(key===38)n-=4;
+    if(key===40&&Math.floor(n/4)*4+4<cards.length)n=Math.min(cards.length-1,n+4);
+    if(key===37&&n%4)n--;
+    if(key===39&&n%4<3&&n+1<cards.length)n++;
+    cards[n].focus();
+  }
+  window.KevFlixHistory={open:openHistory,visible:function(){return !historyPanel.hidden;},key:historyKey};
+  historyBack.onclick=exitHistory;
+  historyEdit.onclick=function(){editHistory(!editing);if(editing)historyGrid.children[historyIndex].focus();};
+  $('youtube-history-button').onclick=function(){void openHistory(null);};
   var recentSerial=0;
   async function refreshYoutubeRecent(){
     var box=$('youtube-recent'),row=$('youtube-recent-row'),number=++recentSerial;
@@ -534,7 +669,7 @@ var SemTvProbe=(function(){
         title.textContent=entry.title;
         time.textContent='▶  Resume at '+clock(entry.position)+'  /  '+clock(entry.duration);
         bar.style.width=Math.min(100,100*entry.position/entry.duration)+'%';
-        b.appendChild(title);b.appendChild(time);b.appendChild(bar);
+        b.appendChild(title);b.appendChild(time);b.appendChild(bar);preview(b,entry);
         b.onclick=function(){
           if(session||youtubeOpening||b.disabled)return;
           b.disabled=true;
@@ -547,7 +682,7 @@ var SemTvProbe=(function(){
       });
       row.textContent='';
       buttons.forEach(function(b){row.appendChild(b);});
-      box.hidden=!buttons.length;
+      box.hidden=!buttons.length;pumpPreviews();
       if(focused&&buttons.length)buttons[0].focus();
     }catch(ignore){}
   }
@@ -1317,7 +1452,7 @@ var SemTvProbe=(function(){
     var scope=!$('choice-panel').hidden?$('choice-panel'):!$('info-panel').hidden?$('info-panel'):!$('movie-options').hidden?$('movie-options'):!$('pair-panel').hidden?$('pair-panel'):session?($('playback-panel').hidden?$('player-controls'):$('playback-panel')):!$('details').hidden?$('details'):document;
     var active=document.activeElement;
     if(scope===document&&page==='home'&&!$('youtube-recent').hidden){
-      if(active===$('youtube-tile')&&direction===40){$('youtube-recent-row').firstElementChild.focus();return;}
+      if($('youtube-section').contains(active)&&direction===40){$('youtube-recent-row').firstElementChild.focus();return;}
       if($('youtube-recent-row').contains(active)&&direction===38){$('youtube-tile').focus();return;}
     }
     // D-pad moves inside the grid should cost the same at title 10 and title 1,000.

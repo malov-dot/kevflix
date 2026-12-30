@@ -6,7 +6,8 @@ const elements = {}, get = id => elements[id] ||= {
 };
 let poll, retry, socket, blank = true, opens = 0, keys = 0;
 const ack = [];
-const window = {location:{protocol:'http:', host:'example.test'}, addEventListener() {}};
+const listeners={};
+const window = {location:{protocol:'http:', host:'example.test'}, addEventListener(name,fn) {listeners[name]=fn;}};
 const document = {
   getElementById: get, createElement: () => ({getContext: () => ({
     drawImage() {}, getImageData: () => ({data: [blank ? 0 : 200, 0, 0, 255]})
@@ -42,6 +43,12 @@ async function frame(n) {
   await frame(2);
   assert.equal(menu.state(), 'live');
   assert.deepEqual(ack,[1,2]);
+  let shown=false,route=null,selected=null;
+  const key=keyCode=>listeners.keydown({keyCode,preventDefault(){},stopImmediatePropagation(){}});
+  window.KevFlixHistory={visible:()=>shown,open(fn){shown=true;route=fn;},key(code){selected=code;shown=false;}};
+  key(10252);assert.ok(shown&&typeof route==='function');
+  key(10009);assert.equal(selected,10009);assert.equal(menu.state(),'live');
+  assert.equal(keys,0);
   watch(); await next();
   assert.equal(menu.state(), 'connecting');
   retry(); await next();

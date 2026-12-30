@@ -342,6 +342,21 @@ class Cdp:
 
 
 PICTURE_LEVELS = ((1.0, 0), (0.75, -8), (0.667, -15), (0.5, -20))      # (size factor, JPEG quality change): level 0 is the configured picture (1080p by default)
+MENU_SETTLE_SECONDS = 0.4
+
+
+def _menu_preview(jpeg, width, height, quality):
+    """Only called on a slow viewer's pull thread, never on Chrome's event loop."""
+    try:
+        from io import BytesIO
+        from PIL import Image
+        with Image.open(BytesIO(jpeg)) as source:
+            source.thumbnail((width, height), Image.Resampling.BILINEAR)
+            result = BytesIO()
+            source.save(result, "JPEG", quality=quality)
+            return result.getvalue()
+    except (ImportError, OSError, ValueError):
+        return jpeg  # Keep drawing the original on installations without Pillow.
 
 
 class PictureGovernor:
@@ -398,6 +413,7 @@ class YouTubeHost:
         self._play = None                                        # {video_id, seq, at}: the newest video picked on the page
         self._play_seq, self._handoff, self._handoff_since = 0, False, 0.0
         self._governor = PictureGovernor()
+        self._menu_timer, self._preview_counter = None, None
         self._pull = {"since": None, "n": 0, "bytes": 0, "ms": 0.0, "ms_n": 0}
         # F20: viewers on the video transport; the capture settings the running screencast was started with; a restart in progress
         self._video_clients, self._cast, self._recasting = 0, None, False
@@ -534,7 +550,7 @@ class YouTubeHost:
         # A menu highlight can be the ONLY compositor update. Sampling every third
         # change can leave the TV on the old selection until another key press.
         # Limit the send rate after capture, where the last change is always kept.
-        return (*self.picture(), 1)
+        return (*self.picture(capture=True), 1)
 
     def latest(self):
         with self._cond:
@@ -562,12 +578,15 @@ class YouTubeHost:
         self.touch()
         if self.state != "running":
             return None
-        if tv_ms is not None:
+        auto = self.settings.get("screen_transport") == "auto"
+        # Once downshifted, measure the preview itself. A slower full-size
+        # still should not progressively degrade the next navigation burst.
+        if tv_ms is not None and (not auto or not self._governor.level or after == self._preview_counter):
             try:
                 level = self._governor.observe(tv_ms, self._clock())
             except (TypeError, ValueError):
                 level = None
-            if level is not None and self._loop:
+            if level is not None and self._loop and not auto:
                 logging.info("YouTube host: picture level %d (TV needed %.0f ms per picture)", level, float(tv_ms))
                 asyncio.run_coroutine_threadsafe(self._restart_screencast(), self._loop)
         if (not self._casting or self._cast != self.capture()) and self._loop:      # stopped, or still set up for a video viewer
@@ -575,7 +594,15 @@ class YouTubeHost:
         with self._cond:
             if after > self._counter:
                 after = 0                                         # the host restarted since the TV last saw a picture
-        return self.next_frame(after, wait)
+        found = self.next_frame(after, wait)
+        if not found or not auto:
+            return found
+        with self._cond:
+            if not self._menu_timer or not self._governor.level or self._video_clients:
+                return found
+            self._preview_counter = found[0]
+            target = self.picture()
+        return found[0], _menu_preview(found[1], *target)
 
     def note_pull(self, nbytes, tv_ms=None):
         """Counts the pictures the pull transport serves; one summary line in the log every 10 s while they flow (the request itself is not logged:
@@ -597,14 +624,20 @@ class YouTubeHost:
         logging.info("YouTube pictures: %d in %.0f s (%.1f per second), %.0f KB each, the TV needed %s per picture, level %d (%dx%d q%d)",
                      n, seconds, n / seconds, size / n / 1024, ("%.0f ms" % (ms / ms_n)) if ms_n else "(no report)", self._governor.level, *self.picture())
 
-    def picture(self):
-        """(width, height, quality) of the pictures currently sent, after the governor's level."""
-        size, quality = PICTURE_LEVELS[min(self._governor.level, len(PICTURE_LEVELS) - 1)]
+    def picture(self, capture=False):
+        """Auto keeps a sharp source throughout. Only a slow TV in motion needs a preview."""
         s = self.settings
         width, height = int(s.get("stream_width") or s["width"]), int(s.get("stream_height") or s["height"])
-        if s.get("screen_transport", "auto") == "auto":
-            size *= min(1.0, 1280 / max(1, width), 720 / max(1, height))
-        return (max(2, int(width * size) // 2 * 2), max(2, int(height * size) // 2 * 2), min(95, max(20, int(s["jpeg_quality"]) + quality)))
+        level, quality = self._governor.level, int(s["jpeg_quality"])
+        if s.get("screen_transport") == "auto":
+            if capture or not self._menu_timer or not level:
+                level, quality = 0, max(85, quality)
+            else:
+                scale = min(1.0, 1280 / max(1, width), 720 / max(1, height))
+                width, height = width * scale, height * scale
+                level -= 1
+        size, change = PICTURE_LEVELS[min(level, len(PICTURE_LEVELS) - 1)]
+        return (max(2, int(width * size) // 2 * 2), max(2, int(height * size) // 2 * 2), min(95, max(20, quality + change)))
 
     def cpu_seconds(self):
         return self._proc.cpu_seconds() if self._proc else None
@@ -614,6 +647,7 @@ class YouTubeHost:
         status = self.status()
         return {"state": status["state"], "width": status["width"], "height": status["height"],
                 "screen_ticket": self.ticket, "play_seq": self._play_seq, "frame_pull": True,
+                "history_enabled": bool(self.settings.get("handoff", True)),
                 "menu_socket": self.settings.get("screen_transport", "auto") == "auto",
                 # F20: the TV may open /tv-api/youtube/ws for the picture as video; video_forced = ignore what it remembers
                 "video": str(self.settings.get("screen_transport", "auto")) != "jpeg",
@@ -659,6 +693,9 @@ class YouTubeHost:
 
     async def _teardown(self):
         self._closing = True
+        if self._menu_timer:
+            self._menu_timer.cancel()
+            self._menu_timer = None
         for task in self._tasks:
             task.cancel()
         if self._cdp:
@@ -871,7 +908,21 @@ class YouTubeHost:
         finally:
             self._recasting = False
 
+    def _settle_menu(self):
+        with self._cond:
+            self._menu_timer = None
+            # Chrome may never send another frame after a single focus change.
+            # Publish the retained original once, only if its preview was sent.
+            if (self._preview_counter == self._counter and self._frame is not None
+                    and not self._video_clients and not self._handoff_active()):
+                self._counter += 1
+                self._cond.notify_all()
+
     async def _send_keys(self, name, events, action):
+        if self.settings.get("screen_transport") == "auto" and not self._video_clients:
+            if self._menu_timer:
+                self._menu_timer.cancel()
+            self._menu_timer = asyncio.get_running_loop().call_later(MENU_SETTLE_SECONDS, self._settle_menu)
         for event in events:
             event = dict(event)
             if event["type"] != "keyUp":

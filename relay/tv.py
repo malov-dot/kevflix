@@ -527,17 +527,23 @@ class TVService:
 
     def youtube_recent(self):
         from . import youtube_progress
+        return self._youtube_rows(youtube_progress.list_recent)
+
+    def youtube_history(self):
+        from . import youtube_progress
+        return self._youtube_rows(youtube_progress.list_history)
+
+    def _youtube_rows(self, read, **options):
         if not self.config["youtube"].get("enabled") or not self.config["youtube"].get("handoff", True):
             return []
         directory = getattr(self.config, "state", None)
         try:
-            return youtube_progress.list_recent(directory) if directory else []
+            return read(directory, **options) if directory else []
         except OSError:
             logging.warning("Could not read YouTube progress")
             return []
 
     def _save_youtube_progress(self, value):
-        from . import youtube_progress
         video = value.get("youtube") or {}
         directory = getattr(self.config, "state", None)
         if not video.get("id") or not directory or value.get("live"):
@@ -545,14 +551,33 @@ class TVService:
         state = value["state"]
         if state not in ("playing", "paused", "ended"):
             return
-        now = time.monotonic()
-        if state == "playing" and now - value.get("_yt_saved", -10.) < 5:
+        # Only the checked end signal in heartbeat confirms completion. A player
+        # loading or seeking can briefly report zero or the full duration.
+        if state != "ended" and not 0 < value["position"] < value["duration"]:
+            return
+        sample = dict(directory=directory, video_id=video["id"], title=value.get("title"),
+                      position=value["position"], duration=value["duration"], ended=state == "ended")
+        # An idle paused player must not repeatedly move ahead of another active TV.
+        if sample == value.get("_yt_last_saved"):
+            value.pop("_yt_unsaved", None)
+            return
+        value["_yt_unsaved"] = sample
+        if state == "playing" and time.monotonic() - value.get("_yt_saved", -10.) < 5:
+            return
+        self._flush_youtube_progress(value)
+
+    @staticmethod
+    def _flush_youtube_progress(value):
+        from . import youtube_progress
+        pending = value.pop("_yt_unsaved", None)
+        if not pending:
             return
         try:
-            youtube_progress.save(directory, video["id"], value.get("title"), value["position"],
-                                  value["duration"], ended=state == "ended")
-            value["_yt_saved"] = now
+            youtube_progress.save(**pending)
+            value["_yt_saved"] = time.monotonic()
+            value["_yt_last_saved"] = pending
         except OSError:
+            value.setdefault("_yt_unsaved", pending)
             logging.warning("Could not save YouTube progress")
 
     def open_youtube(self, device, video_id, wait=None):
@@ -571,7 +596,10 @@ class TVService:
             reply = self._open_youtube_once(device, video_id)
             if not reply.get("preparing"):
                 if not reply.get("live") and reply.get("youtube"):
-                    saved = next((r for r in self.youtube_recent() if r["video_id"] == video_id), None)
+                    from . import youtube_progress
+                    # History can include unfinished videos older than the Home list.
+                    rows = self._youtube_rows(youtube_progress.list_recent, limit=None)
+                    saved = next((r for r in rows if r["video_id"] == video_id), None)
                     if saved and saved["position"] < float(reply.get("duration") or 0):
                         reply["youtube_resume"] = saved["position"]
                 return reply
@@ -1409,6 +1437,10 @@ class TVService:
             value = self.sessions.pop(ident, None)
             if value and value.get("yt_range"):
                 self._youtube_priority_locked()
+        if value and value.get("_yt_unsaved"):
+            # Back normally sends a final heartbeat. A direct stop may have only
+            # the last throttled playing sample, even if the stream is buffering.
+            self._flush_youtube_progress(value)
         timing = value.get("_status_timing") if value else None
         if timing and timing[0]:
             # F09: what status() cost during this session (it runs on every heartbeat, under the session lock).

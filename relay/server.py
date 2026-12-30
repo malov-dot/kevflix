@@ -314,6 +314,7 @@ class Handler(BaseHTTPRequestHandler):
             status = host.status() if host else {"state": "stopped", "clients": 0, "frame": 0}
             status.pop("pid", None)
             status["enabled"] = enabled
+            status["history_enabled"] = enabled and bool(self.app.config["youtube"].get("handoff", True))
             if not enabled:
                 status["state"] = "disabled"
             return self.json_response(status)
@@ -331,6 +332,9 @@ class Handler(BaseHTTPRequestHandler):
                     reply["play"] = play                          # the page just navigated to a video: the TV hands it to its own player
                     self.app.tv.youtube_prefetch(play["video_id"])    # start resolving it now: the TV's open request follows about a second later
                 return self.json_response(reply)
+            if action == "forget" and self.app.config["youtube"].get("handoff", True):
+                from .youtube_progress import remove
+                return self.json_response({"removed": remove(self.app.config.state, data.get("video"))})
             if action == "resume":
                 self.app.tv.youtube_cancel()
                 return self.json_response(host.resume() if host is not None else {"state": "stopped", "handoff": False})
@@ -502,6 +506,26 @@ class Handler(BaseHTTPRequestHandler):
                     return self.youtube_api(path, {})
                 if path == "/tv-api/youtube/recent":
                     return self.json_response(self.app.tv.youtube_recent())
+                if path == "/tv-api/youtube/history":
+                    return self.json_response(self.app.tv.youtube_history())
+                if path == "/tv-api/youtube/thumbnail":
+                    if self.app.config["setup_only"] or not self.app.config["youtube"]["enabled"]:
+                        return self.json_response({"error": "YouTube is disabled"}, 403)
+                    from .youtube_thumbnail import get_thumbnail
+                    try:
+                        data = get_thumbnail(query.get("video"))
+                    except ValueError:
+                        return self.json_response({"error": "Invalid video ID"}, 400)
+                    except BlockingIOError:
+                        return self.json_response({"error": "Thumbnail busy"}, 503)
+                    except FileNotFoundError:
+                        return self.json_response({"error": "Thumbnail unavailable"}, 404)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/jpeg")
+                    self.send_header("Cache-Control", "private, max-age=900")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    return self.wfile.write(data)
                 if path == "/tv-api/youtube/info":
                     return self.youtube_info(query)
                 if path == "/tv-api/library":
