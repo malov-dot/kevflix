@@ -1,3 +1,6 @@
+import os
+import subprocess
+import sys
 import tempfile
 import unittest
 import xml.etree.ElementTree as ET
@@ -26,6 +29,23 @@ class MenuScheduling(unittest.TestCase):
         self.assertTrue(host.menu_busy())
         now[0] += 300.
         self.assertFalse(host.menu_busy())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows Job Object')
+    def test_menu_priority_after_actual_job_assignment(self):
+        import ctypes
+        from relay.youtube_host import launch_chrome
+        # Test what Windows actually applies. A Job Object can silently
+        # override the launch flags of every process in its browser tree.
+        child = launch_chrome([sys.executable, '-I', '-c', 'import time;time.sleep(30)'])
+        try:
+            self.assertTrue(child.job)
+            kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+            kernel.GetPriorityClass.argtypes = [ctypes.c_void_p]
+            priority = kernel.GetPriorityClass(int(child.popen._handle))
+            self.assertEqual(priority, subprocess.NORMAL_PRIORITY_CLASS)
+        finally:
+            child.kill_tree()
+            child.popen.wait(timeout=5)
 
     def test_only_server_task_runs_normal(self):
         with tempfile.TemporaryDirectory() as d:

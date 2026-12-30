@@ -254,7 +254,9 @@ def _make_job(memory_limit_mb):
         raise OSError("CreateJobObject failed")
     info = Extended()
     info.Basic.LimitFlags = 0x2000 | 0x20                        # KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PRIORITY_CLASS
-    info.Basic.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS       # every process of the tree stays BELOW_NORMAL (Chrome cannot raise it)
+    # Assignment overrides CreateProcess flags for every browser child.
+    # Match the launcher so a busy CPU cannot starve the interactive menu.
+    info.Basic.PriorityClass = subprocess.NORMAL_PRIORITY_CLASS
     if int(memory_limit_mb) > 0:
         info.Basic.LimitFlags |= 0x200                           # JOB_OBJECT_LIMIT_JOB_MEMORY
         info.JobMemoryLimit = int(memory_limit_mb) * 1024 * 1024
