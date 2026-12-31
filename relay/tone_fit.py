@@ -6,6 +6,47 @@ from pathlib import Path
 import tempfile
 
 
+def high_register_burst(samples, rate, track, center, target):
+    """Soft retry evidence only. Reuse the dry take's 50 ms frames at 15 ms hops.
+
+    The median can hide a high syllable. Require a sustained jump above both
+    the rest of this take and its target, with little energy at lower multiples.
+    A genuine expressive rise can also pass, so never mute or retune it here.
+    """
+    import numpy as np
+    if not center or not target or len(track) < 30:
+        return None
+    times, hz = np.asarray(track).T
+    high = hz >= max(center * 2**(8/12), target * 2**(5.5/12))
+    if high.sum() < 14 or np.count_nonzero(hz <= center * 2**(2/12)) < 16:
+        return None
+    times, hz = times[high], hz[high]
+    # At least 210 ms of observations in one 300 ms interval. Do not join
+    # separate brief inflections across a pause.
+    if not np.any(times[13:] - times[:-13] <= .286):
+        return None
+    size = round(.05 * rate)
+    starts = np.rint(times * rate - size/2).astype(int)
+    valid = (starts >= 0) & (starts + size <= len(samples))
+    frames = np.lib.stride_tricks.sliding_window_view(samples, size)[starts[valid]]
+    times, hz = times[valid], hz[valid]
+    # A strong second or third harmonic can fool the periodicity tracker.
+    # Check the unfiltered waveform for a quieter underlying voice.
+    bins = np.fft.rfftfreq(size, 1/rate)
+    power = abs(np.fft.rfft(frames * np.hanning(size)))**2
+    def band(ratio):
+        return (power * (abs(bins - hz[:, None]*ratio) <= 30)).sum(axis=1)
+    main = band(1)
+    supported = (main > 1.e-8) & (main > 50 * (band(.5) + band(1/3) + band(2/3)))
+    times, hz = times[supported], hz[supported]
+    for i in np.flatnonzero(times[13:] - times[:-13] <= .286):
+        peak = float(np.median(hz[i:i+14]))
+        return dict(start_seconds=round(float(times[i]), 3), high_hz=round(peak, 1),
+                    center_hz=round(float(center), 1), target_hz=round(float(target), 1),
+                    rise_st=round(12 * math.log2(peak/center), 2))
+    return None
+
+
 def envelope(track, duration, center, target):
     """One gentle curve per take, leaving small inflections and consonants alone."""
     import numpy as np
@@ -86,6 +127,9 @@ def stabilize(path, receipt, *, target, pitch, ffmpeg, runner):
             return path,receipt
         track=[]
         hz=pitch(samples,sr,track=track)
+        burst=high_register_burst(samples,sr,track,hz,target)
+        if burst:
+            receipt=dict(receipt,pitch_burst=burst)
         if not hz or hz < target*2**(2/12) or float((receipt.get('fit') or {}).get('factor') or 1)>1.10:
             return path,receipt
         curve=envelope(track,len(samples)/sr,hz,target)
@@ -95,7 +139,8 @@ def stabilize(path, receipt, *, target, pitch, ffmpeg, runner):
         out=process(samples,sr,reduction,ffmpeg,runner)
         if out is None:
             return path,receipt
-        after=pitch(out,sr)
+        after_track=[]
+        after=pitch(out,sr,track=after_track)
         if not after or abs(math.log2(after/target))>=abs(math.log2(hz/target))-.025:
             return path,receipt
         folder=Path(path).parent
@@ -111,6 +156,10 @@ def stabilize(path, receipt, *, target, pitch, ffmpeg, runner):
         updated=dict(receipt,sha256=digest,tone_fit=dict(before_hz=hz,after_hz=after,
             target_hz=round(target,1),max_reduction_st=reduction,method='fixed-rate',
             input_sha256=receipt['sha256']))
+        updated.pop('pitch_burst',None)
+        burst=high_register_burst(out,sr,after_track,after,target)
+        if burst:
+            updated['pitch_burst']=burst
         if 'audio' in receipt:updated['audio']=str(result)
         return result,updated
     except (Cancelled,ResourceYield):

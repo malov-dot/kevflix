@@ -389,7 +389,8 @@ def write_reference_provenance(config, context, receipt, receipt_path, ident, vo
         if not isinstance(line_reference, dict) or line_reference != receipt.get('line_reference'):
             raise ValueError('line reference metadata differs from admitted receipt')
         selection_rule['rule'] = ('one cue own speech span, a clean trimmed subset, or a short-span extension '
-                                  'inside one actual continuous solo raw turn; at least 1 second and at most '
+                                  'inside one actual continuous solo raw turn or into independently measured '
+                                  'quiet margins of a solo reply; at least 1 second and at most '
                                   'actor_reference_seconds; exact samples from the same admitted speech stem; '
                                   'the channel with the most energy')
         import json

@@ -274,7 +274,8 @@ def message(text, language, words=None, fuller=None, topic='', before='', after=
         background.append('Situation: %s.' % topic)
     if before:
         background.append('Just before: ' + before)
-    if after:
+    question = language in ('ru','rus','Russian') and '?' in text
+    if after and not question:
         background.append('Just after: ' + after)
     tasks = ['Write natural spoken English for a voice actor. Match the register and emotion. Use English equivalents for idioms and terms of affection.',
              'Keep every sentence and reply, including questions, exclamations, negatives, names, numbers, family relationships, who is a man or a woman and who does what to whom. '
@@ -283,6 +284,10 @@ def message(text, language, words=None, fuller=None, topic='', before='', after=
         tasks[0] = ('Write concise English a person could say in the same time. Keep the tone and level of formality. '
                     'Avoid adding slang. Use idiomatic phrasing. Keep short replies short. '
                     'The context may be a different speaker. Never include their words.')
+    if question:
+        if not any(p in text.rstrip('?!') for p in '.?!'):
+            tasks[1] = tasks[1].replace('sentence and reply', 'sentence')
+        tasks.append('Translate each question as an English question ending in a question mark. Never answer it. Preserve who asks whom.')
     if words and fuller:
         tasks.append('Use between %d and %d words.' % (min(words, fuller), max(words, fuller)))
     elif words:

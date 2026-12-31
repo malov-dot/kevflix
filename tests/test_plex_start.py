@@ -50,36 +50,39 @@ class PlexStart(unittest.TestCase):
         self.s["_mux_log"] = [(2,10,5,0), (10,18,5,1)]
         self.assertFalse(self.status()["startable"])
 
-    def test_only_one_more_audio_window_after_confirmed_quiet_credits(self):
-        self.s.update(yt_range=True)
-        self.ready[:] = [dict(idx=i, state="ready", payload={"mode":"no-dialogue"}, updated=1) for i in range(3)]
-        jobs = Mock()
-        self.s["paused_intent"] = True
-        self.assertEqual(policy.produce(self.s,self.store,jobs,{},100), [])
-        self.s["paused_intent"] = False
-        self.ready[1]["payload"]["mode"] = "original-unverified"
-        self.assertEqual(policy.produce(self.s,self.store,jobs,{},120), [])
-        self.ready[1]["payload"]["mode"] = "no-dialogue"
-        self.assertEqual(policy.produce(self.s,self.store,jobs,{},140), [3])
-        self.ready.append(dict(idx=3, state="ready", payload={"mode":"no-dialogue"}, updated=141))
-        self.assertEqual(policy.produce(self.s,self.store,jobs,{},160), [])
+    def test_continuous_audio_through_quiet_intro_does_not_expand_video(self):
+        self.s.update(yt_range=True, epoch=1, duration=612)
+        self.cfg["actor_beta_producer_queue"] = 2
+        jobs = SimpleNamespace(request=lambda job, idx, priority:
+                               self.ready.append(dict(idx=idx, state="pending", priority=priority)))
+        for i in range(1,21,2):
+            self.assertEqual(policy.produce(self.s,self.store,jobs,self.cfg,100+i*5), [i, i+1])
+            self.assertEqual(policy.produce(self.s,self.store,jobs,self.cfg,103+i*5), [])
+            for row in self.ready:
+                row.update(state="ready", payload={"mode":"no-dialogue" if row["idx"] < 10 else "dub"})
+        self.assertEqual(policy.produce(self.s,self.store,jobs,self.cfg,230), [])
         self.assertEqual(policy.mux_production_limit(self.s,100), 18)
+        for change in (dict(position=1), dict(start_index=1), dict(seek_latch=True),
+                       dict(paused_intent=True), dict(yt_muxed_input=True)):
+            self.assertEqual(policy.audio_production_limit(dict(self.s, **change), 100), 3)
 
     def test_youtube_can_bank_audio_only_while_playing_this_epoch(self):
         s = self.s
         s.update(yt_range=True, position=35, segments={7:"playing"}, state="playing")
         self.assertEqual(policy.audio_production_limit(s, 100), 4)
         buffer_policy.note_heartbeat(s, 35, "playing", 100)
-        self.assertEqual(policy.audio_production_limit(s, 100), 8)
+        self.assertEqual(policy.audio_production_limit(s, 100), 100)
         self.assertEqual(policy.audio_production_limit(dict(s, yt_muxed_input=True), 100), 4)
         self.assertEqual(policy.audio_production_limit(s, 6), 6)
         self.assertEqual(policy.mux_production_limit(s, 100), 24)
-        for change in (dict(paused_intent=True), dict(state="paused"), dict(state="buffering"),
+        self.assertEqual(policy.audio_production_limit(dict(s, state="buffering"), 100), 100)
+        for change in (dict(paused_intent=True), dict(state="paused"),
+                       dict(resource_wait=True), dict(_mux_ahead={"disk":"soft"}), dict(seek_latch=True),
                        dict(state="ended"), dict(epoch=4), dict(dub=False)):
             with self.subTest(change=change):
                 self.assertEqual(policy.audio_production_limit(dict(s, **change), 100), 4)
         self.assertEqual(policy.audio_production_limit(dict(s, yt_range=False), 100), 100)
-        self.assertEqual(policy.audio_production_limit(dict(s, plex_window_seconds=60), 100), 5)
+        self.assertEqual(policy.audio_production_limit(dict(s, plex_window_seconds=60), 100), 100)
 
     def test_youtube_requests_stay_bounded_and_nearest_first(self):
         self.s.update(yt_range=True, position=12, state="playing", beta_started=True, beta_epoch=3)
@@ -97,11 +100,13 @@ class PlexStart(unittest.TestCase):
             self.assertEqual(tick(100 + 2*i), [i, i+1])
         for row in self.ready:
             row["state"] = "ready"
-        self.assertEqual(tick(120), [])
+        self.assertEqual(tick(120), [7,8])
+        for row in self.ready:
+            row["state"] = "ready"
         self.s.update(position=45, paused_intent=True)
         self.assertEqual(tick(130), [])
         self.s["paused_intent"] = False
-        self.assertEqual(tick(140), [7])
+        self.assertEqual(tick(140), [9,10])
         priorities = [r["priority"] for r in self.ready[1:]]
         self.assertEqual(priorities, sorted(priorities))
 

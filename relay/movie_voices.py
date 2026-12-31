@@ -46,13 +46,14 @@ def distance(hz, ref):
 
 
 def delivery(voice, baseline, events):
-    """Low volume alone may be distance. Require a second sign of changed delivery."""
-    db = voice['db'] - baseline['db']
-    delta = distance(voice['hz'], baseline['hz'])
-    if events.get('Whispering', 0) >= .12 or (db <= -9 and delta is None and baseline['hz']):
+    """Distance, mixing and pitch tracking can mimic a delivery change.
+
+    Require the acoustic event itself. Ordinary lines still have to pass
+    the base voice's pitch, level and identity checks in assign().
+    """
+    if events.get('Whispering', 0) >= .12:
         return 'whisper'
-    if (max(events.get(k, 0) for k in ('Shout', 'Yell', 'Bellow')) >= .12
-            or (db >= 6 and delta is not None and 2 <= delta <= 8)):
+    if max(events.get(k, 0) for k in ('Shout', 'Yell', 'Bellow')) >= .12:
         return 'yell'
     return 'base'
 
@@ -146,6 +147,43 @@ def confirmed_base(cue, ident, vector, bank, report, anchor=None):
     return None
 
 
+def _paired_base(parts, items, ident, known, probe, minimum, limit):
+    """Two bounded solo cuts, each corroborated by the same third line.
+
+    Never count padding or the reference builder's separator toward the
+    speech minimum. Both contributors must win against competing voices.
+    """
+    from itertools import combinations
+    from .speakers import cosine
+    for (a, fa, raw), (b, fb, label) in combinations(parts, 2):
+        seconds = sum(c['speech_end']-c['speech_start'] for c in (a,b))
+        local = a['voice_source'].get('local_speaker')
+        if (not fa.get("hz") or not fb.get("hz") or not local or local != b['voice_source'].get('local_speaker') or raw != label
+                or not minimum <= seconds <= limit-.36
+                or max(a['speech_start'], b['speech_start'])-min(a['speech_end'], b['speech_end']) < .12
+                or (a['start'] < b['end'] and b['start'] < a['end'])
+                or abs(distance(fa['hz'], fb['hz'])) > 5 or abs(fa['db']-fb['db']) > 5):
+            continue
+        for c, fc, events, other in items:
+            if (not fc.get('hz') or other != raw or local != c['voice_source'].get('local_speaker')
+                    or c.get('separate_reply') or c['end']-c['start'] < 1.5
+                    or len(c.get('source_cue_ids') or ()) > 1 or events.get('Speech', 0) < .45
+                    or any(c['start'] < line['end'] and c['end'] > line['start'] for line in (a,b))
+                    or any(abs(distance(fc['hz'], f['hz'])) > 3 or abs(fc['db']-f['db']) > 5
+                           for f in (fa,fb))):
+                continue
+            x, y, peer = probe(a), probe(b), probe(c)
+            if (x and y and peer and cosine(x,y) >= .72
+                    and all(cosine(v,peer) >= .62
+                            and reference_match(ident, v, known, short=False, anchor=peer)
+                            and reference_match(ident, peer, known, short=False, anchor=v)
+                            for v in (x,y))
+                    and reference_match(ident, x, known, short=True, anchor=y)
+                    and reference_match(ident, y, known, short=True, anchor=x)):
+                return a, b, fa, raw
+    return None
+
+
 def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, report, minimum, limit, *, all_cues=None):
     """Select a clean base or delivery from one source. Return eligible cuts for admission."""
     import soundfile as sf
@@ -201,7 +239,7 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                 continue
             key = ident if mode == 'base' else ident+'-'+mode
             sample = stored_voice(bank.known, key)
-            seed, anchor, raw_seed = None, baseline, None
+            seed, partner, anchor, raw_seed = None, None, baseline, None
             if sample and sample.get('reference'):
                 if mode != 'base':
                     try:
@@ -212,10 +250,10 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                     if not anchor or anchor['clipped']:
                         continue
             else:
-                eligible = []
+                eligible, parts = [], []
                 for c, f, events, raw in items:
                     a, b = c.get('speech_start'), c.get('speech_end')
-                    if (a is None or b is None or not minimum <= b-a <= limit-.12
+                    if (a is None or b is None or not min(1.5, minimum) <= b-a <= limit-.12
                             or (mode == 'base' and events.get('Speech',0) < .45)
                             or (mode == 'base' and not -40 <= f['db'] <= -11)
                             or any(other['id'] != c['id'] and other['start'] < b+.06 and other['end'] > a-.06
@@ -225,9 +263,15 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                     if mode == 'base' and max(events.get(k,0) for k in
                             ('Whispering','Shout','Yell','Bellow','Screaming')) >= .035:
                         continue
-                    eligible.append((c,f,raw))
-                if not eligible:
-                    continue
+                    if b-a >= minimum:
+                        eligible.append((c,f,raw))
+                    elif (mode == 'base' and not base.get('reference') and not c.get('separate_reply')
+                          and len(items) >= 3 and len(parts) < 4 and a >= origin and b <= origin+len(speech)/rate
+                          and c['end']-c['start'] >= 1.5 and len(c.get('source_cue_ids') or ()) <= 1):
+                        from .voice_integrity import narrow, profile
+                        quality = profile(speech[round((a-origin)*rate):round((b-origin)*rate)], rate)
+                        if quality and not narrow(quality):
+                            parts.append((c,f,raw))
                 eligible.sort(key=lambda row: (
                     abs(distance(row[1]['hz'], baseline['hz']) or 0) + abs(row[1]['db']-baseline['db'])/4,
                     -min(row[0]['end']-row[0]['start'], 5)))
@@ -272,6 +316,11 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                     seed, anchor, raw_seed = candidate, features, raw
                     cuts[key] = [seed]
                     break
+                if not eligible and len(parts) >= 2:
+                    pair = _paired_base(parts, items, ident, bank.known, probe, minimum, limit)
+                    if pair:
+                        seed, partner, anchor, raw_seed = pair
+                        cuts[key] = [seed, partner]
                 if seed is None:
                     continue
             supported = (supported_run(items, ident, bank, probe, report, all_cues or cues)
@@ -280,7 +329,7 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                 short = cue['end'] - cue['start'] < 1.5
                 gap = distance(info['hz'], anchor['hz'])
                 proof = None
-                if cue is not seed:
+                if cue is not seed and cue is not partner:
                     if seed is not None and raw != raw_seed:
                         continue
                     normal = gap is None or abs(gap) <= (3 if short else 5)
@@ -307,6 +356,8 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                                          origin='current' if seed else 'frozen', supported_run=cue['id'] in supported)
                 if proof:
                     audit[cue['id']]['confirmed_base'] = proof
+                if partner is not None:
+                    audit[cue['id']]['base_cue_ids'] = [seed['id'], partner['id']]
     if audit:
         report['movie_voices'] = audit
     return cuts

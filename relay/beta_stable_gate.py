@@ -288,6 +288,14 @@ def _line_expected_text(context, ident, spans, voice):
                 return None
             if min(y, right) > max(x, left):
                 return None
+        if 'quiet_shoulders' in metadata:
+            # Recompute from the validated stem and original evidence, including
+            # on carry. Neither the claimed bounds nor a quietness flag suffice.
+            from .reference_samples import quiet_own_plan
+            plan = quiet_own_plan(cue, raw_turns, context['all_cues'], context['speech'], origin, rate)
+            if plan is None or plan != metadata or plan['sample_span'] != [a, b]:
+                return None
+            return ''
         own = (math.ceil((begin - origin) * rate - 1e-7),
                math.floor((stop - origin) * rate + 1e-7))
         padded = (max(0, round((begin - origin - PAD) * rate)),
@@ -395,6 +403,8 @@ def source_bound_receipt(context, ident):
         evidence_cues = []
         for cue in sorted(context['all_cues'], key=lambda item: item['id']):
             projected = {key: cue[key] for key in cue_fields if key in cue}
+            if voice['line_reference'].get('quiet_shoulders') and cue['id'] == voice['line_reference']['cue_id']:
+                projected['language'] = cue['language']
             projected['words'] = [{key: word[key] for key in ('start', 'end') if key in word}
                                   for word in cue.get('words') or ()]
             evidence_cues.append(projected)

@@ -391,19 +391,24 @@ def production_limit(session, total):
 
 
 def audio_production_limit(session, total):
-    """Bank up to four extra audio windows (at most two minutes) during active YouTube dubbing.
+    """Keep feeding the audio worker to EOF. Only the queue limits outstanding work.
 
-    Quiet passages can otherwise leave the actor worker idle for most of each
-    window, just before dense speech needs more than real time. Keep the video
-    range, startup, seek and pause limits independent of that extra work.
+    This applies to separate audio ranges. The player, video and startup gate
+    still use production_limit. Never extend a stale playback epoch.
     """
     normal = production_limit(session, total)
     if (not session.get("yt_range") or session.get("yt_muxed_input")
             or not session.get("plex_window_seconds") or not session.get("dub")
-            or session.get("state") != "playing" or session.get("paused_intent")
-            or not session.get("beta_started") or session.get("beta_epoch") != session.get("epoch", 0)):
+            or session.get("paused_intent") or session.get("seek_latch")
+            or session.get("resource_wait") or (session.get("_mux_ahead") or {}).get("disk", "ok") != "ok"):
         return normal
-    return min(total, normal + min(4, int(120 // audio_seconds(session))))
+    if session.get("beta_started"):
+        if session.get("state") in ("playing", "buffering") and session.get("beta_epoch") == session.get("epoch", 0):
+            return total
+    elif (session.get("state") == "buffering" and not session.get("start_index")
+          and not session.get("position")):
+        return total
+    return normal
 
 
 def mux_production_limit(session, total):
@@ -412,23 +417,6 @@ def mux_production_limit(session, total):
         return total
     pieces = pieces_per_window(session)
     return min(total, pieces * production_limit(session, math.ceil(total / pieces)))
-
-
-def _quiet_intro_complete(session, store, states, rows):
-    """An audio-only exception for the first speaking window after long credits."""
-    if (not session.get("yt_range") or not session.get("plex_window_seconds") or not session.get("dub")
-            or session.get("start_index") or session.get("seek_latch") or session.get("paused_intent")
-            or session.get("state") == "paused" or 3 in states
-            or not all(states.get(i) in READY for i in range(3))):
-        return False
-    opening = {int(r["idx"]): r for r in rows if int(r["idx"]) < 3}
-    for i in range(3):
-        row = opening.get(i) or {}
-        if "payload" not in row:
-            row = store.chunk(session["job_id"], i) or {}
-        if row.get("state") not in READY or (row.get("payload") or {}).get("mode") != "no-dialogue":
-            return False
-    return True
 
 
 def produce(session, store, jobs, cfg, now, lookahead=0):
@@ -446,10 +434,6 @@ def produce(session, store, jobs, cfg, now, lookahead=0):
     start = int(session["position"] // seg)
     requested = []
     states, rows = chunk_states(store, session["job_id"])
-    # When all three opening windows contain no dialogue, prepare the next
-    # audio window during credits. Keep the video range limit unchanged.
-    if start == 0 and total == 3 and _n(session) > 3 and _quiet_intro_complete(session, store, states, rows):
-        total = 4
     parked = parked_indexes(rows)                            # requested for a position the viewer left (on_seek): not in flight for this one
     for index in range(start, total):
         if states.get(index) in READY or (states.get(index) in INFLIGHT and index not in parked):

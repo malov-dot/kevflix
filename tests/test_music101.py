@@ -119,7 +119,9 @@ class MusicalIntro(unittest.TestCase):
         value = dict(yt_range=True, dub=True, job_id='job-c', job_revision=2,
                      position=0, start_index=0, segment_seconds=5, plex_window_seconds=30,
                      generation=1, duration=90, segments={}, audio_index=1)
-        service.config = dict(lookahead_segments=0)
+        class TestConfig(dict):
+            cache = '.'
+        service.config = TestConfig(lookahead_segments=0)
         opening.record_music('job-c', 2, 'sound', 25)
         with patch.object(tv._producer, 'produce'), patch.object(tv._producer, 'chunk_states', return_value=({}, [])), \
                 patch.object(tv._producer, 'mux_production_limit', return_value=0):

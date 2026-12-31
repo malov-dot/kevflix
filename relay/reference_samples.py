@@ -1,0 +1,121 @@
+"""Sample bounds for an isolated fragment of the original dialogue stem."""
+import math
+
+
+def inward_sample_span(start, stop, origin, rate):
+    """Keep the reconstructed movie times strictly within the allowed bounds.
+
+    Subtracting the origin and adding it back can put an exact sample edge
+    slightly inside another speaker's turn. Drop that sample instead of
+    tolerating any overlap in the independent reference check. The caller
+    must still check the resulting duration and speaker labels.
+    """
+    first = math.ceil((start - origin) * rate - 1e-7)
+    last = math.floor((stop - origin) * rate + 1e-7)
+    if origin + first / rate < start:
+        first += 1
+    if origin + last / rate > stop:
+        last -= 1
+    return first, last
+
+
+def quiet_own_plan(cue, turns, neighbors, speech, origin, rate):
+    """One second of continuous source PCM, including a short solo reply.
+
+    Outside the complete cue, every 10 ms (even a partial block) must be
+    below -55 dBFS and at least 20 dB below the reply on every channel.
+    The shoulders confer no speaker evidence. Only the core turn does.
+    """
+    import numpy as np
+
+    def span(row):
+        x, y = float(row['start']), float(row['end'])
+        if not math.isfinite(x) or not math.isfinite(y) or x >= y:
+            raise ValueError('invalid source interval')
+        return x, y
+
+    try:
+        if (cue.get('language') not in ('ru', 'rus') or not cue.get('words')
+                or any(cue.get(k) for k in ('unclear', 'overlapped', 'turn_overlap', 'overlap_intervals',
+                                           'overlap_relaxed', 'singing', 'nonverbal'))
+                or not isinstance(speech, np.ndarray) or speech.ndim != 2 or not speech.shape[1]
+                or not isinstance(rate, int) or rate <= 0 or not math.isfinite(origin)):
+            return None
+        start, stop = span(cue)
+        if (not .3 - 1e-9 <= stop - start < 1
+                or (cue.get('speech_start') or start) > start or (cue.get('speech_end') or stop) < stop):
+            return None
+        words = [span(word) for word in cue['words']]
+        if any(x < start or y > stop for x, y in words):
+            return None
+
+        low, high = origin, origin + len(speech) / rate
+        def exclude(x, y):
+            nonlocal low, high
+            if not math.isfinite(x) or not math.isfinite(y) or x >= y:
+                raise ValueError('invalid excluded interval')
+            if y <= start:
+                low = max(low, y)
+            elif x >= stop:
+                high = min(high, x)
+            else:
+                raise ValueError('another source overlaps this reply')
+
+        owner = None
+        for turn in turns:
+            x, y = span(turn)
+            if not isinstance(turn['speaker'], str) or not turn['speaker']:
+                return None
+            if min(y, stop) > max(x, start):
+                if (owner is not None or min(y, stop) - max(x, start) < .3 - 1e-9
+                        or not any(a < y and b > x for a, b in words)):
+                    return None
+                owner = turn
+            else:
+                exclude(x, y)
+        if owner is None:
+            return None
+        for row in neighbors:
+            if row['id'] != cue['id']:
+                exclude(*span(row))
+                for word in row.get('words') or ():
+                    exclude(*span(word))
+            for x, y in row.get('overlap_intervals') or ():
+                exclude(x, y)
+
+        left, right = inward_sample_span(low, high, origin, rate)
+        a = math.ceil((start - origin) * rate - 1e-7)
+        b = math.floor((stop - origin) * rate + 1e-7)
+        need = rate - (b - a)
+        if not 0 <= left <= a < b <= right <= len(speech) or right-left < rate or need <= 0:
+            return None
+        core = speech[a:b]
+        if not np.isfinite(core).all():
+            return None
+        power = np.mean(np.square(core, dtype=np.float64), axis=0)
+        if power.max() <= 0:
+            return None
+        ceiling = np.minimum(10 ** (-55 / 10), power / 100)
+
+        def quiet_length(samples):
+            block = max(1, round(rate * .01))
+            for i in range(0, len(samples), block):
+                energy = np.mean(np.square(samples[i:i+block], dtype=np.float64), axis=0)
+                if not np.all(energy <= ceiling):
+                    return i
+            return len(samples)
+
+        tail = quiet_length(speech[b:min(right, b+need)])
+        head = need - tail
+        if a-head < left or quiet_length(speech[a-head:a][::-1]) < head:
+            return None
+        first, last = a-head, b+tail
+        if origin + first/rate > start + 1e-9 or origin + last/rate < stop - 1e-9:
+            return None
+        return {'version': 'line-own-reference-v1', 'cue_id': cue['id'],
+                'cue_speech_span': [start, stop], 'sample_span': [first, last],
+                'source_interval': [origin + first/rate, origin + last/rate],
+                'raw_turn': None, 'quiet_shoulders': True,
+                'transcript_basis': 'reference-only-expanded-or-trimmed', 'reference_text': ''}
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+        return None

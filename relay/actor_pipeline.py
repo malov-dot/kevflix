@@ -53,6 +53,7 @@ from .borrowed_reference import choose_reference_donors as choose_pure_reference
 from .dialogue_ledger import (DialogueLedger,ProtectionLedger,add_utterance,merge_spans,
                               persisted_protection_issues,protection_rows,protection_scope,take_span)
 from .verified_speech import critical_readback_changes
+from .reference_samples import inward_sample_span, quiet_own_plan
 from .asr_rescue import rescue_windows,merge_rescue,speech_gap_windows,speech_like
 from .dubbing_timing import plan_dubbing_timing
 from .original_audio_policy import plan_original_audio,protect_dialogue_mix,original_protection_masks
@@ -858,7 +859,7 @@ def fit_clear_fast_speech(path, receipt, *, text, span, window, lead, cfg, check
     return take[0], dict(take[1], paced_before_retry=True, paced_pitch_delta_st=final_delta)
 
 
-def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS,shorten_first=False,pitch_distance=None):
+def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS,shorten_first=False,pitch_distance=None,repair_failed_voice=False):
     """(path,receipt) is a take already passed through fit_rendered_take. It is accepted when it fits `window` and, if a
     `check(path,receipt) -> {'critical': bool, 'error': float}` (readback) is given, reads back with no critical change, an
     ordinary word error <= READBACK_ORDINARY_ERROR and, when the verdict also carries the readback transcript
@@ -884,6 +885,8 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         if verdict.get('voice_issue'):
             entry['voice_issue']=verdict['voice_issue']
             entry['critical']=True
+        if repair_failed_voice and got[1].get('pitch_burst'):
+            entry['pitch_burst']=True
         if verdict.get('voice_unmeasured'):
             entry['voice_unmeasured']=True
         factor=float((got[1].get('fit') or {}).get('factor') or 1.)
@@ -935,11 +938,15 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
     if tried_shorter:try_shorter()
     for seed in seeds:
         if seed==primary:continue
-        if attempts[-1][0]['accepted']:break
+        if attempts[-1][0]['accepted'] and not attempts[-1][0].get('pitch_burst'):break
         if clear_but_word_limited(initial,receipt.get('requested_text')):break
         attempt(seed)
     usable=[item for item in attempts if item[1] is not None]
-    if not tried_shorter and concise is not None and all(item[0]['overrun'] for item in usable):
+    # A bad reading can survive both approved seeds even at a normal
+    # speaking rate. Try a different faithful wording on the same actor.
+    exhausted = repair_failed_voice and all(item[0]['critical'] or item[0].get('tail_ok') is False
+                                            or item[0]['error'] >= UNINTELLIGIBLE_ERROR for item in usable)
+    if not tried_shorter and concise is not None and (exhausted or all(item[0]['overrun'] for item in usable)):
         try_shorter()
         usable=[item for item in attempts if item[1] is not None]
     accepted=[item for item in usable if item[0]['accepted']]
@@ -966,6 +973,14 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         item[0]['overrun'],item[0]['error']>READBACK_ORDINARY_ERROR,item[0].get('tail_ok') is False,item[0]['fast'],
         item[0]['factor'],item[0]['error'] if target else 0,
         abs(item[0]['seconds']-target) if target else 0,item[0]['seconds']))
+    # A short high-register excursion can be expressive. Prefer a proven
+    # cleaner take of the same words, but never sacrifice a word for pitch.
+    if best[0].get('pitch_burst') and best[0]['accepted']:
+        alternatives=[item for item in accepted if item[2]==best[2] and not item[0].get('pitch_burst')
+                      and not item[0].get('voice_unmeasured') and item[0].get('tail_ok') is True
+                      and item[0]['error']<=best[0]['error'] and item[0]['factor']<=best[0]['factor']+.02]
+        if alternatives:
+            best=alternatives[0]
     if len(attempts)==1:return best[1]
     # A retry already exists. Prefer a materially closer pitch for the same
     # words only if readback, tempo demand and the timing gate do not regress.
@@ -980,10 +995,11 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
                     and entry['factor']<=PREFERRED_FIT_FACTOR
                     and abs(entry['seconds']-target)<=abs(best[0]['seconds']-target)+LINE_FIT_TOLERANCE_SECONDS)
         peers=[item for item in usable if item[2]==best[2] and not item[0]['critical']
+               and not item[0].get('pitch_burst')
                and not item[0]['overrun'] and item[0]['error']<=best[0]['error']
                and item[0].get('tail_ok') is True and item[0]['fast']<=best[0]['fast']
                and comparable_timing(item[0])]
-        if len(peers)>1 and best[0].get('tail_ok') is True:
+        if len(peers)>1 and not best[0].get('pitch_burst') and best[0].get('tail_ok') is True:
             for entry,take,_ in peers:
                 entry['pitch_delta_st']=pitch_distance(take[0])
             current=best[0].get('pitch_delta_st')
@@ -2186,7 +2202,7 @@ def line_reference_plan(cue,speech_regions,*,origin,end,rate,limit,allow_extensi
                 pieces=kept
             for low,high in pieces:
                 if not any(t.get('speaker')==label and min(high,float(t['end']))>max(low,float(t['start'])) for t in turns):continue
-                x=math.ceil((low-origin)*rate-1e-7);y=math.floor((high-origin)*rate+1e-7)
+                x,y=inward_sample_span(low,high,origin,rate)
                 if y-x>=minimum:clean.append((x,y))
         if not clean:raise ValueError('reference_too_short')
         a,b=min(clean,key=lambda span:(-(span[1]-span[0]),span[0]))
@@ -2217,7 +2233,7 @@ def line_reference_plan(cue,speech_regions,*,origin,end,rate,limit,allow_extensi
                 if right<=begin:lo=max(lo,right)
                 elif left>=stop:hi=min(hi,left)
                 elif min(right,hi)>max(left,lo):lo=hi
-            low=math.ceil((lo-origin)*rate-1e-7);high=math.floor((hi-origin)*rate+1e-7)
+            low,high=inward_sample_span(lo,hi,origin,rate)
             if high-low<minimum:continue
             need=minimum-(b-a)
             x=max(low,a-need//2);y=min(high,x+minimum)
@@ -2264,8 +2280,16 @@ def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow
     """Write one untouched channel from this cue's isolated speech stem."""
     import numpy as np
     import soundfile as sf
-    plan=line_reference_plan(cue,speech_regions,origin=origin,end=origin+len(speech)/rate,rate=rate,limit=limit,
-                             allow_extension=allow_extension,neighbor_cues=neighbor_cues)
+    try:
+        plan=line_reference_plan(cue,speech_regions,origin=origin,end=origin+len(speech)/rate,rate=rate,limit=limit,
+                                 allow_extension=allow_extension,neighbor_cues=neighbor_cues)
+    except ValueError as exc:
+        if not (str(exc)=='reference_too_short' and allow_extension and limit>=1 and neighbor_cues
+                and cue.get('language') in ('ru','rus')):
+            raise
+        plan=quiet_own_plan(cue,speech_regions,neighbor_cues,speech,origin,rate)
+        if plan is None:
+            raise
     # The diarizer can merge both sides of an exchange into one turn.
     # Never clone a short YouTube response from another line's syllables,
     # even if the raw label is identical and the plan has no cleaner cut.
@@ -2414,9 +2438,6 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
 
     anchors = [i for i, c in enumerate(cues)
                if c.get('nonverbal') in ('singing_label', 'singing_held_note', 'chant_monotone')]
-    if not anchors:
-        return
-
     def record(i):
         return evidence.get(cues[i]['id']) or {}
 
@@ -2464,6 +2485,50 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
         for i in indices:
             cues[i].update(unclear=True, nonverbal='singing_continuation')
             record(i).update(reason='singing_continuation', song_rule=rule)
+
+    # An isolated singer can be classified as ordinary speech throughout.
+    # Require repeated, rhythmically aligned words AND an independent beat
+    # in the accompaniment. Grow only through connected, backed vocal cues.
+    from .chorus import scored_repeat
+    repeat = scored_repeat(cues, background, rate, origin)
+    if repeat:
+        def supported_voice(i):
+            f = features(i)
+            return (i in locked and not cues[i].get('unclear') and backed(i)
+                    and (f.get('tone_run_s') or 0.) >= .15 and (f.get('tone_share') or 0.) >= .22)
+        start, stop, locked, period = repeat
+        chorus = [i for i,c in enumerate(cues) if c['end'] > start and c['start'] <= stop and supported_voice(i)]
+        if chorus and sum(cues[i]['end']-cues[i]['start'] for i in chorus) >= 3:
+            last = max(chorus)
+            if (last+1 < len(cues) and not cues[last+1].get('unclear') and backed(last+1)
+                    and cues[last+1]['start']-cues[last]['end'] <= .08
+                    and not cues[last]['text'].rstrip().endswith(('.', '?', '!'))
+                    and cues[last+1]['text'][:1].islower()
+                    and cues[last+1]['end']-cues[last+1]['start'] <= 1
+                    and (features(last+1).get('tone_run_s') or 0.) >= .18):
+                chorus.append(last+1)
+            for direction in (-1,1):
+                edge = min(chorus) if direction < 0 else max(chorus)
+                while 0 <= edge+direction < len(cues):
+                    other = edge+direction
+                    adjacent = cues[max(edge,other)]['start']-cues[min(edge,other)]['end']
+                    if adjacent > .65:
+                        break
+                    if not supported_voice(other) or not start-2*period <= cues[other]['start'] <= stop+2*period:
+                        # Carry a single run-on lyric split at a breath if
+                        # the accompaniment drops out on its final syllables.
+                        if (direction > 0 and adjacent <= .12 and other in locked
+                                and not cues[other].get('unclear') and cues[other]['text'][:1].islower()
+                                and not cues[edge]['text'].rstrip().endswith(('.', '?', '!'))
+                                and cues[other]['end']-cues[other]['start'] <= 1.3
+                                and (features(other).get('tone_run_s') or 0.) >= .2):
+                            chorus.append(other)
+                        break
+                    chorus.append(other)
+                    edge = other
+            keep(chorus, 'rhythmic_refrain')
+    if not anchors:
+        return
 
     def bridge(left, right, limit):
         if (cues[right]['start'] - cues[left]['end'] > limit
@@ -3779,6 +3844,10 @@ class ActorPipeline:
                     # Freeze only source audio that the Vox renderer can actually use. A short/quiet/invalid candidate
                     # stays unattached; future windows may try again. Existing accepted bank references are untouched.
                     validate_reference_file(reference,limit=self.config['actor_reference_seconds'])
+                    if (len(delivery_cuts.get(ident) or ()) > 1 and
+                            (len(choice['intervals']) != len(delivery_cuts[ident])
+                             or choice['voiced_seconds'] < overlap_policy(self.config)['bank_min'])):
+                        raise ValueError('incomplete_movie_voice_pair')
                     if line_voice_mode and choice['seconds']<overlap_policy(self.config)['bank_min']:
                         raise ValueError('bank_reference_below_3_seconds')
                 except ValueError as error:
@@ -3977,8 +4046,9 @@ class ActorPipeline:
             if retry:
                 seconds={c['id']:float(c['end'])-float(c['start']) for c in active}
                 second=self._language_client(owner).english_batch(
-                    [russian.request(translation_rows[i],max_words=translation_retry_budget(
-                        seconds[translation_rows[i]['id']])) for i in retry])
+                    [dict(russian.alone(translation_rows[i]) if (translation_rows[i].get('language') in ('ru','rus')
+                          and '?' in translation_rows[i]['text']) else russian.request(translation_rows[i]),
+                          max_words=translation_retry_budget(seconds[translation_rows[i]['id']])) for i in retry])
                 if len(second)!=len(retry):
                     raise MovieConfigurationError('translation_batch_mismatch',
                         'Translator answered %d retry rows for %d'%(len(second),len(retry)))
@@ -4455,6 +4525,7 @@ class ActorPipeline:
                 if paced is not None:return paced
             chosen=first if again is None else choose_take(*first,window,render=again,fit=fit,check=lambda p,r:take_check(cue,p,r),
                                pitch_distance=pitch_distance if compare_pitch else None,
+                               repair_failed_voice=bool(ru and (self._audio_stream or {}).get('kevflix_youtube_id')),
                                seeds=(7,) if vox else TAKE_RETRY_SEEDS,
                                concise_seeds=(42,7) if vox else CONCISE_SEEDS,
                                line_span=line_span,

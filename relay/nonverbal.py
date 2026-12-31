@@ -423,6 +423,13 @@ def _untranslated_source_text(english, source):
 
 def _patronymic_address(source, english):
     """A given name and patronymic spoken on their own stay names in English."""
+    ru, en = source.strip().rstrip('.!?,…').split(), english.strip().rstrip('.!?,…').split()
+    if len(ru) == len(en) == 3:
+        # Full introductions can put the family name first or last.
+        return any(_patronymic_address(' '.join(ru[i:i+2]), ' '.join(en[j:j+2]))
+                   and re.fullmatch(r'[А-ЯЁ][а-яё]{2,}', ru[2-2*i])
+                   and re.fullmatch(r"[A-Z][a-z']{2,}", en[2-2*j])
+                   for i in (0,1) for j in (0,1))
     return (re.fullmatch(r'[А-ЯЁ][а-яё]{1,}\s+[А-ЯЁ][а-яё]+(?:ович|евич|овна|евна|ична|инична)[.!?,…]*',
                          source.strip()) is not None and
             re.fullmatch(r"[A-Z][a-z']+\s+[A-Z][a-z']+(?:ovich|evich|ovna|evna|ichna)[.!?,…]*",

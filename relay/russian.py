@@ -707,11 +707,16 @@ def alone(row):
 
 def request(row, **budgets):
     result = {k:row[k] for k in ('text','language','context','before','after') if k in row} | budgets
-    # Short questions are easily completed with the other person's
-    # answer. Keep preceding context, but hide the not-yet-spoken reply.
-    if (result.get('language') in ('ru','rus') and '?' in result.get('text','')
-            and len(result['text'].split()) <= 4):
+    # Do not leak the interviewee's answer into a question. A short
+    # elliptical question can still need the preceding line ("Why?").
+    if result.get('language') in ('ru','rus') and '?' in result.get('text',''):
         result.pop('after',None)
+        if (len(result['text'].split()) >= 3
+                and not re.search(r'\b(?:он[аои]?|н?е(?:го|му|й|ё|е)|н?и(?:х|м|ми)|нём|нем|ней)\b', result['text'], re.I)
+                and re.match(r'^(?:(?:а|ну)\s+)?(?:где|что|как|когда|кто|сколько|куда|почему|откуда)\b',
+                         result['text'], re.I)):
+            result.pop('before',None)
+            result.pop('context',None)
     # Resolve malformed ASR only when an oath precedes the conditional and
     # the reply asks about belief. Keep the recorded words for the audit.
     if (result.get('language') in ('ru','rus')
@@ -873,8 +878,17 @@ _LOVE_INTENSIFIER = re.compile(
     r'(?:\s+(?:о|об|про|с|из|для)\s+(?:[а-яё-]+\s+)?[а-яё-]+)?,\s*чтобы?\b),?', re.I)
 
 
+def answered_question(source, english):
+    """A standalone question turned into a first-person reply is unsafe."""
+    return (bool(re.fullmatch(r'[^.!?…]+\?[!?…]*', source.strip())) and '?' not in english
+            and bool(re.match(r"^[\s\"“—-]*(?:(?:well|oh|actually)[, ]+)?(?:yes|no|i|we)\b",english,re.I))
+            and not re.match(r"^(?:no (?:one|more|other)|i wonder\b)",english,re.I))
+
+
 def problem(source, english):
     """Reject definite errors before budgeting a second take or speaking it."""
+    if answered_question(source, english):
+        return 'answered_question'
     if _LOVE_INTENSIFIER.search(source) and re.search(r'\bloves?\s+death\b', english, re.I):
         return 'literal_intensifier'
     issue = spoken_problem(source, english)
@@ -996,6 +1010,9 @@ def normalize(text):
 
 def prompt(text, context='', maximum=None, minimum=None, before='', after=''):
     parts = [INSTRUCTION]
+    if '?' in text:
+        after = ''
+        parts.append("Translate each question as a question ending in a question mark. Never answer it.")
     if before or after:
         parts.append('The line may start or end in the middle of a sentence; then the English does too, and the lines join up.')
     if re.search(r'\b(?:по)?куражиться\b',text,re.I):

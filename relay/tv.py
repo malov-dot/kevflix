@@ -2470,6 +2470,20 @@ class TVService:
         generation = value["generation"]
         state = self._ahead_state(value)
         job_id = value["job_id"]
+        # Refresh before feeding the audio queue. Below tv.min_free_disk_gib nothing renders (the guard in render() stays); within the margin above
+        #    it only the playback segment and the next one may encode.
+        try:
+            free = shutil.disk_usage(self.config.cache).free
+        except OSError:
+            free = None
+        gate = "ok" if free is None else _producer.disk_gate(
+            free, _producer._tv(cfg, "min_free_disk_gib", 10), _producer._tv(cfg, "mux_ahead_disk_margin_gib", 5.0))
+        state["disk"] = gate
+        if gate == "floor":
+            value["resource_wait"] = "PC cache space is low. Free space before continuing playback."
+            return
+        if str(value.get("resource_wait") or "").startswith("PC cache space is low"):
+            value["resource_wait"] = None
         # 1. Production first, on this tick, so no mux (they run on worker threads) can ever delay a request.
         _producer.produce(value, self.store, self.jobs, cfg, now, lookahead=int(self.config["lookahead_segments"]))
         job = self.store.job(job_id)
@@ -2517,20 +2531,6 @@ class TVService:
             except ValueError:
                 pass            # a blocked job (P1-1) still muxes its ready chunks
             state["request"] = (gap, now)
-        # 3. Disk: below tv.min_free_disk_gib nothing renders (the guard in render() stays); within the margin above
-        #    it only the playback segment and the next one may encode.
-        try:
-            free = shutil.disk_usage(self.config.cache).free
-        except OSError:
-            free = None
-        gate = "ok" if free is None else _producer.disk_gate(
-            free, _producer._tv(cfg, "min_free_disk_gib", 10), _producer._tv(cfg, "mux_ahead_disk_margin_gib", 5.0))
-        state["disk"] = gate
-        if gate == "floor":
-            value["resource_wait"] = "PC cache space is low. Free space before continuing playback."
-            return
-        if str(value.get("resource_wait") or "").startswith("PC cache space is low"):
-            value["resource_wait"] = None
         if now < state["hold_until"]:
             return
         failed = state["failed"]
