@@ -27,6 +27,7 @@ DONOR_MAX_GAP_SECONDS = 36.0       # same value as actor_pipeline.REFERENCE_DONO
 DONOR_PITCH_SEMITONES = 5.0        # same value as actor_pipeline.REFERENCE_DONOR_PITCH_SEMITONES
 DONOR_ADJACENT_SECONDS = 2.0       # a donor this close (or closer) to the borrowing line counts as adjacent in time
 PREFERENCE_VERSION = 'borrow-preference-v1'
+REPLY_PROBE_LIMIT = 6              # short replies per window compared once more over their whole turn (at most 4 embeddings each)
 
 
 def _refined_label(cue):
@@ -198,13 +199,70 @@ def choose_reference_donors(cues, refused_ids, usable, speech_regions, *, max_ga
     return picks
 
 
-def check_reply_donors(cues, picks, turns, refused, reviewed, evidence, similarity, usable):
+def _match_turn_probe(cue, cues, picks, turns, refused, neighbors, similarity, usable):
+    """One more comparison for a short reply, over its complete detector turn.
+
+    recover_short_references already does this for a line without a pick. A
+    line that had a label or pitch pick was only compared on its clipped word
+    span. Require more than that path does: an adjacent, clean full reply with
+    the same raw AND refined label, and a clear lead over nearby other voices.
+    Returns (pick or None, record), or None when nothing was compared.
+    """
+    from .actor_pipeline import short_turn_probe
+    shared = ('unclear', 'overlapped', 'turn_overlap', 'overlap_relaxed', 'overlap_intervals', 'singing', 'nonverbal')
+    cid, label, begin, stop = cue['id'], _refined_label(cue), cue['start'], cue['end']
+
+    def merged(row):
+        return (row.get('voice_source') or {}).get('line_reason') == 'merged_label'
+    if (refused.get(cid) != 'reference_too_short' or not .5 - 1e-6 <= stop - begin < 1 or not label or merged(cue)
+            or cue.get('language') not in ('ru', 'rus') or (cue.get('probability') or 0) < .6
+            or any(cue.get(k) for k in shared)):
+        return None
+    span = short_turn_probe(cue, turns, neighbors, _dominant_raw_label(cue, turns))
+    if tuple(span) == (begin, stop):
+        return None
+
+    def lends(d):
+        own = (d.get('line_reference') or {}).get('source_interval')
+        return bool(own and own[1] - own[0] >= 1.6 and d['id'] not in refused and d['id'] not in picks
+                    and d.get('speaker') == 'line-' + d['id'] and not d.get('isolated_reply') and not merged(d)
+                    and not any(d.get(k) for k in shared) and usable(d)
+                    and not contaminated_reference(d, neighbors, turns))
+    pick = choose_reference_donors(cues, {cid}, lends, turns, strict=True, max_gap=DONOR_ADJACENT_SECONDS,
+                                   neighbor_cues=neighbors).get(cid)
+    if not pick or not pick['same_raw_label'] or pick['label_relation'] != 'same':
+        return None
+    probe, donor = dict(cue, start=span[0], end=span[1]), pick['donor']
+    score = similarity(probe, donor)
+    record = dict(probe_span=list(span), probe_donor=donor['id'],
+                  probe_similarity=round(float(score), 4) if score is not None and math.isfinite(score) else None)
+    if score is None or not .64 <= score <= 1.00001:
+        return None, record
+    # Labels can follow the previous speaker into a reply. The voice itself
+    # must also be clearly closer to the donor than to the others nearby.
+    others = []
+    for d in neighbors:
+        gap = max(0., d['start'] - stop, begin - d['end'])
+        if (d['id'] not in (cid, donor['id']) and d['id'] not in refused and _refined_label(d) != label
+                and gap <= 12 and d['end'] - d['start'] >= 1 and not any(d.get(k) for k in shared)):
+            others.append((gap, d['id'], d))
+    for _, key, other in sorted(others, key=lambda row: row[:2])[:2]:
+        rival = similarity(probe, other)
+        if rival is None or not score - rival >= .12:
+            return None, dict(record, probe_rival=key)
+    return pick, record
+
+
+def check_reply_donors(cues, picks, turns, refused, reviewed, evidence, similarity, usable, neighbors=()):
     """Recheck an unverified loan or isolated reply against the audio that will actually condition it.
 
     A clean-probe match already carries acoustic proof. For label-only or
     pitch-based picks, try up to three strict candidates before retaining
     the original. Never use a reply being checked as another reply's donor.
+    With neighbors (every cue of the window), a short reply whose pick failed
+    gets one comparison over its whole turn, for REPLY_PROBE_LIMIT replies.
     """
+    probes = 0
     decisions = {}
     for cue in cues:
         cid = cue['id']
@@ -236,8 +294,17 @@ def check_reply_donors(cues, picks, turns, refused, reviewed, evidence, similari
             if score is not None and .64 <= score <= 1.00001:
                 picks[cid] = candidate
                 break
+        retried = None
+        # Without a first pick, recover_short_references has already tried this probe.
+        if first and cid not in picks and neighbors and probes < REPLY_PROBE_LIMIT:
+            retried = _match_turn_probe(cue, cues, picks, turns, refused, neighbors, similarity, usable)
+            if retried:
+                probes += 1
+                if retried[0]:
+                    picks[cid] = retried[0]
         decisions[cid] = dict(result='matched' if cid in picks else 'original', similarities=checked,
-                              donor=picks[cid]['donor']['id'] if cid in picks else None)
+                              donor=picks[cid]['donor']['id'] if cid in picks else None,
+                              **(retried[1] if retried else {}))
     return decisions
 
 

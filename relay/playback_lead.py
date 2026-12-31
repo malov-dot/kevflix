@@ -6,6 +6,51 @@ import sqlite3
 
 
 MAX_HEARTBEAT_AGE = 6.0
+STALL_LEAD = 3.0                # a playing TV with less than this left is about to wait for the window being prepared
+
+
+def hold_reason(store, job_id, revision, now):
+    """Why even the short basic speech check must wait: 'seek', 'resource_wait', 'stall', or None.
+
+    seconds() answers 0 both before playback starts and during a seek. Only a
+    fresh session of this dub can hold the check. No session, position 0, a
+    paused TV and an ordinary low lead do not.
+    """
+    if not job_id or revision is None:
+        return None
+    try:
+        live = getattr(store, 'playback_sessions', None)
+        records = live() if live is not None else store.records('sessions')
+        for row in records:
+            session = row['payload']
+            if (session.get('job_id') != job_id or session.get('job_revision') != revision
+                    or session.get('dub') is not True):
+                continue
+            observed, position = session.get('observed'), session.get('position')
+            if not all(type(n) in (int, float) and math.isfinite(n) for n in (now, observed, position)):
+                continue
+            age = now - observed
+            if not 0 <= age <= MAX_HEARTBEAT_AGE:
+                continue
+            if session.get('seek_latch'):
+                return 'seek'
+            if session.get('resource_wait'):
+                return 'resource_wait'
+            if position <= 0 or session.get('paused_intent'):
+                continue
+            if session.get('state') != 'playing':
+                return 'stall'
+            through = session.get('ready_through')
+            if type(through) in (int, float) and math.isfinite(through):
+                duration = session.get('duration')
+                # Everything up to the end of the film is ready: nothing is waiting.
+                if type(duration) in (int, float) and 0 < duration <= through:
+                    continue
+                if through - position - age < STALL_LEAD:
+                    return 'stall'
+    except (AttributeError, KeyError, TypeError, ValueError, OverflowError, sqlite3.Error):
+        return None
+    return None
 
 
 def seconds(store, job_id, revision, now):

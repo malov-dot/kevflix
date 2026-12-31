@@ -191,6 +191,7 @@ class VoiceCheck:
                 with sf.SoundFile(str(path)) as audio:
                     sr = audio.samplerate
                     if not 16000 <= sr <= 192000 or audio.channels > 2:
+                        self.profiles[key] = None
                         return None
                     if audio.frames > sr*6:
                         import numpy as np

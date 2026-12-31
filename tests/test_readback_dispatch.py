@@ -32,7 +32,9 @@ class ReadbackDispatch(unittest.TestCase):
         tools.first_listener=Mock()
         tools.first_listener.transcribe.return_value=([],None)
         tools._listen_first=Mock(return_value=None)
-        _,info=tools.speech('test.wav','en',finished_line=True,beam_size=1)
+        audio=Mock(decode_audio=Mock(return_value=[0.0]*16000))
+        with patch.dict(sys.modules,{'faster_whisper':Mock(audio=audio),'faster_whisper.audio':audio}):
+            _,info=tools.speech('test.wav','en',finished_line=True,beam_size=1)
         self.assertEqual(info['readback_beam_size'],5)
         self.assertEqual(tools.first_listener.transcribe.call_args.kwargs['beam_size'],5)
         self.assertEqual(tools.first_listener.transcribe.call_args.kwargs['temperature'],0.0)

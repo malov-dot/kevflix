@@ -35,8 +35,106 @@ def _participants(tail, english=None):
             and (english is None or re.search(r'\b(?:' + speakers[word] + r')\b', english, re.I))}
 
 
+_MONTHS = 'January February March April May June July August September October November December'.split()
+_MONTH_DAYS = 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
+_DAY_WORDS = ('first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth '
+              'fifteenth sixteenth seventeenth eighteenth nineteenth twentieth twenty-first twenty-second twenty-third '
+              'twenty-fourth twenty-fifth twenty-sixth twenty-seventh twenty-eighth twenty-ninth thirtieth thirty-first').split()
+_RU_MONTHS = 'января февраля марта апреля мая июня июля августа сентября октября ноября декабря'.split()
+_RU_DAYS = dict(zip('перв втор трет четверт пят шест седьм восьм девят десят одиннадцат двенадцат тринадцат четырнадцат '
+                    'пятнадцат шестнадцат семнадцат восемнадцат девятнадцат двадцат тридцат'.split(), [*range(1, 21), 30]))
+
+# Any case of a month name, with or without a day.
+_RU_MONTH = re.compile(r'\b(?:(?:январ|феврал|апрел|июн|июл|сентябр|октябр|ноябр|декабр)(?:ь|я|ю|е|ем)'
+                       r'|(?:март|август)(?:а|у|е|ом)?|ма(?:й|я|ю|е|ем))\b')
+# "5 мая", "5-го мая", "двадцать пятого мая". Not the end of "5-10 мая" or of a larger spoken number.
+_RU_DATE = re.compile(
+    r'(?<![\w.,:/–-])(?<!сорок )(?<!десят )(?<!девяносто )(?<! сто )(?<!сот )'
+    r'(?:(\d{1,2})(?:-?(?:го|ого|е|ое|му|ому))?'
+    r'|(?:(двадцать|тридцать)\s+)?(' + '|'.join(_RU_DAYS) + r')(?:о(?:е|го|му|м)|ым|ье(?:го|му|м)?|ьим))'
+    r'\s+(' + '|'.join(_RU_MONTHS) + r')\b')
+_DAY_NAMES = '|'.join(sorted(_DAY_WORDS, key=len, reverse=True)).replace('-', '[- ]')
+# "March 5", "March the fifth", "5 March", "the 5th of March". The month keeps its capital: "may" and "march" are verbs.
+_EN_DATE = re.compile(
+    r'(?:(?<![\w.,:/$–-])(?i:(?P<before>\d{1,2}(?:st|nd|rd|th)?|(?:' + _DAY_NAMES + r')(?=\s+of\b))\s+(?:of\s+)?)'
+    r'|\b(?P<article>[Aa]n?)\s+)?'
+    r'\b(?P<month>' + '|'.join(_MONTHS) + r')\b'
+    r'(?:\s+(?i:(?:the\s+)?(?P<after>\d{1,2}(?:st|nd|rd|th)?|' + _DAY_NAMES + r'))(?![\w:/%]|[.,–-]\d))?')
+
+
+def _source_dates(source):
+    """{day: month index}, only when every month named belongs to a valid date and no day has two months."""
+    text = source.lower().replace('ё', 'е')
+    matches = list(_RU_DATE.finditer(text))
+    if len(matches) != len(_RU_MONTH.findall(text)):
+        return {}
+    dates = {}
+    for match in matches:
+        number, tens, word, name = match.groups()
+        month = _RU_MONTHS.index(name)
+        day = int(number) if number else _RU_DAYS[word]
+        if tens:
+            if day > 9:
+                return {}
+            day += 20 if tens == 'двадцать' else 30
+        if not 1 <= day <= _MONTH_DAYS[month] or dates.setdefault(day, month) != month:
+            return {}
+    return dates
+
+
+def _english_dates(english):
+    """(match, day, month index) of each date. A month between two possible days is not one."""
+    found = []
+    for match in _EN_DATE.finditer(english):
+        if bool(match['before']) == bool(match['after']):
+            continue
+        day = match['before'] or match['after']
+        digits = re.match(r'\d+', day)
+        found.append((match, int(digits[0]) if digits else _DAY_WORDS.index(day.lower().replace(' ', '-')) + 1,
+                      _MONTHS.index(match['month'])))
+    return found
+
+
+def repair_months(source, english):
+    """Restore the month of an explicit Russian date whose day was translated correctly. Everything else stays."""
+    dates = _source_dates(source)
+    found = _english_dates(english) if dates else []
+    for match, day, month in reversed(found):
+        wanted = dates.get(day)
+        if wanted is None or wanted == month or any(d == day and m != month for _, d, m in found):
+            continue
+        name, start = _MONTHS[wanted], match.start('month')
+        if match['article']:
+            # "a March 5 flight" becomes "an April 5 flight".
+            name = match['article'][0] + ('n ' if name[0] in 'AO' else ' ') + name
+            start = match.start('article')
+        english = english[:start] + name + english[match.end('month'):]
+    return english
+
+
+def repair_dates(sources, rows):
+    """repair_months for the Russian rows, in place. Returns {id: wording before the repair}."""
+    changed = {}
+    for row in rows:
+        source = sources.get(row['id'])
+        if source and source.get('language') in ('ru', 'rus'):
+            english = repair_months(source['text'], row['english'])
+            if english != row['english']:
+                changed[row['id']] = row['english']
+                row['english'] = english
+    return changed
+
+
+def _loses_date(source, english, shorter):
+    dates = _source_dates(source).items()
+    kept = {(day, month) for _, day, month in _english_dates(shorter)}
+    return any((day, month) in dates and (day, month) not in kept for _, day, month in _english_dates(english))
+
+
 def drops_setup(source, english, shorter):
-    """Prevent a timing rewrite from undoing a clause, role or question setup."""
+    """Prevent a timing rewrite from undoing a clause, role, date or question setup."""
+    if _loses_date(source, english, shorter):
+        return True
     # A double object can collapse into a noun compound. Require the same
     # verb stem and both nouns in order with both determiners stripped.
     for verb, recipient, item in re.findall(

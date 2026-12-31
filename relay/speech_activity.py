@@ -74,6 +74,22 @@ ABS_SPEECH_DB = -55.0          # ceiling of the threshold: a frame above this is
 NOISE_FLOOR_DB = -65.0         # lower bound of the threshold: frames at or below this are never speech
 MERGE_JOIN_SECONDS = .002      # merge_intervals joins intervals closer than this (2 ms)
 
+# A first syllable that starts before its word timestamp (sharp_onset). Levels are relative to the word itself.
+ONSET_MIN_LEAD_SECONDS = .05   # a smaller difference is ordinary word-time jitter
+ONSET_MAX_LEAD_SECONDS = .25   # never look for an onset further than this before the word
+ONSET_QUIET_SECONDS = .30      # the residue must stay quiet for this long before the rise
+ONSET_WORD_SECONDS = .14       # the word level is measured over this much of the word
+ONSET_JOIN_SECONDS = .10       # the rise must run on at least this far into the word
+ONSET_DIP_SECONDS = .02        # longest dip inside that run; a longer one separates two sounds (but see the closure below)
+ONSET_ATTACK_SECONDS = .04     # the rise must be complete within this
+ONSET_CONTRAST_DB = 18.0       # quiet = at least this far below the word
+ONSET_RISE_DB = 12.0           # the attack is this far above the quiet, and no further than this below the word
+# One stop consonant between that syllable and the word: the only longer dip that does not separate two sounds.
+ONSET_CLOSURE_SECONDS = .10    # longest closure
+ONSET_SYLLABLE_SECONDS = .08   # the sound before the closure lasts at least this long (not a click)
+ONSET_MATCH_DB = 6.0           # ... and is this close to the level of the word
+ONSET_RESIDUE_DB = 3.0         # decay and release keep the closure this far above the quiet; an empty gap is a pause
+
 
 def _rate(rate):
     value = float(rate)
@@ -316,6 +332,71 @@ def span_activity_intervals(stem, rate, begin, end, origin, **options):
     leaving speech is not). Non-finite samples or invalid geometry raise ValueError. See the module docstring.
     """
     return span_activity_details(stem, rate, begin, end, origin, **options)['intervals']
+
+
+def sharp_onset(stem, rate, word_start, origin, *, lfe_index=None):
+    """Absolute time of a sharp syllable onset shortly before ``word_start`` and contiguous with that word, else None.
+
+    The masks above call residue over -55 dBFS speech, which is safe for removal but cannot show where a voice begins.
+    This check compares 10 ms levels with the word's own level instead and changes no mask. Walking back from inside the
+    word, the sound must stay above ``word level - ONSET_CONTRAST_DB`` to its onset, the ONSET_QUIET_SECONDS before that
+    must all be below it, and the level must jump by ONSET_RISE_DB within ONSET_ATTACK_SECONDS. A separate sound before
+    the word, a slow swell, a loud background or too little audio gives None. Non-finite samples raise ValueError.
+
+    When the sound reaches back only to the word's own timestamp, one stop closure (at most ONSET_CLOSURE_SECONDS) may lie
+    between it and a first syllable. That syllable must last, match the word's level and leave some decay or release in
+    the closure; the quiet and the jump are then required before the syllable.
+    """
+    rate = _rate(rate)
+    stem = _check_stem(stem)
+    word_start, origin = _seconds(word_start, 'word_start'), _seconds(origin, 'origin')
+    def blocks(seconds):
+        return int(round(seconds / FRAME_SECONDS))
+    hop = _hop(rate)
+    quiet_blocks, max_lead = blocks(ONSET_QUIET_SECONDS), blocks(ONSET_MAX_LEAD_SECONDS)
+    word = max_lead + quiet_blocks + 1                 # index of the word's first block
+    origin_sample = round(origin * rate)
+    left = round(word_start * rate) - origin_sample - word * hop
+    right = left + (word + blocks(ONSET_WORD_SECONDS)) * hop
+    if left < 0 or right > len(stem):
+        return None
+    db = np.maximum(20 * np.log10(_frame_rms(_stem_window(stem, left, right, lfe_index), hop) + 1e-9), FLOOR_DB)
+    spoken = float(np.percentile(db[word:], 75))
+    if spoken <= ABS_SPEECH_DB:
+        return None
+    ceiling = spoken - ONSET_CONTRAST_DB
+    min_lead, dip = blocks(ONSET_MIN_LEAD_SECONDS), blocks(ONSET_DIP_SECONDS)
+    def run_start(onset):
+        for index in range(onset - 1, -1, -1):
+            if db[index] > ceiling:
+                onset = index
+            elif onset - index > dip:
+                break
+        return onset
+    onset = run_start(word + blocks(ONSET_JOIN_SECONDS))
+    closure = None
+    if -dip <= word - onset < min_lead:
+        stop = onset
+        while stop > 0 and db[stop - 1] <= ceiling:
+            stop -= 1
+        first = run_start(stop)
+        if (onset - stop > blocks(ONSET_CLOSURE_SECONDS) or stop - first < blocks(ONSET_SYLLABLE_SECONDS)
+                or abs(float(np.percentile(db[first:stop], 75)) - spoken) > ONSET_MATCH_DB):
+            return None
+        closure, onset = db[stop:onset], first
+    if not min_lead <= word - onset <= max_lead:
+        return None
+    # The block touching the onset may already hold a little of the rise.
+    before = db[onset - 1 - quiet_blocks:onset - 1]
+    quiet = float(before.max())
+    attack = float(db[onset:onset + blocks(ONSET_ATTACK_SECONDS)].max())
+    if quiet > ceiling or attack < max(quiet, spoken - 2 * ONSET_RISE_DB) + ONSET_RISE_DB:
+        return None
+    if closure is not None:
+        residue, background = (10 * np.log10(np.mean(10 ** (levels / 10))) for levels in (closure, before))
+        if residue < background + ONSET_RESIDUE_DB:
+            return None
+    return (origin_sample + left + onset * hop) / rate
 
 
 def merge_intervals(intervals, join_gap=MERGE_JOIN_SECONDS):

@@ -132,6 +132,54 @@ def _continuation(cue, prior, render_start, window_cut=None):
     return None
 
 
+def _suffix_continuation(cue, prior, render_start, window, cues, committed):
+    """Find new words after a take that began before this analysis could hear it.
+
+    Only the end of the earlier source is audible here, so its start cannot be
+    compared. Every word heard before the cut must instead be the unique end
+    of the recorded source, finishing at the recorded time.
+    """
+    if render_start is None or len(prior) != 1 or not cue['start'] < render_start < cue['end']:
+        return None
+    take = prior[0]
+    origin, render_end, _ = window
+    begin, boundary = take.get('source_start'), take.get('source_end')
+    text = (take.get('source_text') or '').strip()
+    if (begin is None or boundary is None or take.get('end') is None
+            or not begin < origin <= cue['start'] <= origin + .6
+            or not text.endswith((',', ';', ':', '،', '؛'))):
+        return None
+    source = re.findall(r'\w+', text.casefold())
+    words = cue.get('words') or []
+    spoken = [re.findall(r'\w+', w['text'].casefold()) for w in words]
+    heard = []
+    for i, word in enumerate(words):
+        heard.extend(spoken[i])
+        if (4 <= len(heard) < len(source) and heard == source[-len(heard):]
+                and abs(word['end'] - boundary) <= .15 and word['end'] - cue['start'] >= 1):
+            break
+    else:
+        return None
+    # A repeated phrase could align in more than one place.
+    def places(tokens):
+        return sum(tokens[j:j+len(heard)] == heard for j in range(len(tokens)-len(heard)+1))
+    if places(source) != 1 or places([t for part in spoken for t in part]) != 1:
+        return None
+    # A separate punctuation token still belongs to the earlier clause.
+    cut = next((j for j in range(i+1, len(words)) if spoken[j]), None)
+    if cut is None:
+        return None
+    onset = words[cut]['start']
+    if (not max(boundary, take['end'], render_start) <= onset < render_end or cue['end'] - onset < .65
+            or any(a < onset and b > cue['start'] for a,b in cue.get('overlap_intervals', ()))
+            or any(c is not cue and c['start'] < cue['end'] - .05 and c['end'] > cue['start'] + .05 for c in cues)
+            # A committed take can play over the new words even if its source does not.
+            or any(t is not take and t.get('start', t.get('source_start')) < cue['end']
+                   and t.get('end', t.get('source_end')) > onset for t in committed)):
+        return None
+    return cut
+
+
 def _unmarked_break(cue, words, compare, turns, pitch):
     """Look for an independent speaker change where ASR missed punctuation.
 
@@ -247,7 +295,7 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
         words = cue.get('words') or []
         prior = [t for t in committed if t.get('source_start', t.get('start')) < cue['end']
                  and t.get('source_end', t.get('end')) > cue['start']]
-        window_cut = None
+        window_cut = recovered = None
         if window:
             if not prior:
                 prior = [t for t in prepared if t['source_start'] < cue['end'] and t['source_end'] > cue['start']]
@@ -256,6 +304,8 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
                     continue
             window_cut = (_measured_break(cue, prior, render_start) if prior
                           else _window_break(cue, render_start, window))
+            if prior and window_cut is None:
+                window_cut = recovered = _suffix_continuation(cue, prior, render_start, window, cues, committed)
             # Record a whole, unsplit line at the analysis edge too. A new
             # comma in a second reading cannot move that decision earlier.
             if (revision is not None and not prior and render_start <= cue['start'] < window[1] < cue['end']
@@ -266,7 +316,7 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
             continue
         if prior:
             # Keep prior takes immutable. Never detach a tail underneath one.
-            cut = _continuation(cue, prior, render_start, window_cut)
+            cut = recovered or _continuation(cue, prior, render_start, window_cut)
             if not russian and cut != window_cut:
                 cut = None
         elif window_cut:
@@ -284,6 +334,12 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
             if spaced:
                 return ' '.join(w['text'].strip() for w in part)
             return ''.join(w['text'] for w in part).strip()
+        reproduced = text_of(words) == cue['text'].strip()
+        if recovered and not reproduced:
+            # A hyphenated word can be timed as two tokens. The words must
+            # still agree, and the new speech must match the text exactly.
+            reproduced = (re.findall(r'\w+', text_of(words)) == re.findall(r'\w+', cue['text'])
+                          and cue['text'].strip().endswith(text_of(words[recovered:])))
         if (type(cut) is not int or not 0 < cut < len(words) or cue['id'] in blocked
                 or cue.get('basis') != 'audio'
                 or cue.get('caption_index') is not None or any(cue.get(k) for k in
@@ -294,7 +350,7 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
                 or any(a['end'] > b['start'] for a, b in zip(words, words[1:]))
                 or abs(words[0]['start'] - cue['start']) > .01 or abs(words[-1]['end'] - cue['end']) > .01
                 or min(words[cut-1]['end'] - cue['start'], cue['end'] - words[cut]['start']) < .35
-                or text_of(words) != cue['text'].strip()):
+                or not reproduced):
             result.append(cue)
             continue
         for part in (words[:cut], words[cut:]):

@@ -4,14 +4,35 @@ from pathlib import Path
 import re
 from statistics import median
 import tempfile
+import time
 
 from .process import Cancelled
+from .russian_speech import WORD_PROBABILITY
 from .word_review import isolated, token
 
 
 _UNSAFE = ('singing', 'nonverbal', 'overlapped', 'unclear', 'recognition_pass')
 _NUMBER = re.compile(r'(?:ноль|нуль|один|одна|одно|два|две|три|четыре|пять|шесть|семь|восемь|девять|'
                      r'десят|двадц|тридц|сорок|пятнадц|сто|тысяч|миллион|полтор|перв|втор|трет)')
+
+# Basic gap check: several clips share one call of the resident recognizer (one piece of at most 22 s).
+_BATCH_SECONDS = 20.
+_BATCH_EDGE = .3
+_BATCH_SILENCE = 1.3        # longer than the pause that ends a recognized line
+_BASIC_SECONDS = 4.         # wall time for later batches when the TV has no spare lead
+_ISOLATED_CALLS = 4         # extra calls per window for clips whose words got impossible times in a batch
+_REPEAT_SECONDS = 2.5       # the same words this close to a recognized line are its echo
+
+
+def _raise_hold(error):
+    """An optional reading may fail. Cancellation, claim fencing and resource holds still win."""
+    seen = set()
+    cause = error
+    while cause is not None and id(cause) not in seen:
+        seen.add(id(cause))
+        if isinstance(cause, (Cancelled, MemoryError)) or getattr(cause, 'fault_kind', None) in ('cancelled','resource'):
+            raise cause
+        cause = cause.__cause__ or cause.__context__
 
 
 def _lexical(word):
@@ -105,14 +126,8 @@ def recover(segments, turns, origin, render_start, render_end, duration, reread,
             return segments, [check]
         a, b = max(0.,left['start']-.38), min(duration,right['end']+.38)
         second = _reading(_original(original, rate, a, b, folder, client), a, left, target, right)
-    except Exception as error:  # optional reread; cancellation, claim fencing and resource holds still win
-        seen = set()
-        cause = error
-        while cause is not None and id(cause) not in seen:
-            seen.add(id(cause))
-            if isinstance(cause, (Cancelled, MemoryError)) or getattr(cause, 'fault_kind', None) in ('cancelled','resource'):
-                raise cause
-            cause = cause.__cause__ or cause.__context__
+    except Exception as error:  # optional reread
+        _raise_hold(error)
         check['error'] = type(error).__name__
         return segments, [check]
     if (not second or list(map(token, first)) != list(map(token, second))
@@ -128,6 +143,20 @@ def recover(segments, turns, origin, render_start, render_end, duration, reread,
                      recognition_pass='source-crosscheck')
     check.update(adopted=True, before=token(target), after=' '.join(map(token, first)))
     return result, [check]
+
+
+def _pieces(group, rms):
+    """Cover all of a burst with clips of at most 5 s, cut at quiet frames.
+    Yields (begin, finish, frames), in seconds from the first frame.
+    """
+    first,last=int(group[0]),int(group[-1])
+    begin=first*.1-.2
+    while last*.1+.4-begin>5.+1e-6:
+        low,high=first+22,min(first+44,last-12)
+        cut=low+int(rms[low:high+1].argmin())
+        yield begin,(cut+1)*.1,group[(group>=first)&(group<=cut)]
+        first,begin=cut,cut*.1
+    yield begin,last*.1+.4,group[group>=first]
 
 
 def acoustic_gaps(segments, vocals, rate, origin, start, end):
@@ -154,12 +183,11 @@ def acoustic_gaps(segments, vocals, rate, origin, start, end):
                 for group in np.split(hits,np.flatnonzero(np.diff(hits)>4)+1):
                     if len(group)<5:
                         continue
-                    peak=int(group[np.argmax(rms[group])])
-                    begin=max(left,left+group[0]*.1-.2,left+peak*.1-2.5)
-                    finish=min(stop,left+group[-1]*.1+.4,begin+5.)
-                    power=float(np.mean(rms[group]**2))
-                    if finish-begin>=1.2 and power>=.00012:
-                        candidates.append((power,float(begin),float(finish)))
+                    for lead,tail,frames in _pieces(group,rms):
+                        begin,finish=max(left,left+lead),min(stop,left+tail)
+                        power=float(np.mean(rms[frames]**2)) if len(frames) else 0.
+                        if finish-begin>=1.2 and power>=.00012:
+                            candidates.append((power,float(begin),float(finish)))
         left=max(left,b)
         if left>=right:
             break
@@ -188,35 +216,322 @@ def _gap_reading(rows, duration):
     return words
 
 
+def _same_words(first, second):
+    return len(first)==len(second) and not any(
+        token(x)!=token(y) or abs(x['start']-y['start'])>.24 or abs(x['end']-y['end'])>.24
+        for x,y in zip(first,second))
+
+
+def _batches(gaps):
+    """Pack clips for shared recognizer calls, strongest first."""
+    batches,used=[],0.
+    for a,b in gaps:
+        need=b-a+_BATCH_SILENCE
+        if not batches or used+need>_BATCH_SECONDS:
+            batches.append([])
+            used=_BATCH_EDGE
+        batches[-1].append((a,b))
+        used+=need
+    return batches
+
+
+def _clip(audio, rate, a, b, isolated_voice):
+    """One gap as mono 16 kHz samples, or None when it holds no usable sound."""
+    import numpy as np
+    from scipy.signal import resample_poly
+
+    part=audio[round(a*rate):round(b*rate)]
+    if not len(part) or not np.isfinite(part).all():
+        return None
+    # A downmix can cancel the isolated voice. Take its strongest channel.
+    mono=part[:,int(np.argmax(np.mean(part**2,axis=0)))] if isolated_voice else part.mean(axis=1)
+    if np.max(np.abs(mono))<1e-4:
+        return None
+    return resample_poly(mono,1,rate//16000).astype('float32')
+
+
+def _batch_reading(audio, rate, gaps, folder, client, isolated_voice):
+    """Read all the clips in ONE call. Returns (found, odd).
+    found: recognizer rows for each gap, with times from the start of its own clip.
+    odd: (word, {gap index: [start, end]}) for each word that does not lie inside
+    one clip, with the clips it touches in time order.
+    """
+    import numpy as np
+    import soundfile as sf
+
+    edge,silence=(np.zeros(round(n*16000),dtype='float32') for n in (_BATCH_EDGE,_BATCH_SILENCE))
+    parts,offsets,size=[edge],[],len(edge)
+    ramp=np.linspace(0.,1.,160,dtype='float32')
+    for a,b in gaps:
+        clip=_clip(audio,rate,a,b,isolated_voice)
+        if clip is None:
+            offsets.append(None)
+            continue
+        clip=clip*min(8.,.5/float(np.max(np.abs(clip))))
+        clip[:160]*=ramp
+        clip[-160:]*=ramp[::-1]
+        offsets.append(size/16000)
+        parts+=[clip,silence]
+        size+=len(clip)+len(silence)
+    found,odd=[[] for _ in gaps],[]
+    if len(parts)==1:
+        return found,odd
+    with tempfile.TemporaryDirectory(dir=folder, prefix='gaps-') as tmp:
+        path=Path(tmp)/'clips.wav'
+        sf.write(str(path),np.concatenate(parts),16000,subtype='PCM_16')
+        rows,info=client.speech(path,'ru',vad=False)
+    if info.get('language')!='ru':
+        return found,odd
+    clips=[(i,offset,offset+b-a) for i,((a,b),offset) in enumerate(zip(gaps,offsets)) if offset is not None]
+    for row in rows:
+        inside={}
+        for word in row.get('words') or ():
+            begin,stop=word['start'],word['end']
+            home=next((i for i,low,high in clips if low-1e-6<=begin<stop<=high+.01),None)
+            if home is not None:
+                inside.setdefault(home,[]).append(dict(word,start=begin-offsets[home],end=stop-offsets[home]))
+                continue
+            # The recognizer can stretch one word across the silence into another
+            # clip. Its middle says nothing about where it was spoken.
+            touched=([c for c in clips if c[1]-_BATCH_EDGE<stop and c[2]+_BATCH_EDGE>begin]
+                     or [min(clips,key=lambda c:max(c[1]-begin,begin-c[2]))])
+            odd.append((word,{i:[round(float(begin-low),3),round(float(stop-low),3)] for i,low,_ in touched}))
+        for i,words in inside.items():
+            found[i].append(dict(row,start=words[0]['start'],end=words[-1]['end'],words=words,
+                                 text=' '.join(w['text'].strip() for w in words)))
+    return found,odd
+
+
+def _refusal(words, a, voice, turns, origin, segments):
+    """Why two agreeing readings are still not adopted without the sound classifier."""
+    from .nonverbal import CHANT_TONE_RUN_SUPPORT_S, TONE_SHARE_MIN, audio_features
+    begin,stop=words[0]['start'],words[-1]['end']
+    if begin<.08:
+        return 'cut_word'
+    spans=[(max(origin+a+begin,t['start']),min(origin+a+stop,t['end']),t.get('speaker')) for t in turns]
+    if any(x[2]!=y[2] and min(x[1],y[1])-max(x[0],y[0])>.12 for i,x in enumerate(spans) for y in spans[i+1:]):
+        return 'overlapping_speakers'
+    said=list(map(token,words))
+    for seg in segments:
+        near=[token(w) for w in seg.get('words') or [dict(text=t) for t in seg['text'].split()]]
+        if (0<=a+begin-seg['end']<=_REPEAT_SECONDS and near[-len(said):]==said
+                or 0<=seg['start']-a-stop<=_REPEAT_SECONDS and near[:len(said)]==said):
+            return 'repeats_neighbour'
+    tone=audio_features(voice[round(begin*16000):round(stop*16000)],16000)
+    if not tone or tone['voiced_s']<.15:
+        return 'no_voice'
+    if (tone['tone_run_s']>=CHANT_TONE_RUN_SUPPORT_S
+            or (tone['tone_share']>=TONE_SHARE_MIN and tone['voiced_s']>=1.)):
+        return 'sustained_pitch'
+
+
+def _basic_check(segments, gaps, vocals, original, rate, origin, turns, reread, folder, client, available, hold):
+    """Read gaps that playback lead could not pay for, before they are published.
+    Only the resident recognizer is used: no classifier and no other model.
+    The first batch always runs unless the TV is seeking or stalled. A clip whose
+    words got impossible times in a batch is read again by itself, a few at most.
+    """
+    from .nonverbal import nonverbal_reason
+    from .asr_rescue import merge_rescue
+    checks=[]
+    known=[w.get('probability') for s in segments for w in s.get('words') or ()]
+    # A failed Russian recognizer answers through Whisper, which may not be loaded.
+    stopped='recognizer_unavailable' if known and WORD_PROBABILITY not in known else None
+    started,longest=time.monotonic(),0.
+    alone,calls,slowest=[],0,0.
+
+    def first_words(row, gap, own):
+        words=_gap_reading(own,gap[1]-gap[0])
+        if not words:
+            row['result']='unclear_reading' if own else 'nothing_heard'
+        elif nonverbal_reason(' '.join(w['text'].strip() for w in words)):
+            row['result']='nonverbal'
+        else:
+            return words
+
+    def settle(row, gap, own, words, other):
+        nonlocal segments
+        a,b=gap
+        second=_gap_reading(other,b-a)
+        if not second or not _same_words(words,second):
+            row['result']='no_consensus'
+            return
+        refused=_refusal(words,a,_clip(vocals,rate,a,b,True),turns,origin,segments)
+        if refused:
+            row['result']=refused
+            return
+        segments,added=merge_rescue(segments,own,a,label='acoustic_gap')
+        row.update(result='agreed' if added else 'already_covered',added=added)
+
+    def read_alone(row, gap):
+        nonlocal stopped,calls
+        a,b=gap
+        own=words=None
+        for name in ('isolated_vocals','isolated_original'):
+            reason=stopped or hold()
+            if reason:
+                row['recheck']=reason
+                return
+            row['basis']='isolated'
+            calls+=1
+            try:
+                heard=(reread(a,b,False) if name=='isolated_vocals'
+                       else _original(original,rate,a,b,folder,client))
+            except Exception as error:  # optional reading
+                _raise_hold(error)
+                stopped='recognizer_unavailable'
+                row.update(result='error',error=type(error).__name__)
+                return
+            row['passes'].append(name)
+            if any(w.get('probability')!=WORD_PROBABILITY for r in heard for w in r.get('words') or ()):
+                stopped=row['result']='recognizer_unavailable'
+                return
+            if name=='isolated_original':
+                settle(row,gap,own,words,heard)
+                return
+            own,words=heard,first_words(row,gap,heard)
+            if not words:
+                return
+
+    def read(audio, batch, rows, name):
+        nonlocal stopped
+        try:
+            found,odd=_batch_reading(audio,rate,batch,folder,client,name=='vocals')
+        except Exception as error:  # optional reading
+            _raise_hold(error)
+            stopped='recognizer_unavailable'
+            for row in rows:
+                row.update(result='error',error=type(error).__name__)
+            return None
+        for row in rows:
+            row['passes'].append(name)
+        heard=[w for own in found for r in own for w in r['words']]+[w for w,_ in odd]
+        if any(w.get('probability')!=WORD_PROBABILITY for w in heard):
+            stopped='recognizer_unavailable'
+            for row in rows:
+                row['result']=stopped
+            return None
+        # Clips where such a word begins come first.
+        for i in dict.fromkeys([next(iter(spans)) for _,spans in odd]+[i for _,spans in odd for i in spans]):
+            rows[i].update(result='impossible_timing',batch_timing=[spans[i] for _,spans in odd if i in spans])
+            alone.append((rows[i],batch[i]))
+        return found
+
+    for number,batch in enumerate(_batches(gaps)):
+        rows=[dict(kind='acoustic_gap',start=a,stop=b,added=0,basis='batched',passes=[]) for a,b in batch]
+        checks.extend(rows)
+        begun=time.monotonic()
+        reason=stopped or hold()
+        if not reason and number and begun-started+longest>_BASIC_SECONDS and not available():
+            reason='time_limit'
+        if reason:
+            for row in rows:
+                row['result']=reason
+            continue
+        heard=read(vocals,batch,rows,'vocals')
+        if heard is None:
+            continue
+        ready=[]
+        for row,gap,own in zip(rows,batch,heard):
+            words=None if 'batch_timing' in row else first_words(row,gap,own)
+            if words:
+                ready.append((row,gap,own,words))
+        if ready:
+            reason=hold()
+            again=None
+            if reason:
+                for row,*_ in ready:
+                    row['result']=reason
+            else:
+                again=read(original,[gap for _,gap,_,_ in ready],[row for row,*_ in ready],'original')
+            for (row,gap,own,words),other in zip(ready,again or ()):
+                if 'batch_timing' not in row:
+                    settle(row,gap,own,words,other)
+        longest=max(longest,time.monotonic()-begun)
+        while alone:
+            row,gap=alone.pop(0)
+            begun=time.monotonic()
+            if calls+2>_ISOLATED_CALLS:
+                row['recheck']='call_limit'
+            elif begun-started+slowest>_BASIC_SECONDS and not available():
+                row['recheck']='time_limit'
+            else:
+                read_alone(row,gap)
+                row['recheck_seconds']=round(time.monotonic()-begun,3)
+                slowest=max(slowest,time.monotonic()-begun)
+    return segments,checks
+
+
+def _coverage(gaps, checks, seconds):
+    """How much of the candidate sound was really read, and why the rest was not."""
+    rows=[c for c in checks if 'start' in c]
+    def count(*names):
+        return sum(any(name in c.get('passes',()) for name in names) for c in rows)
+    skipped,unread={},{}
+    for c in rows:
+        if not c.get('passes'):
+            skipped[c['result']]=skipped.get(c['result'],0)+1
+        if c.get('recheck'):
+            unread[c['recheck']]=unread.get(c['recheck'],0)+1
+    return dict(kind='acoustic_gap_coverage',candidates=len(gaps),vocals_checked=count('vocals'),
+                original_checked=count('original','isolated_original'),
+                adopted=sum(c['added']>0 for c in rows),skipped=skipped,
+                impossible_timing=sum('batch_timing' in c for c in rows),
+                isolated=count('isolated_vocals'),recheck_skipped=unread,
+                candidate_seconds=round(sum(b-a for a,b in gaps),3),
+                checked_seconds=round(sum(c['stop']-c['start'] for c in rows if c.get('passes')),3),
+                seconds=round(seconds,3))
+
+
 def recover_unheard(segments, vocals, original, rate, origin, start, end, analysis_wav,
-                     reread, folder, client, available):
+                     reread, folder, client, available, *, hold=None, turns=()):
     """Check an acoustic gap against the isolated voice AND original mix.
     Never label music or crowd noise as dialogue from one ASR response.
+
+    hold: returns why no work may run now (seek, stall) or None. With it, the
+    gaps that measured lead cannot pay for get the batched basic check, and a
+    coverage row is recorded. Without it they are only reported as low_lead.
     """
     from .nonverbal import SING_LABELS, nonverbal_reason
     from .asr_rescue import merge_rescue
     if rate!=48000 or original is None or vocals is None or original.shape!=vocals.shape:
-        return segments,[]
+        return segments,[] if hold is None else [dict(kind='acoustic_gap',result='unsupported_audio')]
+    stamp=time.monotonic()
     gaps=acoustic_gaps(segments,vocals,rate,origin,start,end)
     if not gaps:
-        return segments,[]
-    checks=[]
-    # Classification and both recognition passes draw from measured lead.
+        return segments,[] if hold is None else [_coverage(gaps,[],time.monotonic()-stamp)]
+    checks,deferred=[],[]
+    # Classification and its recognition passes draw from measured lead.
     # Never queue these optional requests on a cold start, seek or stall.
     def classified():
         # Bound the work between playback checks, not the number of gaps
         # that can be reviewed while the renderer is ahead.
         for offset in range(0,len(gaps),3):
             if not available():
-                checks.append(dict(kind='acoustic_gap',result='low_lead',
-                                   candidates=len(gaps)-offset,added=0))
+                if hold is None:
+                    checks.append(dict(kind='acoustic_gap',result='low_lead',
+                                       candidates=len(gaps)-offset,added=0))
+                else:
+                    deferred.extend(gaps[offset:])
                 return
             intervals=gaps[offset:offset+3]
-            events=client.audio_events(analysis_wav,intervals)
+            try:
+                events=client.audio_events(analysis_wav,intervals)
+            except Exception as error:
+                if hold is None:
+                    raise
+                _raise_hold(error)
+                checks.append(dict(kind='acoustic_gap',result='classifier_error',error=type(error).__name__))
+                events=None
             if not events:
+                if hold is not None:
+                    deferred.extend(gaps[offset:])
                 return
             yield from zip(intervals,events)
     for (a,b),labels in classified():
+        if hold is not None and not labels:
+            deferred.append((a,b))      # no classifier installed: no verdict either way
+            continue
         check=dict(kind='acoustic_gap',start=a,stop=b,added=0)
         checks.append(check)
         if (not labels or labels.get('Speech',0)<.40 or labels.get('Music',0)>.20
@@ -225,20 +540,31 @@ def recover_unheard(segments, vocals, original, rate, origin, start, end, analys
             continue
         if not available():
             check['result']='low_lead'
+            if hold is not None:
+                checks.remove(check)
+                deferred.append((a,b))
             continue
-        check.update(attempted=True,result='no_consensus')
+        check.update(attempted=True,result='no_consensus',passes=['vocals'])
         rows=reread(a,b,False)
         words=_gap_reading(rows,b-a)
         if not words or nonverbal_reason(' '.join(w['text'].strip() for w in words)):
             continue
         if not available():
             check['result']='low_lead'
+            if hold is not None:
+                checks.remove(check)
+                deferred.append((a,b))
             continue
+        check['passes'].append('original')
         second=_gap_reading(_original(original,rate,a,b,folder,client),b-a)
-        if not second or len(words)!=len(second) or any(
-                token(x)!=token(y) or abs(x['start']-y['start'])>.24 or abs(x['end']-y['end'])>.24
-                for x,y in zip(words,second)):
+        if not second or not _same_words(words,second):
             continue
         segments,added=merge_rescue(segments,rows,a,label='acoustic_gap')
         check.update(result='agreed',added=added)
+    if hold is not None:
+        if deferred:
+            segments,basic=_basic_check(segments,deferred,vocals,original,rate,origin,turns,reread,folder,
+                                        client,available,hold)
+            checks.extend(basic)
+        checks.append(_coverage(gaps,checks,time.monotonic()-stamp))
     return segments,checks

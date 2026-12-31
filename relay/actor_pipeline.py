@@ -585,6 +585,15 @@ def review_budget(store, job_id, revision, start, end, enabled):
     return available
 
 
+def gap_hold(store, job_id, revision, owner):
+    """Why the basic missed-speech check may not run now (seek, stall), or None. Cancellation raises."""
+    from .playback_lead import hold_reason
+    def held():
+        owner.check()
+        return hold_reason(store,job_id,revision,time.time())
+    return held
+
+
 def caption_reserve(store, job_id, revision, now):
     """No extra translator work at startup, on stale heartbeats or near a stall."""
     import sqlite3
@@ -655,6 +664,9 @@ def translate_original_dialogue(rows, extra, cues, translate, report, *, batched
                     or (row['language'] in ('ru','rus') and
                         (russian.problem(source, english) or russian.says_more(source, english)))):
                 continue
+            if row['language'] in ('ru','rus'):
+                from . import dialogue_review
+                english = dialogue_review.repair_months(source, english)
             display[row['id']] = english
         if display:
             report['original_dialogue_english'] = display
@@ -732,6 +744,13 @@ def keeps_the_line(source,english,shorter,language='ru'):
             and ('?' not in english or '?' in shorter) and not rewording_changes(english,shorter)
             and (language not in ('ru','rus') or
                  (not russian.problem(source,shorter) and not russian.lost_detail(english,shorter))))
+
+
+def shorter_russian(source,english,shorter):
+    """The shorter wording of a Russian line with the months of its dates checked, or None when it loses part of the line."""
+    from . import dialogue_review
+    shorter=dialogue_review.repair_months(source,russian.short_question(source,english,shorter))
+    return shorter if keeps_the_line(source,english,shorter) else None
 
 
 def shorter_spoken_budget(english,seconds,window):
@@ -902,7 +921,35 @@ def fit_clear_fast_speech(path, receipt, *, text, span, window, lead, cfg, check
     return take[0], dict(take[1], paced_before_retry=True, paced_pitch_delta_st=final_delta)
 
 
-def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS,shorten_first=False,pitch_distance=None,repair_failed_voice=False,review_pitch=None):
+def voice_rescue_text(english):
+    """The same words with only the closing punctuation changed, or None without words. The engine samples a different reading
+    for it on an already approved seed; a question stays a question."""
+    text=str(english or '').strip()
+    body=text.rstrip('.!?…')
+    end=text[len(body):]
+    body=body.rstrip(' ,;:-–—')
+    if not _tail_tokens(body):return None
+    if '?' in end:return body+('...?' if end=='?' else '?')
+    return body+('...' if end=='.' else '.')
+
+
+def take_verdict(cue,path,receipt,*,read,voice_check=None,voice_first=False):
+    """The check(path,receipt) verdict of choose_take. read() -> the readback entry of this take (the slow part). With
+    voice_first a take with a voice fault is not read back: choose_take never publishes it, whatever its words."""
+    problem=voice_check.issue(cue,path,receipt) if voice_check else None
+    if problem and voice_first:
+        return {'critical':True,'voice_issue':problem,'readback_skipped':True}
+    entry=read()
+    # 'readback' + 'intended' let choose_take check that the LAST words of the line were actually spoken (a take that stops early
+    # passes the word-error gate at .25 when only one word is missing)
+    return {'critical':bool(entry['critical_readback_issues'] or problem),'voice_issue':problem,
+            'voice_unmeasured':bool(voice_check and not voice_check.measured(path,receipt)),
+            'review_voicing':bool(voice_check and voice_check.review(cue,path,receipt)),
+            'error':entry['readback_word_error'],
+            'readback':entry['readback'],'intended':receipt.get('requested_text') or cue['english']}
+
+
+def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS,shorten_first=False,pitch_distance=None,repair_failed_voice=False,review_pitch=None,rescue_budget=None):
     """(path,receipt) is a take already passed through fit_rendered_take. It is accepted when it fits `window` and, if a
     `check(path,receipt) -> {'critical': bool, 'error': float}` (readback) is given, reads back with no critical change, an
     ordinary word error <= READBACK_ORDINARY_ERROR and, when the verdict also carries the readback transcript
@@ -916,6 +963,8 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
     accepted the best attempt is kept: no critical readback change and not unintelligible, then fitting the slot, then
     clear speech, then its last word heard, then a natural pace (tempo fit <= PREFERRED_FIT_FACTOR), then the LOWEST tempo
     factor. For tied fallback takes with a known line span, prefer lower word error then the closest ending.
+    When the first take has a voice fault and no attempt is safe, rescue_budget(cost_seconds) -> bool may allow ONE more take
+    of the same words (voice_rescue_text) on the first take's seed, judged like every other attempt.
     A retry failing with an error `recoverable` accepts leaves the attempts so far; cancellation, resource
     waits and every other error propagate. A changed result records every attempt in receipt['seed_retry'] (seed, seconds,
     overrun, critical, error, factor, fast, accepted, plus text / tail_ok / tail_missing when they apply)."""
@@ -928,6 +977,8 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         if verdict.get('voice_issue'):
             entry['voice_issue']=verdict['voice_issue']
             entry['critical']=True
+        if verdict.get('readback_skipped'):
+            entry['readback_skipped']=True      # 'error' was not measured
         if repair_failed_voice and (got[1].get('pitch_burst') or verdict.get('review_voicing')):
             entry['pitch_burst']=True
         if verdict.get('voice_unmeasured'):
@@ -960,14 +1011,22 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         return entry
     primary=receipt.get('requested_seed',42)
     attempts=[(judge(primary,(path,receipt)),(path,receipt),None)]
-    def attempt(seed,text=None):
-        try:got=fit(*(render(seed) if text is None else render(seed,text)))
+    def attempt(seed,text=None,varied=None):
+        spoken=text if varied is None else varied
+        try:got=fit(*(render(seed) if spoken is None else render(seed,spoken)))
         except Exception as error:
             if not recoverable(error):raise
             attempts.append(({'seed':seed,'error':type(error).__name__,'accepted':False,'unusable':True,
-                              **({'text':text} if text is not None else {})},None,text))
+                              **({'text':text} if text is not None else {}),
+                              **({'voice_rescue':varied} if varied is not None else {})},None,text))
             return False
+        if varied is not None:
+            # Same words: the line keeps its own text, as on a seed retry, and
+            # the receipt records the punctuation that was rendered.
+            kept={key:receipt['requested_text'] for key in ('requested_text','text') if got[1].get(key)==varied}
+            got=got[0],dict(got[1],**kept,voice_rescue={'text':varied})
         judged=judge(seed,got,text)
+        if varied is not None:judged['voice_rescue']=varied
         if initial.get('voice_issue') and (judged.get('voice_unmeasured') or judged.get('tail_ok') is not True):
             judged['accepted']=False
         attempts.append((judged,got,text))
@@ -1030,6 +1089,15 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         try_shorter()
         usable=[item for item in attempts if item[1] is not None]
     usable=[item for item in usable if not item[0].get('shortening_unverified')]
+    # Last step before the original voice: one more reading by the same actor.
+    # Useless when no take fits the slot, and only with spare playback lead
+    # (asked last, because asking reserves it).
+    if (rescue_budget and initial.get('voice_issue') and not any(safe_voice(item[0]) for item in usable)
+            and any(not item[0]['overrun'] for item in usable)):
+        varied=voice_rescue_text(receipt.get('requested_text'))
+        if varied and rescue_budget(max(.75,window*.4)):
+            attempt(primary,varied=varied)
+            if attempts[-1][1] is not None:usable.append(attempts[-1])
     accepted=[item for item in usable if item[0]['accepted']]
     target=min(window,line_span) if line_span is not None and 0<line_span<math.inf else None
     # A clean-sounding retry is no substitute if words went missing. Never
@@ -3689,10 +3757,12 @@ class ActorPipeline:
                                                             reread,next_pause=pause)
                 russian_checks.extend(edge_checks)
             if isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id'):
-                from . import recognition_review
+                from . import recognition_review, russian_speech
                 try:
+                    # The basic check needs the resident Russian recognizer. Without it, only spare lead pays for a review.
                     segments,extra=recognition_review.recover_unheard(segments,speech,original,rate,origin,
-                        render_start,render_end,analysis_wav,reread,folder,self._language_client(owner),lambda:spare(.75,gap=True))
+                        render_start,render_end,analysis_wav,reread,folder,self._language_client(owner),lambda:spare(.75,gap=True),
+                        hold=gap_hold(store,job_id,revision,owner) if russian_speech.configured(self.config) else None,turns=turns)
                     russian_checks.extend(extra)
                 except (MovieConfigurationError,MovieContentFallback) as exc:
                     russian_checks.append(dict(kind='acoustic_gap',result=type(exc).__name__))
@@ -3825,10 +3895,12 @@ class ActorPipeline:
                     window=(origin,render_end,end) if youtube and caption_rules else None,
                     prepared=cuts,revision=revision,compare=compare_turns,turns=turns,pitch=turn_pitch)
             if youtube:
-                from .speech_activity import span_activity_intervals
+                from .speech_activity import sharp_onset,span_activity_intervals
                 def active_onset(a,b):
                     return span_activity_intervals(speech,rate,a,b,origin,pad_before=0.,pad_after=0.,lfe_index=lfe)
-                _units.recover_early_onsets(cues,turns,render_start,render_end,active_onset)
+                def syllable_onset(t):
+                    return sharp_onset(speech,rate,t,origin,lfe_index=lfe)
+                _units.recover_early_onsets(cues,turns,render_start,render_end,active_onset,syllable_onset,claimed=canonical)
         # A performed foreign phrase can span several Russian ASR fragments.
         # Preserve the actor's delivery instead of synthesizing guessed words.
         for cue in cues:
@@ -4183,7 +4255,8 @@ class ActorPipeline:
                         return cosine(left,right) if left is not None and right is not None else None
                     # A short answer may share an unreliable raw label with the
                     # preceding speaker. Require actual acoustic corroboration.
-                    decisions=check_reply_donors(active,picks,turns,refused,set(),evidence,scene_similarity,has_voice)
+                    decisions=check_reply_donors(active,picks,turns,refused,set(),evidence,scene_similarity,has_voice,
+                                                 neighbors=all_cues)
                     if decisions:
                         report['reply_voice_checks']=decisions
                         for cid,decision in decisions.items():
@@ -4339,8 +4412,8 @@ class ActorPipeline:
                     continue
                 translated_rows.append({'id':row['id'],'english':english,'translation':basis})
             sources={row['id']:row for row in translation_rows}
+            from . import dialogue_review
             if translated_rows and spare(2.):
-                from . import dialogue_review
                 owner.check()
                 optional=getattr(self._language_client(owner),'review_english',None)
                 if optional:
@@ -4356,6 +4429,8 @@ class ActorPipeline:
                         owner.check()
                         translated_rows=reviewed
                         report['translation_review']={'checked':len(translated_rows),'retries':review}
+            # Correct the full wording first: every shorter one is compared with it.
+            date_repairs=dialogue_review.repair_dates(sources,translated_rows)
             overlong=[(row,words) for row in translated_rows if sources[row['id']].get('language') in ('ru','rus')
                       for words in [overlong_translation(row['english'],line_seconds[row['id']])] if words]
             if overlong:
@@ -4369,14 +4444,16 @@ class ActorPipeline:
                 for (row,_),answer in zip(overlong,second):
                     if isinstance(answer,MovieContentFallback):continue
                     if isinstance(answer,Exception):raise answer
-                    shorter=russian.short_question(sources[row['id']]['text'],row['english'],str(answer[0]).strip())
-                    if keeps_the_line(sources[row['id']]['text'],row['english'],shorter):
+                    shorter=shorter_russian(sources[row['id']]['text'],row['english'],str(answer[0]).strip())
+                    if shorter:
                         row.update(english=shorter,translation=answer[1],english_plain=row['english'])
             if policy_knobs['timed_translation']:
                 # F13 step A: a plain translation that is clearly too short for its line is asked for once more, with a word range
                 timed=self._timed_translations(owner,{row['id']:row for row in translation_rows},translated_rows,
                                                {c['id']:float(c['end'])-float(c['start']) for c in active})
                 if timed:report['timed_translation']=timed
+            date_repairs.update(dialogue_review.repair_dates(sources,translated_rows))
+            if date_repairs:report['date_repairs']=date_repairs
             atomic_json(response,translated_rows)
             translated={r['id']:r for r in json.loads(response.read_text(encoding='utf-8'))}
             for cue in active:
@@ -4687,8 +4764,8 @@ class ActorPipeline:
             if translation_artifact_reason(english,source['text']):return None
             if _units.non_english_source(code):
                 if code in ('ru','rus'):
-                    english=russian.short_question(source['text'],cue['english'],english)
-                if not keeps_the_line(source['text'],cue['english'],english,code):return None
+                    english=shorter_russian(source['text'],cue['english'],english)
+                elif not keeps_the_line(source['text'],cue['english'],english,code):return None
             return english if english and english!=cue['english'] else None
         def fuller_english(cue,minimum):
             """The same line, translated again with a MINIMUM word budget (fuller natural phrasing, same meaning, no new
@@ -4708,18 +4785,13 @@ class ActorPipeline:
         if (self._audio_stream or {}).get('kevflix_youtube_id') and _beta.beta_settings(self.config):
             from .voice_integrity import VoiceCheck
             voice_check=VoiceCheck((report.get('language') or {}).get('language'))
-        def take_check(cue,path,receipt):
-            if receipt['sha256'] not in verified:
-                verified[receipt['sha256']]=readback_of(receipt.get('requested_text') or cue['english'],path,receipt['seconds'])
-            entry=verified[receipt['sha256']]
-            # 'readback' + 'intended' let choose_take check that the LAST words of the line were actually spoken (a take that stops early
-            # passes the word-error gate at .25 when only one word is missing)
-            problem=voice_check.issue(cue,path,receipt) if voice_check else None
-            return {'critical':bool(entry['critical_readback_issues'] or problem),'voice_issue':problem,
-                    'voice_unmeasured':bool(voice_check and not voice_check.measured(path,receipt)),
-                    'review_voicing':bool(voice_check and voice_check.review(cue,path,receipt)),
-                    'error':entry['readback_word_error'],
-                    'readback':entry['readback'],'intended':receipt.get('requested_text') or cue['english']}
+        def take_check(cue,path,receipt,voice_first=False):
+            def read():
+                if receipt['sha256'] not in verified:
+                    verified[receipt['sha256']]=readback_of(receipt.get('requested_text') or cue['english'],path,receipt['seconds'])
+                return verified[receipt['sha256']]
+            return take_verdict(cue,path,receipt,read=read,voice_check=voice_check,
+                                voice_first=voice_first and receipt['sha256'] not in verified)
         pitch_spare=review_budget(store,job_id,revision,render_start,render_end,
             bool((self._audio_stream or {}).get('kevflix_youtube_id')))
         def fit_take(cue,path,receipt,window,again=None):
@@ -4816,8 +4888,9 @@ class ActorPipeline:
                     cfg=cfg,check=lambda p,r:take_check(cue,p,r),pitch_distance=pitch_distance,
                     ffmpeg=self.config['ffmpeg'],runner=owner.run)
                 if paced is not None and not (voice_check and voice_check.review(cue,*paced)):return paced
-            chosen=first if again is None else choose_take(*first,window,render=again,fit=fit,check=lambda p,r:take_check(cue,p,r),
+            chosen=first if again is None else choose_take(*first,window,render=again,fit=fit,check=lambda p,r:take_check(cue,p,r,voice_first=True),
                                pitch_distance=pitch_distance if compare_pitch else None,
+                               rescue_budget=pitch_spare if vox and ru and voice_check else None,
                                repair_failed_voice=bool(ru and (self._audio_stream or {}).get('kevflix_youtube_id')),
                                review_pitch=pitch_spare if vox and ru and tone_target else None,
                                seeds=(7,) if vox else TAKE_RETRY_SEEDS,

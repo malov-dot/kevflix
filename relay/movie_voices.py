@@ -327,6 +327,88 @@ def _solo_continuation(cue, ident, raw, events, vector, known, report, all_cues,
     return dict(identity=round(identity,3), reference=round(full,3), corroboration=support)
 
 
+def continued_run(rows, ident, known, report, all_cues, turns, reference_hz):
+    """Keep a frozen voice through consecutive lines when the audio itself agrees.
+
+    Rows carry vectors already measured by assign(). At least two lines must
+    have matched the frozen sample on their own. Every other line must beat
+    all known rivals and match each of those lines. One disputed line rejects
+    the run, since a shared label may then cover two actors. A recovered line
+    is never evidence, and a pitch difference is refused, not corrected.
+    """
+    from .scene_consensus import comparisons, unit
+    row = known.get(ident, {})
+    voice = row.get('voice') or {}
+    spans = voice.get('source_intervals') or []
+    digest = voice.get('reference_sha256')
+    refs = row.get('reference_vectors') or []
+    anchor, rivals = comparisons(known, ident)
+    if (not rivals or not refs or not spans or not digest or digest != row.get('reference_vectors_sha256')
+            or row.get('reference_vectors_space') != row.get('embedding_space')
+            or row.get('reference_vectors_version') != 4
+            or any(not isinstance(s,(tuple,list)) or len(s) != 2
+                   or not all(isinstance(x,(int,float)) and math.isfinite(x) for x in s) for s in spans)):
+        return {}
+    sample = unit(refs[0])
+    if sample is None or len(sample) != len(anchor):
+        return {}
+    decisions = report.get('speaker_binding_evidence', {}).get('local_decisions', {})
+    eligible = {}
+    for c, f, ev, raw, vector, direct in rows:
+        src = c['voice_source']
+        local = src.get('local_speaker')
+        binding = decisions.get(local) or {}
+        bound = (binding.get('reason') == 'bound_existing' and (binding.get('best') or 0) >= .72
+                 and (binding.get('margin') or 0) >= .08
+                 or binding.get('reason') == 'known_ok' and local == 'KNOWN::'+ident)
+        v = unit(vector)
+        if (not raw or not bound or binding.get('decision') != ident or binding.get('reason') != src.get('bind_reason')
+                or v is None or len(v) != len(anchor) or not f.get('hz') or c['end']-c['start'] < 1.2
+                or c.get('separate_reply') or c.get('split_parent') or len(c.get('source_cue_ids') or ()) > 1
+                or not ev.get('Speech',0) >= .4
+                or any(not ev.get(k,0) < .035 for k in ('Whispering','Shout','Yell','Bellow','Screaming'))):
+            continue
+        eligible[c['id']] = c, f, raw, v, direct
+    runs, run = [], []
+    for c in sorted(all_cues, key=lambda x:x['start']):
+        item = eligible.get(c['id'])
+        if item is None:
+            run = []  # An unverified line or a reply ends the run.
+        elif run and run[-1][2] == item[2] and -.001 <= c['start']-run[-1][0]['end'] <= 1.6:
+            run.append(item)
+        else:
+            run = [item]
+            runs.append(run)
+    accepted = {}
+    for run in runs:
+        direct = [item for item in run if item[4]]
+        a, b = run[0][0]['start'], run[-1][0]['end']
+        ids = {item[0]['id'] for item in run}
+        if (len(direct) < 2 or len(direct) == len(run) or b-a > 20 or any(s[1] > a for s in spans)
+                or any(t['speaker'] != run[0][2] and t['start'] < b and t['end'] > a for t in turns)
+                or any(c['id'] not in ids and c['start'] < b and c['end'] > a for c in all_cues)):
+            continue
+        proofs = {}
+        for c, f, _, v, matched in run:
+            if matched:
+                continue
+            identity, full = float(v@anchor), float(v@sample)
+            runner = max(float(v@x) for x in rivals)
+            support = min(float(v@item[3]) for item in direct)
+            floor, lead = (.57, .18) if c['end']-c['start'] < 1.5 else (.50, .15)
+            if (not (identity >= .65 and identity-runner >= .20 and full >= floor and full-runner >= lead
+                     and support >= .62 and support-runner >= .15)
+                    or any(abs(distance(f['hz'], hz)) > 3 for hz in (reference_hz, *(item[1]['hz'] for item in direct)))
+                    or any(abs(f['db']-item[1]['db']) > 6 for item in direct)):
+                break
+            proofs[c['id']] = dict(identity=round(identity,3), margin=round(identity-runner,3),
+                                   reference=round(full,3), support=round(support,3),
+                                   corroboration='matched_run', matched_cue_ids=[item[0]['id'] for item in direct])
+        else:
+            accepted.update(proofs)
+    return accepted
+
+
 def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, report, minimum, limit, *,
            all_cues=None, review=False, consensus=False):
     """Select a clean base or delivery from one source. Return eligible cuts for admission."""
@@ -497,6 +579,7 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
             peers = [row for row in items if row[0]['id'] not in split_reviews]
             supported = (supported_run(peers, ident, bank, probe, report, all_cues or cues)
                          if mode=='base' and seed is None and len(peers)>=3 else set())
+            measured = []
             for cue, info, events, raw in items:
                 short = cue['end'] - cue['start'] < 1.5
                 gap = distance(info['hz'], anchor['hz'])
@@ -514,6 +597,8 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                                 and (seed is None or cosine(vector, seed_vector) >= (.72 if short else .62))))
                     if cue['id'] in split_reviews and not matched:
                         continue
+                    if mode == 'base' and consensus and seed is None and normal and vector:
+                        measured.append((cue, info, events, raw, vector, matched))
                     strict_child = cue['id'] in split_reviews and not review
                     if strict_child or not (normal and matched):
                         if (mode != 'base' or events.get('Speech', 0) < .4
@@ -542,6 +627,18 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                     audit[cue['id']]['event_parent'] = cue['split_parent']
                 if partner is not None:
                     audit[cue['id']]['base_cue_ids'] = [seed['id'], partner['id']]
+            continued = (continued_run(measured, ident, bank.known, report, all_cues or cues, turns, anchor['hz'])
+                         if len(measured) >= 3 else {})
+            for cue, info, *_ in measured:
+                if cue['id'] not in continued or cue['id'] in audit:
+                    continue
+                cue['speaker'] = key
+                cue['voice_source'].update(mode='bank', delivery=mode, line_reason=None,
+                                            reference_pitch=anchor['hz'])
+                audit[cue['id']] = dict(actor=ident, delivery=mode, sample=key,
+                                         source_hz=info['hz'], reference_hz=anchor['hz'],
+                                         origin='frozen', supported_run=False,
+                                         confirmed_base=continued[cue['id']])
     if trimmed and audit:
         from .scene_consensus import verify_trimmed
         for cid,(cue,ident,span,events) in trimmed.items():

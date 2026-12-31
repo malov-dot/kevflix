@@ -113,21 +113,82 @@ def separate_turns(segments, turns, origin):
     return [part for row in segments for part in divide(row)]
 
 
-def recover_early_onsets(cues, turns, start, end, voiced):
+def _onset_inside_turn(c, cues, turns, sharp_onset):
+    """Onset of a Russian line that starts well inside one long turn, or None.
+
+    The turn boundary says nothing about this onset, so it must come from the
+    signal itself. No other voice may touch the line or the quiet before it.
+    """
+    t = c['start']
+    holders = [r for r in turns if t-r['start'] > .4 and r['end'] >= t+.35]
+    if (len(holders) != 1 or not holders[0].get('speaker') or c.get('language') not in ('ru', 'rus')
+            or (c.get('probability') or 0) < .6 or c.get('overlap_relaxed')):
+        return None
+    turn = holders[0]
+    label = c.get('speaker')
+    if isinstance(label, str) and _DIARIZER_LABEL.fullmatch(label) and label != turn['speaker']:
+        return None
+    onset = sharp_onset(t)
+    if onset is None or not 0 < t-onset <= .251:
+        return None
+    a, b = onset-.30, c['end']
+    if any(r is not turn and r['end'] > a and r['start'] < (t+.15 if r.get('speaker') == turn['speaker'] else b)
+           for r in turns):
+        return None
+    for row in cues:
+        if any(x < b and y > a for x,y in row.get('overlap_intervals') or ()):
+            return None
+        if row is not c and (row['end'] > a and row['start'] < b
+                             or any(w['end'] > a and w['start'] < b for w in row.get('words') or ())):
+            return None
+    return onset
+
+
+def _whole_line(c):
+    """True for a complete line of a known speaker that was not split, captioned or moved before.
+
+    Its own words must fill it: none before its start, the last one at its end.
+    """
+    return bool(c.get('speaker') and c.get('original_word_onset') is None
+                and not c.get('turn_boundary') and not c.get('caption_fallback')
+                and min(w['start'] for w in c['words']) >= c['start']-.02
+                and abs(max(w['end'] for w in c['words'])-c['end']) <= .02)
+
+
+def recover_early_onsets(cues, turns, start, end, voiced, sharp_onset=None, claimed=()):
     """Recover an isolated first syllable when the word tracker starts late.
 
     Use continuous vocal activity through the word onset, within one
     diarized turn. Leave the word transcript and its timestamps untouched.
     Stay away from window joins, caption targets and other actors.
+    Inside a long turn only the optional sharp_onset(word_start) can move a line.
+    That check alone may also move a whole line ending in the last half second
+    of the window, unless a committed take (claimed) of another line touches it.
     """
+    def move(c, onset):
+        c.update(original_word_onset=c['start'], start=onset, speech_start=onset,
+                 speech_end=c.get('speech_end',c['end']), cue_seconds=c['end']-onset)
     for c in cues:
         t = c['start']
-        if (not non_english_source(c.get('language')) or not start+1 < t < c['end'] < end-.5
+        if (not non_english_source(c.get('language')) or not start+1 < t < c['end'] < end
                 or c.get('basis') != 'audio' or c.get('caption_index') is not None
                 or c['end']-t < .75 or not c.get('words')
                 or abs(c['words'][0]['start']-t) > .02
                 or any(c.get(k) for k in ('unclear','overlapped','turn_overlap','overlap_intervals',
                                            'singing','nonverbal','caption','split_parent'))):
+            continue
+        late = c['end'] >= end-.5
+        if late and not _whole_line(c):
+            continue
+        if any(t-r['start'] > .4 and r['end'] >= t+.35 for r in turns):
+            onset = _onset_inside_turn(c, cues, turns, sharp_onset) if sharp_onset is not None else None
+            if onset is not None and not (late and any(
+                    x.get('id') != c.get('id') and x['source_end'] > onset-.30 and x['source_start'] < c['end']
+                    for x in claimed)):
+                move(c, onset)
+            continue
+        # The turn boundary rules below stay clear of the window end.
+        if late:
             continue
         holders = [r for r in turns if .15 <= t-r['start'] <= .4 and r['end'] >= t+.35]
         # A small ASR onset delay can leave a one-word reply just below the
@@ -161,8 +222,7 @@ def recover_early_onsets(cues, turns, start, end, voiced):
         onset=max(a,pieces[0][0])
         if short and c['end']-onset < 1:
             continue
-        c.update(start=onset, speech_start=onset, speech_end=c.get('speech_end',c['end']),
-                 original_word_onset=t, cue_seconds=c['end']-onset)
+        move(c, onset)
 
 
 def _span(item):

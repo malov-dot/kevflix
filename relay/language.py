@@ -22,6 +22,9 @@ ISO = {"eng": "en", "spa": "es", "fra": "fr", "fre": "fr", "deu": "de",
 
 PUNCTUATED_RUSSIAN = ('Здравствуйте! Как у вас дела? Ну, в общем, всё хорошо, спасибо. А что случилось? Да нет, ничего страшного.')
 PUNCTUATED_MIN_SECONDS = 12.0
+# A decoder stuck on one letter: "S-S-S-S-S-S-S-S" (8 or more) or an unbroken run of 20. Stutters, short screams, laughter,
+# repeated words and digits stay.
+_LETTER_LOOP = re.compile(r'\b([^\W\d_])(?:[\W_]+\1){7,}\b|([^\W\d_])\2{19,}', re.I)
 
 
 def _echo(text):
@@ -1233,8 +1236,19 @@ class LanguageTools:
         # Retain the full-context beam search, but do not let Whisper's
         # temperature ladder keep sampling a doubtful line for tens of
         # seconds. A mismatch remains a mismatch for the take reviewer.
-        segments, info = self.first_listener.transcribe(str(wav), language='en', beam_size=5, vad_filter=vad,
-                                                        condition_on_previous_text=False, temperature=0.0)
+        from faster_whisper.audio import decode_audio
+        samples = decode_audio(str(wav), sampling_rate=16000)
+        # Bound each decoding window by the length of the take: one letter
+        # repeated up to Whisper's own limit cost 14 s on a 2 s line.
+        cap = min(224, 24 + int(10 * len(samples) / 16000))
+        segments, _ = self.first_listener.transcribe(samples, language='en', beam_size=5, vad_filter=vad,
+                                                     condition_on_previous_text=False, temperature=0.0,
+                                                     without_timestamps=True, max_new_tokens=cap)
+        segments = list(segments)
+        # Only the full requested cap counts as cut off. The runtime may stop
+        # earlier, but a shorter answer can equally be a complete line.
+        if any(len(x.tokens) >= cap for x in segments) or _LETTER_LOOP.search(' '.join(x.text for x in segments)):
+            segments = []
         return ([{'start': float(x.start), 'end': float(x.end), 'text': x.text.strip(), 'log_probability': float(x.avg_logprob),
                   'no_speech_probability': float(x.no_speech_prob), 'words': []} for x in segments if x.text.strip()],
                 {'language': 'en', 'probability': 1.0, 'readback_beam_size': 5})
