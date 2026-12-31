@@ -102,6 +102,44 @@ def watch_id(url):
     return None
 
 
+def history_route(url):
+    """Recognize an explicit History destination, never a search or watch URL."""
+    from urllib.parse import parse_qs, urlsplit
+    try:
+        parts = urlsplit(str(url or ''))
+        if (parts.hostname or '').lower() not in ('www.youtube.com', 'youtube.com', 'tv.youtube.com', 'm.youtube.com'):
+            return False
+        route = urlsplit(parts.fragment) if parts.fragment.startswith('/') else parts
+        path = route.path.rstrip('/').lower()
+        if path in ('/history', '/feed/history', '/library/history', '/browse/fehistory'):
+            return True
+        if path in ('/browse', '/library', '/feed', '/tv', '/channel'):
+            params = parse_qs(route.query)
+            return any(v.lower() in ('fehistory', 'history', 'watch_history')
+                       for k in ('c', 'browseId', 'tab', 'section') for v in params.get(k, ()))
+    except ValueError:
+        pass
+    return False
+
+
+# TV also has History menu entries that switch panels without a URL change.
+# Only a boolean crosses out of the page. Never inspect video titles or search text.
+HISTORY_SELECTED = r"""(() => {
+  if (window.top !== window || !/^(www\.|tv\.|m\.)?youtube\.com$/.test(location.hostname)) return false;
+  const labels = /^(?:history|watch history|view all history|история|история просмотра|история просмотров)$/i;
+  const menu = 'ytlr-guide-entry-renderer, ytlr-guide-entry, ytlr-tab-renderer, [role=menuitem], [role=tab], [role=link], button, [role=button]';
+  const candidates = document.querySelectorAll(':focus, .yt-focused, [focused], .yt-focus, .focused, [data-focused=true]');
+  for (const el of candidates) {
+    const item = el.closest(menu) || el;
+    if (item === document.body || item === document.documentElement || !item.getClientRects().length ||
+        item.closest('ytlr-video-renderer, ytlr-compact-video-renderer, ytlr-tile-renderer, [role=searchbox]')) continue;
+    if (labels.test((item.getAttribute('aria-label') || '').trim()) ||
+        (item.childElementCount < 12 && labels.test((item.textContent || '').trim()))) return true;
+  }
+  return false;
+})()"""
+
+
 def key_name(name):
     value = ALIASES.get(str(name).strip().lower(), str(name).strip().lower())
     if value not in KEYS:
@@ -411,6 +449,7 @@ class YouTubeHost:
         self._last_activity, self._down, self.started = clock(), set(), 0
         self.last_command, self._closing = [], False
         self._play = None                                        # {video_id, seq, at}: the newest video picked on the page
+        self._history_seq, self._history_at, self._on_history = 0, None, False
         self._play_seq, self._handoff, self._handoff_since = 0, False, 0.0
         self._governor = PictureGovernor()
         self._menu_timer, self._preview_counter = None, None
@@ -431,6 +470,7 @@ class YouTubeHost:
             return {"enabled": True, "state": self.state, "width": self._size[0], "height": self._size[1],
                     "frame": self._counter, "clients": self._clients, "screencast": self._casting,
                     "error": self.error, "pid": self._proc.pid if self._proc else None,
+                    "history_visit": self._history_view(),
                     "play": self._play_view(), "handoff": self._handoff, "video_clients": self._video_clients}
 
     def open(self):
@@ -646,6 +686,7 @@ class YouTubeHost:
     def _opened(self):
         status = self.status()
         return {"state": status["state"], "width": status["width"], "height": status["height"],
+                "history_seq": self._history_seq,
                 "screen_ticket": self.ticket, "play_seq": self._play_seq, "frame_pull": True,
                 "history_enabled": bool(self.settings.get("handoff", True)),
                 "menu_socket": self.settings.get("screen_transport", "auto") == "auto",
@@ -748,6 +789,7 @@ class YouTubeHost:
         await self._identity(cdp)
         await self._inject(cdp, settings)
         await cdp.send("Emulation.setDeviceMetricsOverride", {"width": width, "height": height, "deviceScaleFactor": 1, "mobile": False})
+        self._history_at, self._on_history = None, False
         self.ticket, self._size = secrets.token_urlsafe(24), (width, height)
         await cdp.send("Page.navigate", {"url": settings["start_url"]})
         self.started += 1
@@ -806,11 +848,31 @@ class YouTubeHost:
         except Exception as error:
             logging.info("YouTube host: permission lockdown skipped (%s)", error)
 
+    def _history_view(self):
+        if self._history_at is None or self._handoff_active() or self._clock()-self._history_at > 3:
+            return None
+        return {"seq": self._history_seq}
+
+    def _history_selected(self):
+        # An OK press and the navigation it causes represent one visit.
+        with self._cond:
+            now = self._clock()
+            if self._history_at is None or now-self._history_at > 1:
+                self._history_seq += 1
+                self._history_at = now
+
     def _navigated(self, url):
         """A page navigation. A watch route with a valid id is a selection: record it and, when the TV will play the video itself, stop the
         page's own player at once (pause now, and block its media requests until resume()) so the PC does not decode or stream it in parallel."""
+        if not self.settings.get("handoff", True) or self._handoff_active():
+            return
         video_id = watch_id(url)
-        if not video_id or not self.settings.get("handoff", True) or self._handoff_active():
+        previous, self._on_history = self._on_history, not video_id and history_route(url)
+        if self._on_history and not previous:
+            self._history_selected()
+        if previous and not self._on_history or video_id:
+            self._history_at = None
+        if not video_id:
             return
         with self._cond:
             self._play_seq += 1
@@ -923,6 +985,13 @@ class YouTubeHost:
             if self._menu_timer:
                 self._menu_timer.cancel()
             self._menu_timer = asyncio.get_running_loop().call_later(MENU_SETTLE_SECONDS, self._settle_menu)
+        if (name == "enter" and action in ("down", "press") and name not in self._down
+                and self.settings.get("handoff", True) and not self._handoff_active()):
+            try:
+                if await self._evaluate(HISTORY_SELECTED, .08) is True:
+                    self._history_selected()
+            except (HostError, asyncio.TimeoutError):
+                pass  # Always deliver the remote key. URL detection remains available.
         for event in events:
             event = dict(event)
             if event["type"] != "keyUp":

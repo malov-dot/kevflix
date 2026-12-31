@@ -161,3 +161,28 @@ class YouTubeHistory(unittest.TestCase):
             self.assertEqual(write.call_count, 2)
         self.assertEqual(self.tv.youtube_recent(), [])
         self.assertTrue(self.tv.youtube_history()[0]["ended"])
+
+
+class NativeHistory(unittest.TestCase):
+    def test_history_destinations_and_back(self):
+        from relay.youtube_host import YouTubeHost, history_route
+        base = "https://www.youtube.com/tv#/"
+        for path in ("history", "library/history", "browse?c=FEhistory", "feed/history"):
+            self.assertTrue(history_route(base+path))
+        for path in ("search?q=history", "watch?v=abcDEF12345", "library", "browse?c=FEsubscriptions"):
+            self.assertFalse(history_route(base+path))
+        self.assertFalse(history_route("https://example.org/tv#/history"))
+        now = [100]
+        host = YouTubeHost(clock=lambda:now[0])
+        host._history_selected()
+        host._navigated(base+"history")
+        self.assertEqual(host.status()["history_visit"], {"seq":1})
+        host._navigated(base+"history?focus=1")
+        self.assertEqual(host.status()["history_visit"], {"seq":1})
+        host._navigated(base+"library")
+        self.assertIsNone(host.status()["history_visit"])
+        host._navigated(base+"feed/history")
+        self.assertEqual(host.status()["history_visit"], {"seq":2})
+        now[0] += 5
+        self.assertIsNone(host.status()["history_visit"])
+        self.assertIsNone(host.status()["play"])

@@ -48,22 +48,22 @@ class ReferenceSamples(unittest.TestCase):
 
 class QuietShoulders(unittest.TestCase):
     def setUp(self):
-        self.cue = dict(id='a', speaker='line-a', language='ru', start=1., end=1.8,
-                        words=[dict(start=1., end=1.8)], text='Привет!')
+        self.cue = dict(id='a', speaker='line-a', language='ru', start=1., end=1.94,
+                        words=[dict(start=1., end=1.94)], text='Привет!')
         self.turns = [dict(start=1., end=1.65, speaker='A')]
-        self.neighbors = [self.cue, dict(id='b', start=0., end=1.)]
+        self.neighbors = [self.cue, dict(id='b', start=0., end=.94)]
         self.stem = np.zeros((32000, 2), dtype='float32')
-        self.stem[16000:28800, 0] = .1 * np.sin(np.arange(12800) * .077)
+        self.stem[16000:31040, 0] = .1 * np.sin(np.arange(15040) * .077)
 
     def plan(self):
         return quiet_own_plan(self.cue, self.turns, self.neighbors, self.stem, 0., 16000)
 
     def test_quiet_must_hold_on_every_channel_and_last_sample(self):
-        self.assertEqual(self.plan()['sample_span'], [16000, 32000])
+        self.assertEqual(self.plan()['sample_span'], [15040, 32000])
         for v in (.1, np.nan, np.inf):
             self.stem[-1, 1] = v
             self.assertIsNone(self.plan())
-        self.stem[28800:] = [.01, -.01]
+        self.stem[31040:] = [.01, -.01]
         self.assertIsNone(self.plan())
 
     def test_turn_words_and_overlap_even_in_quiet_audio(self):
@@ -78,7 +78,7 @@ class QuietShoulders(unittest.TestCase):
         self.neighbors[1]['words'] = [dict(start=.9, end=1.1)]
         self.assertIsNone(self.plan())
         self.neighbors[1].pop('words')
-        self.neighbors[1]['overlap_intervals'] = [[1.92, 1.95]]
+        self.neighbors[1]['overlap_intervals'] = [[1.95, 1.96]]
         self.assertIsNone(self.plan())
 
     def test_recovery_is_scoped_and_preserves_source_pcm(self):
@@ -96,20 +96,20 @@ class QuietShoulders(unittest.TestCase):
                     cut(cue, neighbors, **options)
             result = cut(self.cue, self.neighbors, limit=5)
             self.assertEqual(result['line_reference'], self.plan())
-            self.assertEqual(result['text'], '')
+            self.assertEqual(result['text'], self.cue['text'])
             audio, rate = sf.read(path, dtype='float32')
             self.assertEqual(rate, 16000)
-            np.testing.assert_array_equal(audio, self.stem[16000:, 0])
+            np.testing.assert_array_equal(audio, self.stem[15040:, 0])
 
     def test_gate_rechecks_creation_window_and_carried_reference(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             stem, ref = root/'stem.wav', root/'ref.wav'
             sf.write(stem, self.stem, 16000, subtype='FLOAT')
-            sf.write(ref, self.stem[16000:, 0], 16000, subtype='FLOAT')
+            sf.write(ref, self.stem[15040:, 0], 16000, subtype='FLOAT')
             plan = self.plan()
             voice = dict(engine='actor', reference=str(ref), reference_sha256=gate.file_sha256(ref),
-                         line_reference=plan, reference_text='', source_intervals=[plan['source_interval']])
+                         line_reference=plan, reference_text=self.cue['text'], source_intervals=[plan['source_interval']])
             source = dict(path=str(stem), sha256=gate.file_sha256(stem))
             ctx = dict(job_id='test', revision=1, origin=0., rate=16000, allowed_roots=[root],
                        source_identity=dict(source_fingerprint='example', audio_index=0),
@@ -122,7 +122,7 @@ class QuietShoulders(unittest.TestCase):
             later = dict(ctx, origin=10., speech=np.zeros_like(self.stem),
                          reference_receipts={'line-a': receipt})
             self.assertTrue(gate._check_actor(later, 'line-a', voice, [root])['admitted'])
-            receipt['line_reference_evidence']['raw_turns'][0]['end'] = 1.1
+            receipt['line_reference_evidence']['raw_turns'][0]['end'] = .95
             self.assertFalse(gate._check_actor(later, 'line-a', voice, [root])['admitted'])
-            self.stem[-1, 1] = .1
+            self.stem[-1, 0] = .1
             self.assertFalse(gate._check_actor(ctx, 'line-a', voice, [root])['admitted'])

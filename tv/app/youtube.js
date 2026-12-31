@@ -11,7 +11,7 @@
   var $ = function (id) { return document.getElementById(id); };
   var active = false, state = 'idle', ticket = '', serial = 0, returnFocus = null, firstFrameTimer = 0, statusTimer = 0;
   var held = {}, repeats = {}, downNow = {}, backHeld = false, backTimer = 0, swallowBack = false, lastBackAt = 0, hintTimer = 0;
-  var historyEnabled = false;
+  var historyEnabled = false, seenHistory = 0, historyTimer = 0;
   var queue = [], sending = false, failures = 0, enabled = false, pageName = 'home';
   // Hand-off (stage 3): when the picked video's id reaches us (key reply or the 1 s status poll) the picture stream stops and KevFLIX's own
   // player (player.js, window.KevFlixPlayer.openYoutube) downloads and plays it; its exit (Back / end of video / any error) calls resume().
@@ -398,7 +398,38 @@
     }).then(function (value) { clearTimeout(timer); return value; }, function (error) { clearTimeout(timer); throw error; });
   }
 
+  function showHistoryShortcut(mine) {
+    var shortcut = $('youtube-history-shortcut'), caption = $('youtube-last-watched');
+    if (!shortcut || !caption || !window.KevFlixHistory || !historyEnabled) return;
+    shortcut.hidden = false;
+    caption.hidden = true;
+    clearTimeout(historyTimer);
+    // Independent of first picture and key handling. Read again after a movie ends.
+    call('youtube/recent', undefined, 4000).then(function (rows) {
+      if (mine !== serial || !active || state !== 'live' || !Array.isArray(rows) || !rows.length) return;
+      var item = rows[0], seconds = Math.floor(item.position), hours = Math.floor(seconds / 3600);
+      var time = (hours ? hours + ':' : '') + (hours && seconds % 3600 < 600 ? '0' : '') +
+        Math.floor(seconds / 60) % 60 + ':' + (seconds % 60 < 10 ? '0' : '') + seconds % 60;
+      caption.textContent = 'Resume ' + time + '  ·  ' + item.title;
+      caption.hidden = false;
+      historyTimer = setTimeout(function () { caption.hidden = true; }, 9000);
+    }).catch(function () {});
+  }
+  function openWatchHistory() {
+    var history = window.KevFlixHistory;
+    if (!history || !active || !historyEnabled || state !== 'live' || history.visible()) return;
+    releaseAll(true);
+    history.open(startHandoff);
+  }
+  function considerHistory(visit) {
+    if (!visit || !(visit.seq > seenHistory)) return;
+    seenHistory = visit.seq;
+    openWatchHistory();
+  }
+  if ($('youtube-history-shortcut')) $('youtube-history-shortcut').onclick = openWatchHistory;
+
   function setState(next, text) {
+    if (next !== 'live' && $('youtube-history-shortcut')) $('youtube-history-shortcut').hidden = true;
     state = next;
     $('youtube-status').classList.toggle('menu-hint', next === 'live' && !notice);
     $('youtube-status').textContent = text || '';
@@ -474,6 +505,7 @@
       pullOk = result.frame_pull === true && typeof fetch === 'function' && typeof URL === 'function' && typeof URL.createObjectURL === 'function';
       // A restarted host numbers selections from zero. Ignore picks predating this open.
       seenSeq = Math.max(ticket === seenTicket ? seenSeq : 0, result.play_seq || 0);
+      seenHistory = Math.max(ticket === seenTicket ? seenHistory : 0, result.history_seq || 0);
       seenTicket = ticket;
       videoOffered = result.video === true; videoForced = result.video_forced === true;
       menuSocket = result.menu_socket === true;
@@ -509,7 +541,8 @@
     clearTimeout(firstFrameTimer);
     if (state !== 'live') {
       startStats();
-      setState('live', notice || (historyEnabled ? 'Play/Pause for watch history  ·  Hold Back for KevFLIX' : 'Hold Back for KevFLIX'));   // how to leave: a single Back belongs to YouTube
+      setState('live', notice || 'Hold Back for KevFLIX');
+      showHistoryShortcut(mine);   // how to leave: a single Back belongs to YouTube
       notice = '';
       clearTimeout(hintTimer);
       hintTimer = setTimeout(function () { if (active && state === 'live') setState('live', ''); }, HINT_MS);
@@ -610,6 +643,7 @@
         if (value.state !== 'running') { recoverMenu(mine); return; }
         statusFailures = 0;
         if (value.play) considerPlay(value.play);
+        if (!value.handoff) considerHistory(value.history_visit);
       }).catch(function () {
         if (mine === serial && state === 'live' && ++statusFailures >= 2 &&
             Date.now() - lastPictureAt > 8000) recoverMenu(mine);
@@ -702,9 +736,8 @@
     }
     event.preventDefault(); event.stopImmediatePropagation();
     if (event.repeat || held[code]) return;
-    if (history && historyEnabled && state === 'live' && (code === 10252 || code === 19)) {
-      releaseAll(true);
-      history.open(startHandoff);
+    if (history && historyEnabled && state === 'live' && (code === 10252 || code === 19 || code === 415)) {
+      openWatchHistory();
       return;
     }                        // our own repeat timers drive held arrows
     if (BACK[code]) {

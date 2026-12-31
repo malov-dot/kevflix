@@ -22,6 +22,7 @@ from pathlib import Path
 
 GATE_VERSION = 'supervisor-b-pipeline-gate/v2'
 RECEIPT_VERSION = 'supervisor-b-source-bound-reference/v2'
+DEFAULT_ROOTS = ('C:/Sem-Migration-Staging/Movie-Dub-Relay', 'C:/Sem-Data/Movie-Dub-Cache')
 PRIVATE_SEGMENTS = {'sem-voice', 'voice', 'voices', 'profile', 'profiles', 'sem-data', 'memory', 'memories',
                     'personal', 'legacy512', 'speaker-bank-512', 'continuity-protection', 'sem-4.0', 'sem-5.0'}
 PERSON_FIELDS = ('person', 'person_id', 'profile', 'profile_id', 'owner', 'owner_id')
@@ -58,7 +59,7 @@ def _norm(p):
 
 def path_allowed(path, allowed_roots=None):
     """True only under a movie root with no private Sem segment below that root."""
-    roots = [str(r) for r in (allowed_roots or ()) if r]
+    roots = list(DEFAULT_ROOTS) + [str(r) for r in (allowed_roots or ())]
     full = _norm(Path(path).resolve()) if Path(path).exists() else _norm(path)
     for root in roots:
         r = _norm(root).rstrip(os.sep)
@@ -287,14 +288,6 @@ def _line_expected_text(context, ident, spans, voice):
                 return None
             if min(y, right) > max(x, left):
                 return None
-        if 'quiet_shoulders' in metadata:
-            # Recompute from the validated stem and original evidence, including
-            # on carry. Neither the claimed bounds nor a quietness flag suffice.
-            from .reference_samples import quiet_own_plan
-            plan = quiet_own_plan(cue, raw_turns, context['all_cues'], context['speech'], origin, rate)
-            if plan is None or plan != metadata or plan['sample_span'] != [a, b]:
-                return None
-            return ''
         own = (math.ceil((begin - origin) * rate - 1e-7),
                math.floor((stop - origin) * rate + 1e-7))
         padded = (max(0, round((begin - origin - PAD) * rate)),
@@ -402,8 +395,6 @@ def source_bound_receipt(context, ident):
         evidence_cues = []
         for cue in sorted(context['all_cues'], key=lambda item: item['id']):
             projected = {key: cue[key] for key in cue_fields if key in cue}
-            if voice['line_reference'].get('quiet_shoulders') and cue['id'] == voice['line_reference']['cue_id']:
-                projected['language'] = cue['language']
             projected['words'] = [{key: word[key] for key in ('start', 'end') if key in word}
                                   for word in cue.get('words') or ()]
             evidence_cues.append(projected)

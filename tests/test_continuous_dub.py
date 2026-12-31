@@ -6,6 +6,11 @@ from relay import actor_pipeline as ap, hymt, russian, nonverbal, chorus
 
 
 class LiveDub(unittest.TestCase):
+    def test_runtime_loads_reviewed_voice_gate(self):
+        from relay import actor_beta_hook, beta_caption_gate, beta_stable_gate
+        self.assertIs(actor_beta_hook.pipeline_gate({}), beta_stable_gate)
+        self.assertIs(beta_caption_gate.load_stable(), beta_stable_gate)
+
     def test_movie_cache_must_be_explicit(self):
         from relay.beta_stable_gate import path_allowed
         from pathlib import Path

@@ -2288,7 +2288,7 @@ def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow
                 and cue.get('language') in ('ru','rus')):
             raise
         plan=quiet_own_plan(cue,speech_regions,neighbor_cues,speech,origin,rate)
-        if plan is None:
+        if plan is None or plan['sample_span'][1]-plan['sample_span'][0] > limit*rate:
             raise
     # The diarizer can merge both sides of an exchange into one turn.
     # Never clone a short YouTube response from another line's syllables,

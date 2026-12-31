@@ -20,7 +20,7 @@ def inward_sample_span(start, stop, origin, rate):
 
 
 def quiet_own_plan(cue, turns, neighbors, speech, origin, rate):
-    """One second of continuous source PCM, including a short solo reply.
+    """At least one second of continuous source PCM, including a short solo reply.
 
     Outside the complete cue, every 10 ms (even a partial block) must be
     below -55 dBFS and at least 20 dB below the reply on every channel.
@@ -105,17 +105,19 @@ def quiet_own_plan(cue, turns, neighbors, speech, origin, rate):
                     return i
             return len(samples)
 
-        tail = quiet_length(speech[b:min(right, b+need)])
-        head = need - tail
-        if a-head < left or quiet_length(speech[a-head:a][::-1]) < head:
+        # The reviewed validator admits the exact cue with 60 ms of original
+        # PCM at either side. Never invent a custom extension or a raw turn.
+        from .beta_stable_gate import PAD
+        first = max(0, round((start-origin-PAD)*rate))
+        last = min(len(speech), round((stop-origin+PAD)*rate))
+        if not left <= first <= a < b <= last <= right or last-first < rate:
             return None
-        first, last = a-head, b+tail
-        if origin + first/rate > start + 1e-9 or origin + last/rate < stop - 1e-9:
+        if quiet_length(speech[first:a]) != a-first or quiet_length(speech[b:last]) != last-b:
             return None
         return {'version': 'line-own-reference-v1', 'cue_id': cue['id'],
                 'cue_speech_span': [start, stop], 'sample_span': [first, last],
                 'source_interval': [origin + first/rate, origin + last/rate],
                 'raw_turn': None, 'quiet_shoulders': True,
-                'transcript_basis': 'reference-only-expanded-or-trimmed', 'reference_text': ''}
+                'transcript_basis': 'exact-cue-asr', 'reference_text': cue['text']}
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return None
