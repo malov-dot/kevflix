@@ -136,6 +136,26 @@ def retry_voicing(ref, take):
                 and take['review_upper'] >= max(340, 2**(2.5/12) * ref['review_upper']))
 
 
+def solo_after_overlap(cue, voice):
+    """Only use a proven, trimmed own reference outside every disputed span."""
+    if (cue.get('overlap_relaxed') != 'no_second_transcribed_line'
+            or not cue.get('overlap_intervals') or not isinstance(voice,dict)):
+        return False
+    meta=voice.get('line_reference')
+    if (not isinstance(meta,dict) or not cue.get('id') or meta.get('cue_id')!=cue['id']
+            or voice.get('actor_id')!='line-'+cue['id'] or meta.get('raw_turn') is not None
+            or meta.get('transcript_basis')!='reference-only-expanded-or-trimmed'):
+        return False
+    try:
+        a,b=meta['source_interval']
+        if (voice.get('source_intervals') != [[a,b]] or not cue['start']<=a<b<=cue['end']
+                or b-a < 1. - 1e-7):
+            return False
+        return all(x<y and (x>=b or y<=a) for x,y in cue['overlap_intervals'])
+    except (TypeError,ValueError,KeyError):
+        return False
+
+
 class VoiceCheck:
     """One render window. Cache measurements only, never PCM or actor state."""
     def __init__(self, language):
@@ -170,8 +190,9 @@ class VoiceCheck:
         if (receipt.get('engine') != 'VoxCPM2/audio.cpp' or receipt.get('canonical_id')
                 or receipt.get('singing') or not non_english_source(cue.get('language') or self.language)
                 or (cue.get('voice_source') or {}).get('delivery','base') != 'base'
-                or any(cue.get(k) for k in ('singing','nonverbal','unclear','overlapped',
-                                            'turn_overlap','overlap_intervals','overlap_relaxed'))):
+                or any(cue.get(k) for k in ('singing','nonverbal','unclear','overlapped','turn_overlap'))
+                or ((cue.get('overlap_intervals') or cue.get('overlap_relaxed'))
+                    and not solo_after_overlap(cue,receipt.get('voice')))):
             return None
         voice = receipt.get('voice')
         if not isinstance(voice,dict) or not voice.get('reference') or not path:

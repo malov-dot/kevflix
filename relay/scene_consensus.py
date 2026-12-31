@@ -216,3 +216,81 @@ def frozen_match(cue, ident, vector, known, decision):
                     reference=round(full,3), donor_scores=[round(a,3),round(b,3)],
                     donor_intervals=intervals)
     return None
+
+
+def local_continuity(cues, all_cues, turns, voices, picks, evidence, pitch, similarity):
+    """Unknown film ID, but repeated clean solo turns in this one conversation.
+
+    Never write an ambiguous identity into the movie bank. Work only with
+    references already admitted for the speaker's own lines in this window.
+    """
+    from .borrowed_reference import contaminated_reference, DONOR_PITCH_SEMITONES
+    from collections import defaultdict
+    groups=defaultdict(list)
+    occupied=set(picks) | {p['donor']['id'] for p in picks.values()}
+    for c in cues:
+        src=c.get('voice_source') or {}
+        local=c.get('local_speaker')
+        if (not local or src.get('local_speaker')!=local or src.get('mode')!='line-own'
+                or src.get('bind_reason')!='ambiguous' or src.get('bank_ident')
+                or src.get('line_reason')!='every_line_own' or c.get('language') not in ('ru','rus')
+                or not 1.5<=c['end']-c['start']<=5. or c['id'] in occupied
+                or c.get('speaker')!='line-'+c['id'] or c['speaker'] not in voices
+                or any(c.get(k) for k in ('unclear','turn_overlap','overlapped','overlap_intervals',
+                        'overlap_relaxed','singing','nonverbal','split_parent','isolated_reply','separate_reply'))):
+            continue
+        span=(c.get('line_reference') or {}).get('source_interval')
+        if (not span or tuple(span)!=(c['start'],c['end']) or contaminated_reference(c,all_cues,turns)):
+            continue
+        labels={t['speaker'] for t in turns if t['start']<span[1] and t['end']>span[0]}
+        ids=c.get('source_cue_ids') or [c['id']]
+        if len(labels)!=1 or len(ids)!=1:
+            continue
+        row=evidence.get(ids[0]) or {}
+        ev=row.get('events') or {}
+        db=(row.get('features') or {}).get('rms_active_db')
+        if (not ev.get('Speech',0)>=.45 or db is None or not -38<=db<=-14 or row.get('reason')
+                or any(ev.get(k,0)>=.035 for k in ('Whispering','Shout','Yell','Bellow','Screaming','Singing'))):
+            continue
+        groups[(local,next(iter(labels)))].append((c,db))
+    audit={}
+    for (label,raw),items in groups.items():
+        if not 3<=len(items)<=7:
+            continue
+        items.sort(key=lambda item:item[0]['start'])
+        if (items[-1][0]['end']-items[0][0]['start']>20 or max(x[1] for x in items)-min(x[1] for x in items)>5
+                or any(a[0]['end']>b[0]['start'] for a,b in zip(items,items[1:]))):
+            continue
+        hz=[pitch(c) for c,_ in items]
+        if not all(h and 75<h<350 for h in hz):
+            continue
+        scores={(i,j):similarity(items[i][0],items[j][0]) for i,j in combinations(range(len(items)),2)}
+        if not all(v is not None and .52<=v<=1.00001 for v in scores.values()):
+            continue
+        # At least three different sources must agree in both timbre and
+        # register. A raised final phrase cannot select the reference.
+        choices=[]
+        for triple in combinations(range(len(items)),3):
+            if (12*math.log2(max(hz[t] for t in triple)/min(hz[t] for t in triple))>2
+                    or min(scores[p] for p in combinations(triple,2))<.57):
+                continue
+            for i in triple:
+                votes=[v for pair,v in scores.items() if i in pair]
+                if (min(votes)>=.55 and max(abs(12*math.log2(h/hz[i])) for h in hz)<=7
+                        and items[i][0]['end']-items[i][0]['start']>=2.):
+                    choices.append((min(votes),sum(votes),i))
+        if not choices:
+            continue
+        _,_,i=max(choices)
+        donor=items[i][0]
+        for j,(c,_) in enumerate(items):
+            if j==i:
+                continue
+            gap=max(0.,c['start']-donor['end'],donor['start']-c['end'])
+            delta=abs(12*math.log2(hz[j]/hz[i]))
+            picks[c['id']]=dict(donor=donor,same_raw_label=True,gap_seconds=round(gap,3),
+                pitch_delta=delta,pitch_mismatch=delta>DONOR_PITCH_SEMITONES,label_relation='local-consensus',adjacent=gap<=2,
+                borrower_local_speaker=label,donor_local_speaker=label)
+            audit[c['id']]=dict(donor=donor['id'],source_hz=hz[j],reference_hz=hz[i],
+                minimum_cosine=round(min(scores.values()),3),lines=len(items))
+    return audit

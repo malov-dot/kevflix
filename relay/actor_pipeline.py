@@ -2399,7 +2399,7 @@ def line_reference_plan(cue,speech_regions,*,origin,end,rate,limit,allow_extensi
             'reference_text':cue['text'] if basis=='exact-cue-asr' else '', 'sample_span':[a,b]}
 
 
-def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow_extension=True,neighbor_cues=()):
+def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow_extension=True,neighbor_cues=(),verify_edges=None):
     """Write one untouched channel from this cue's isolated speech stem."""
     import numpy as np
     import soundfile as sf
@@ -2410,7 +2410,7 @@ def make_line_reference(speech,cue,speech_regions,origin,rate,path,*,limit,allow
         if not (str(exc)=='reference_too_short' and allow_extension and limit>=1 and neighbor_cues
                 and cue.get('language') in ('ru','rus')):
             raise
-        plan=quiet_own_plan(cue,speech_regions,neighbor_cues,speech,origin,rate)
+        plan=quiet_own_plan(cue,speech_regions,neighbor_cues,speech,origin,rate,verify_edges=verify_edges)
         if plan is None or plan['sample_span'][1]-plan['sample_span'][0] > limit*rate:
             raise
     # The diarizer can merge both sides of an exchange into one turn.
@@ -2608,6 +2608,21 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
         for i in indices:
             cues[i].update(unclear=True, nonverbal='singing_continuation')
             record(i).update(reason='singing_continuation', song_rule=rule)
+
+    # A short sung pickup can be the only recognized lyric in a scene.
+    # Require a sustained melodic run, a singing event and an independently
+    # audible accompaniment. Do not grow this decision into adjacent speech.
+    for i,cue in enumerate(cues):
+        if cue.get('language') not in ('ru','rus') or cue.get('unclear'):
+            continue
+        f=features(i)
+        if ((f.get('tone_run_s') or 0) < .6 or (f.get('tone_share') or 0) < .75
+                or (f.get('longest_held_note_s') or 0) < .25
+                or (f.get('voiced_fraction') or 0) < .60):
+            continue
+        spoken,sung,music=labels(i)
+        if (spoken is not None and spoken < .25 and sung >= .04 and music >= .10 and backed(i)):
+            keep([i], 'isolated_melodic_phrase')
 
     # An isolated singer can be classified as ordinary speech throughout.
     # Require repeated, rhythmically aligned words AND an independent beat
@@ -4018,6 +4033,11 @@ class ActorPipeline:
                     if not line_voice_mode or not c['speaker'].startswith('line-')}, {})
         if line_voice_mode:
             youtube_scene=isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
+            def verify_edges(core,padded):
+                owner.check()
+                x=self._embedding(owner,_evidence.to_mono_16k(core,rate))
+                y=self._embedding(owner,_evidence.to_mono_16k(padded,rate))
+                return cosine(x,y) if x is not None and y is not None else None
             for cue in active:
                 ident=cue['speaker']
                 if not ident.startswith('line-'):continue
@@ -4029,6 +4049,7 @@ class ActorPipeline:
                     choice=make_line_reference(speech,cue,turns,origin,rate,reference,
                         limit=self.config['actor_reference_seconds'],
                         neighbor_cues=all_cues if youtube_scene else (),
+                        verify_edges=verify_edges if youtube_scene and cue['id'] not in merged_cue_ids else None,
                         allow_extension=overlap_policy(self.config)['extend_merged'] or cue['id'] not in merged_cue_ids)
                     voice={'engine':'actor','actor_id':ident,'reference':str(reference.resolve()),
                            'reference_sha256':file_hash(reference),'reference_text':choice['text'],
@@ -4095,12 +4116,19 @@ class ActorPipeline:
                         report['scene_voice_matches']=stable
                         for cid in decisions.keys() & stable.keys():
                             decisions[cid].update(result='scene',donor=stable[cid]['donor'])
+                    from .scene_consensus import local_continuity
+                    matched=local_continuity(active,all_cues,turns,line_voices,picks,
+                        nonverbal_record,scene_pitch,scene_similarity)
+                    if matched:
+                        report['local_voice_matches']=matched
+                        for cid in decisions.keys() & matched.keys():
+                            decisions[cid].update(result='local-consensus',donor=matched[cid]['donor'])
                     # Pitch, embedding and scene retries must pass the same sample check.
                     for cid, pick in list(picks.items()):
                         if not contaminated_reference(pick['donor'], all_cues, turns):
                             continue
                         picks.pop(cid)
-                        for key in ('second_pitch_matches', 'short_reference_matches', 'scene_voice_matches'):
+                        for key in ('second_pitch_matches', 'short_reference_matches', 'scene_voice_matches','local_voice_matches'):
                             report.get(key, {}).pop(cid, None)
                         if cid in decisions:
                             decisions[cid].update(result='rejected', reason='neighboring_speech')
@@ -4112,8 +4140,10 @@ class ActorPipeline:
                     donor=pick['donor']
                     cue['voice_source'].update(mode='borrowed-reference',donor_cue_id=donor['id'],donor_speaker=donor['speaker'],
                         same_raw_label=pick['same_raw_label'],gap_seconds=pick['gap_seconds'],pitch_mismatch=pick['pitch_mismatch'],
-                        refused_reason=refused.get(cue['id'],'scene-continuity' if pick['label_relation']=='scene' else 'reviewed-mixed-voice'),
+                        refused_reason=refused.get(cue['id'],'scene-continuity' if pick['label_relation'] in ('scene','local-consensus') else 'reviewed-mixed-voice'),
                         label_relation=pick['label_relation'],adjacent=pick['adjacent'])
+                    if 'pitch_delta' in pick:
+                        cue['voice_source']['pitch_delta']=pick['pitch_delta']
                     cue['speaker']=donor['speaker']
                     borrowed[cue['id']]={'donor_cue_id':donor['id'],'donor_speaker':donor['speaker'],
                         'same_raw_label':pick['same_raw_label'],'gap_seconds':pick['gap_seconds'],'pitch_mismatch':pick['pitch_mismatch'],

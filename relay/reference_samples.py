@@ -19,10 +19,10 @@ def inward_sample_span(start, stop, origin, rate):
     return first, last
 
 
-def quiet_own_plan(cue, turns, neighbors, speech, origin, rate):
+def quiet_own_plan(cue, turns, neighbors, speech, origin, rate, *, verify_edges=None):
     """At least one second of continuous source PCM, including a short solo reply.
 
-    Outside the complete cue, every 10 ms (even a partial block) must be
+    By default, outside the complete cue every 10 ms (even a partial block) must be
     below -55 dBFS and at least 20 dB below the reply on every channel.
     The shoulders confer no speaker evidence. Only the core turn does.
     """
@@ -112,12 +112,37 @@ def quiet_own_plan(cue, turns, neighbors, speech, origin, rate):
         last = min(len(speech), round((stop-origin+PAD)*rate))
         if not left <= first <= a < b <= last <= right or last-first < rate:
             return None
-        if quiet_length(speech[first:a]) != a-first or quiet_length(speech[b:last]) != last-b:
-            return None
+        quiet = quiet_length(speech[first:a]) == a-first and quiet_length(speech[b:last]) == last-b
+        if not quiet:
+            # The recognizer can cut through a word. Only consider the gate's
+            # exact 60ms of original PCM, never stretch or repeat a voice.
+            if (not verify_edges or not first or last==len(speech)
+                    or min(owner['end'],stop)-max(owner['start'],start)<.55
+                    or first-left<.08*rate or right-last<.08*rate
+                    or cue.get('split_parent') or cue.get('isolated_reply')
+                    or (cue.get('voice_source') or {}).get('line_reason')=='merged_label'):
+                return None
+            for edge, inner in ((speech[first:a],speech[a:a+round(.12*rate)]),
+                                (speech[b:last],speech[b-round(.12*rate):b])):
+                if not len(edge) or not np.isfinite(edge).all():
+                    return None
+                # Reject a loud separate onset and a newly active channel.
+                block=max(1,round(.01*rate))
+                rim=np.max([np.mean(np.square(edge[i:i+block],dtype=np.float64),axis=0)
+                            for i in range(0,len(edge),block)],axis=0)
+                inside=np.mean(np.square(inner,dtype=np.float64),axis=0)
+                if np.any(rim>np.maximum(10**(-55/10),np.minimum(4*power,4*inside))):
+                    return None
+            # This is a consistency veto, NOT independent actor evidence.
+            # The single raw turn and exclusion of neighbours above are required.
+            score=verify_edges(core,speech[first:last])
+            if score is None or not .85<=score<=1.00001:
+                return None
         return {'version': 'line-own-reference-v1', 'cue_id': cue['id'],
                 'cue_speech_span': [start, stop], 'sample_span': [first, last],
                 'source_interval': [origin + first/rate, origin + last/rate],
-                'raw_turn': None, 'quiet_shoulders': True,
+                'raw_turn': None, 'quiet_shoulders': quiet,
+                **({} if quiet else {'edge_similarity':round(float(score),4)}),
                 'transcript_basis': 'exact-cue-asr', 'reference_text': cue['text']}
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
         return None

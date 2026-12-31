@@ -336,6 +336,16 @@ def borrowed_voice(cue, voices, all_cues):
         return None
     if source.get('label_relation') == 'reviewed-actor':
         return None  # Legacy per-upload assignments are never evidence.
+    elif source.get('label_relation') == 'local-consensus':
+        delta=source.get('pitch_delta')
+        if (not source.get('same_raw_label') or not isinstance(delta,(int,float)) or not 0<=delta<=7
+                or source.get('pitch_mismatch') is not (delta>DONOR_PITCH_SEMITONES)
+                or not _refined_label(cue) or _refined_label(cue)!=_refined_label(donor)
+                or any((c.get('voice_source') or {}).get('bind_reason')!='ambiguous'
+                       or (c.get('voice_source') or {}).get('bank_ident')
+                       or c.get('overlap_intervals') or c.get('turn_overlap') or c.get('unclear')
+                       or c.get('overlapped') or c.get('language') not in ('ru','rus') for c in (cue,donor))):
+            return None
     elif source.get('label_relation') == 'scene':
         if (not source.get('same_raw_label') or source.get('pitch_mismatch') is not False
                 or not source.get('bank_ident') or source['bank_ident'] != (donor.get('voice_source') or {}).get('bank_ident')
