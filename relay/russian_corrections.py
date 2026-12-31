@@ -398,17 +398,12 @@ def _quoted_break(cue, words, compare, turns, pitch, cues=()):
     return dashes[0]
 
 
-def _speaker_break(cue, words, compare, turns, pitch, cues=(), rapid_compare=None):
-    """A brief second voice at a timed word break can be a handoff, even
-    when diarization assigns the same dominant label to the entire line.
-    Compare independent clean spans and leave uncertain cases intact.
-    """
-    spans = cue.get('overlap_intervals') or ()
-    if (not compare
-            or cue.get('split_parent')
+def _untouched(cue, words):
+    """One clearly recognized spoken line that has not been split, assembled or retimed."""
+    if (cue.get('split_parent')
             or any(cue.get(k) for k in ('unclear', 'singing', 'nonverbal', 'overlapped', 'turn_overlap'))
             or any((w.get('probability') or 0) < .7 for w in words if _voiced(w))):
-        return
+        return False
     # Grouping wraps even one untouched ASR utterance. Keep its word
     # timings eligible, but never reopen an assembled or retimed unit.
     ids = cue.get('source_cue_ids')
@@ -418,7 +413,18 @@ def _speaker_break(cue, words, compare, turns, pitch, cues=(), rapid_compare=Non
                 or unit.get('member_cue_ids') != ids or unit.get('caption') or unit.get('dash_part')
                 or cue.get('source_intervals') != [[cue['start'], cue['end']]]
                 or any(w.get('source_cue_id') != ids[0] for w in words)):
-            return
+            return False
+    return True
+
+
+def _speaker_break(cue, words, compare, turns, pitch, cues=(), rapid_compare=None):
+    """A brief second voice at a timed word break can be a handoff, even
+    when diarization assigns the same dominant label to the entire line.
+    Compare independent clean spans and leave uncertain cases intact.
+    """
+    spans = cue.get('overlap_intervals') or ()
+    if not compare or not _untouched(cue, words):
+        return
     quoted = _quoted_break(cue, words, compare, turns, pitch, cues)
     if quoted:
         return quoted
@@ -523,6 +529,74 @@ def _brief_handoff(cue, words, compare, turns, cues=()):
     return cuts[0]
 
 
+# An optional connective and preposition, a question word, and at most two more words.
+_SHORT_QUESTION = re.compile(
+    '(?:(?:а|и|но|ну|так|да) )?'
+    '(?:(?:в|во|на|с|со|у|к|ко|о|об|от|из|за|по|до|для|без|про|через|под|над|перед) )?'
+    '(?:кто|кого|кому|кем|ком|что|чего|чему|чем|где|куда|откуда|когда|почему|зачем|отчего|сколько|'
+    'как(?:ой|ая|ое|ие|ого|ому|им|ом|ую|их|ими)?|чей|чья|чье|чьи)'
+    r'(?: [а-я]+){0,2}\?[?!]*[»”"]?')
+
+
+def _question_cut(words):
+    """Where a short question follows the last comma of a statement, or None."""
+    cut = next((j for j in range(len(words)-1, 2, -1) if words[j-1]['text'].strip().endswith(',')), None)
+    if cut is None or any(re.search('[.!?…]', w['text']) for w in words[:cut]):
+        return None
+    question = ' '.join(w['text'].strip() for w in words[cut:]).lower().replace('ё', 'е')
+    return cut if _SHORT_QUESTION.fullmatch(question) else None
+
+
+def _question_break(cue, words, compare, turns, pitch, cues=()):
+    """Separate a short question that ASR joined to another person's statement.
+
+    One person can also ask this after a comma, so the wording only nominates
+    the cut. The raw label must change there without overlap, the registers
+    must differ, and both comparisons must find a different voice. A label
+    that covers only part of the question needs a larger pitch difference.
+    """
+    if (not compare or not _untouched(cue, words) or cue.get('overlap_intervals')
+            or any((w.get('probability') or 0) < .7 or w['start'] >= w['end'] for w in words)):
+        return
+    cut = _question_cut(words)
+    if cut is None:
+        return
+    a, b, c, d = words[0]['start'], words[cut-1]['end'], words[cut]['start'], words[-1]['end']
+    if (b-a < 1.2 or not .65 <= d-c <= 1.6 or not 0 <= c-b <= .6
+            or any(o['id'] != cue['id'] and o['start'] < cue['end']-.05 and o['end'] > cue['start']+.05 for o in cues)):
+        return
+    near = [t for t in turns or () if t['start'] < cue['end'] and t['end'] > cue['start']]
+    first = [t for t in near if t['end'] <= c+.06]
+    second = [t for t in near if t['end'] > c+.06]
+    names = [{t.get('speaker') for t in side} for side in (first, second)]
+    if any(len(n) != 1 or None in n for n in names) or names[0] == names[1]:
+        return
+    # Recognized words often end late, so the label can change shortly before.
+    stop, onset = max(t['end'] for t in first), min(t['start'] for t in second)
+    if onset < max(stop, b-.25):
+        return
+    # The cue may begin before its first word only inside the first speaker's turn.
+    if (not -.01 <= a-cue['start'] <= .25
+            or a-cue['start'] > .01 and not any(t['start'] <= cue['start']+.05 and t['end'] >= a for t in first)):
+        return
+
+    def held(side, x, y):
+        return sum(max(0, min(y, t['end'])-max(x, t['start'])) for t in side)
+    reply = held(second, c, d)
+    clear = reply >= .65*(d-c)
+    if held(first, a, b) < .8*(b-a) or not clear and (reply < .3 or reply < .4*(d-c)):
+        return
+    # Audio under the other label belongs to neither comparison.
+    left, b, c = max(a, b-3), min(b, onset), max(c, stop)
+    if not _pitch_apart(pitch, left, b, c, d, 4 if clear else 5):
+        return
+    for inset in (0., .06):
+        score = _number(compare(left+inset, b-inset, c+inset, d-inset))
+        if score is None or not -.999 <= score < .22:
+            return
+    return cut
+
+
 def split_exchanges(cues, issues, committed=(), render_start=None, *, window=None, prepared=(), revision=None, compare=None, turns=(), pitch=None):
     """Split a window continuation between words.
 
@@ -577,10 +651,12 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
                 cut = None
         elif window_cut:
             cut = window_cut
-        handoff = None
+        handoff = question = None
         if (window and not prior and not window_cut and cue['id'] not in blocked
                 and render_start <= cue['start'] and cue['end'] <= window[1]):
             handoff = _speaker_break(cue, words, compare, turns, pitch, cues, rapid_compare)
+            if handoff is None and russian:
+                handoff = question = _question_break(cue, words, compare, turns, pitch, cues)
             cut = handoff
         # Some recognizers include leading spaces in their word tokens,
         # others use separate words or a script without spaces. Accept only
@@ -605,13 +681,16 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
                 or any(w['start'] >= w['end'] and not (handoff and w['start'] == w['end'] and not _voiced(w))
                        for w in words)
                 or any(a['end'] > b['start'] for a, b in zip(words, words[1:]))
-                or abs(words[0]['start'] - cue['start']) > .01 or abs(words[-1]['end'] - cue['end']) > .01
+                # _question_break has already checked any lead-in before the first word.
+                or not question and abs(words[0]['start'] - cue['start']) > .01 or abs(words[-1]['end'] - cue['end']) > .01
                 or min(words[cut-1]['end'] - cue['start'], cue['end'] - words[cut]['start']) < .35
                 or not reproduced):
             result.append(cue)
             continue
         for part in (words[:cut], words[cut:]):
             a, b = part[0]['start'], part[-1]['end']
+            if question and part[0] is words[0]:
+                a = cue['start']
             text = text_of(part)
             key = hashlib.sha256(('%0.3f:%0.3f:%s' % (a, b, text)).encode()).hexdigest()[:24]
             reason = ('speaker_change' if handoff else 'prepared_prefix' if prior and prior[0].get('prepared') else

@@ -15,6 +15,10 @@ Pacing (the card is shared and the dub comes first): one block per tick(); tick(
 of the dub is waiting, and after a block that took t seconds the scout rests t * (1 - DUTY) / DUTY seconds. Any failure of a
 callable ends the scout quietly (``stopped`` names the reason): the map then simply stops growing and later windows behave
 as they did before the map existed.
+
+A streamed film (a YouTube .kvstream marker, relay.youtube_stream.RangeSession) is read through its registered audio-only
+input and only a little ahead of the windows the dub has reached (``limit``). A block that did not arrive whole is never
+fed: the same block is asked for again later, so the scout's timeline stays free of holes.
 """
 from __future__ import annotations
 
@@ -29,6 +33,20 @@ DUTY = .5                     # share of wall time the scout may keep the sideca
 MIN_PITCH_SECONDS = .6        # a turn at least this long, with nobody else speaking, gives one pitch sample
 PITCH_SAMPLES_PER_LABEL = 200
 KEEP_SECONDS = 90.0           # audio kept for pitch (turns are measured once they are final, a few seconds after they are fed)
+# Streamed films only:
+RANGE_LEAD_SECONDS = 60.0     # audio read at most this far past the windows the dub has reached
+RANGE_BRIDGE_SECONDS = 120.0  # a hole between reached windows up to this long is read through; a longer one is a seek
+RANGE_REBUILD_EVERY = 1       # with so small a lead the map is only ahead of the dub when every block is published
+RANGE_READ_TIMEOUT = 30.0     # seconds one block may take to arrive
+RANGE_SHORT_SECONDS = .08     # a block shorter than asked by more than this is incomplete (media.extract_audio's tolerance)
+RANGE_TAIL_SECONDS = .5       # ... except at the film's end: the listed duration can outlast the audio by this much
+RANGE_RETRIES = 8             # attempts in a row that may fail before the scout ends (about 5 minutes)
+REACHED_STATES = ('working', 'ready', 'approved')        # windows whose audio the dub itself reads or has read
+FINISHED_STATES = ('ready', 'approved')
+
+
+class BlockUnavailable(Exception):
+    """Nothing of this block reached the scout stream: the same block may be tried again."""
 
 
 def merge_turns(history, rows, cut, gap=.05):
@@ -57,8 +75,11 @@ def default_pitch(samples):
 class FilmScout:
     def __init__(self, artifact_path, duration, *, read_block, feed, centers, pitch=default_pitch, busy=lambda: False,
                  clock=time.monotonic, start=0.0, block_seconds=BLOCK_SECONDS, rebuild_every=REBUILD_EVERY_BLOCKS, duty=DUTY,
-                 thresholds=None):
+                 thresholds=None, limit=None):
         self.path, self.duration = artifact_path, float(duration)
+        self.limit = limit                    # streamed film: limit(position) -> film seconds that may be read now
+        self.waiting = None                   # a block that was read but not fed yet (streamed film only)
+        self.failures = 0                     # attempts in a row that fed nothing (streamed film only)
         self.read_block, self.feed, self.centers, self.pitch, self.busy, self.clock = read_block, feed, centers, pitch, busy, clock
         self.block_seconds, self.rebuild_every, self.duty = float(block_seconds), int(rebuild_every), float(duty)
         self.thresholds = dict(thresholds or {})
@@ -80,12 +101,22 @@ class FilmScout:
             return False
         if self.position >= self.duration - 1e-3:
             return self._finish('done')
+        seconds = min(self.block_seconds, self.duration - self.position)
+        if self.limit is not None and self.waiting is None and not self._may_read(seconds):
+            self.rest_until = self.clock() + 1.0
+            return False
         began = self.clock()
         try:
-            samples = self.read_block(self.position, min(self.block_seconds, self.duration - self.position))
+            samples, self.waiting = self.waiting, None
+            if samples is None:
+                samples = self.read_block(self.position, seconds)
             if samples is None or len(samples) == 0:
                 return self._finish('done')
-            reply = self.feed(samples, self.position)
+            if self.limit is not None and self.busy():
+                self.waiting = samples        # a window came up while the block was arriving: it goes first
+                return False
+            reply = self._feed(samples)
+            self.failures = 0
             if reply.get('created') and self.blocks:
                 # the sidecar was restarted: its labels start again at D000 and no longer mean what the map says
                 self.stopped = 'stream_restarted'
@@ -98,12 +129,37 @@ class FilmScout:
             self.blocks += 1
             if self.blocks % self.rebuild_every == 0:
                 self.rebuild()
+        except BlockUnavailable:
+            self.failures += 1
+            if self.failures > RANGE_RETRIES:
+                self.stopped = 'failed:BlockUnavailable'
+            self.rest_until = self.clock() + min(60.0, 5.0 * 2 ** (self.failures - 1))
+            return False
         except Exception as error:  # noqa: BLE001 - the scout is an extra: it ends, the dub goes on as before
             self.stopped = 'failed:%s' % type(error).__name__
             return False
         spent = self.clock() - began
         self.rest_until = self.clock() + spent * (1.0 - self.duty) / max(self.duty, 1e-3)
         return True
+
+    def _may_read(self, seconds):
+        """Whole blocks only: False until the dub has come far enough for this one."""
+        try:
+            return self.position + seconds <= float(self.limit(self.position)) + 1e-6
+        except Exception:  # noqa: BLE001 - progress that cannot be read now is asked again at the next step
+            return False
+
+    def _feed(self, samples):
+        """feed(). A streamed film's FIRST block may be fed again: the sidecar can still be loading, and no label exists yet
+        that a new stream could contradict. So may a block that feed() refused itself (BlockUnavailable). Any other later
+        failure leaves the stream's state unknown and ends the scout."""
+        try:
+            return self.feed(samples, self.position)
+        except Exception as error:
+            if self.limit is None or (self.blocks and not isinstance(error, BlockUnavailable)):
+                raise
+            self.waiting = samples
+            raise BlockUnavailable('not_fed') from None
 
     def _finish(self, reason):
         try:
@@ -167,22 +223,80 @@ class FilmScout:
         return self.artifact
 
 
+def _run_ffmpeg(ffmpeg, source, audio_index, centre, start, seconds, timeout):
+    import os
+    import subprocess
+    command = [str(ffmpeg), '-nostdin', '-v', 'error', '-ss', '%.3f' % start, '-t', '%.3f' % seconds, '-i', str(source),
+               '-map', '0:%d' % int(audio_index), '-vn', '-sn'] + (['-af', 'pan=mono|c0=FC'] if centre else ['-ac', '1']) + [
+               '-ar', str(RATE), '-f', 'f32le', '-']
+    flags = (0x00004000 | 0x08000000) if os.name == 'nt' else 0            # BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
+    return subprocess.run(command, capture_output=True, timeout=timeout, creationflags=flags)
+
+
 def ffmpeg_block_reader(ffmpeg, source, audio_index, centre):
     """read_block for a local file: the dialogue channel (front centre when the track has one, else a mono downmix) of
     [start, start + seconds) as 16 kHz mono float32, decoded by ffmpeg on the CPU at below-normal priority."""
     def read(start, seconds):
-        import os
-        import subprocess
         import numpy as np
-        command = [str(ffmpeg), '-nostdin', '-v', 'error', '-ss', '%.3f' % start, '-t', '%.3f' % seconds, '-i', str(source),
-                   '-map', '0:%d' % int(audio_index), '-vn', '-sn'] + (['-af', 'pan=mono|c0=FC'] if centre else ['-ac', '1']) + [
-                   '-ar', str(RATE), '-f', 'f32le', '-']
-        flags = (0x00004000 | 0x08000000) if os.name == 'nt' else 0        # BELOW_NORMAL_PRIORITY_CLASS | CREATE_NO_WINDOW
-        done = subprocess.run(command, capture_output=True, timeout=120, creationflags=flags)
+        done = _run_ffmpeg(ffmpeg, source, audio_index, centre, start, seconds, 120)
         if done.returncode != 0:
             raise RuntimeError('ffmpeg: ' + done.stderr[-200:].decode('utf-8', 'replace'))
         return np.frombuffer(done.stdout, dtype='<f4')
     return read
+
+
+def is_range_source(source):
+    return str(source or '').lower().endswith('.kvstream')
+
+
+def audio_only(session):
+    """True when the RangeSession has a separate audio input. Its audio index is 1 for a muxed input (media.extract_audio),
+    where reading sound would download the picture too."""
+    return session.audio_index == 0
+
+
+def range_block_reader(ffmpeg, source, centre, duration):
+    """read_block for a streamed film: as ffmpeg_block_reader, from the audio-only input registered for this marker. The
+    marker itself holds no media. A block that failed or is incomplete raises BlockUnavailable; a closed stream raises
+    ValueError, which ends the scout. No error carries the input's address (ffmpeg's own messages do)."""
+    def read(start, seconds):
+        import subprocess
+        import numpy as np
+        from .youtube_stream import range_session
+        last = start + seconds >= duration - 1e-3
+        if last and seconds <= RANGE_TAIL_SECONDS:
+            return np.zeros(0, dtype='<f4')
+        session = range_session(source)
+        if not audio_only(session):
+            raise ValueError('The stream has no separate audio')
+        try:
+            done = _run_ffmpeg(ffmpeg, session.audio, session.audio_index, centre, start, seconds, RANGE_READ_TIMEOUT)
+        except (OSError, subprocess.SubprocessError):
+            raise BlockUnavailable('not_read') from None
+        samples = np.frombuffer(done.stdout[:len(done.stdout) // 4 * 4], dtype='<f4')
+        expected = int(round(seconds * RATE))
+        missing = (expected - len(samples)) / RATE
+        if done.returncode != 0 or missing > (RANGE_TAIL_SECONDS if last else RANGE_SHORT_SECONDS):
+            raise BlockUnavailable('incomplete')
+        return samples[:expected]
+    return read
+
+
+def dubbed_runs(windows, bridge=RANGE_BRIDGE_SECONDS):
+    """The stretches of film the dub has reached: [{'start', 'end', 'updated', 'finished'}] in film order.
+
+    windows: [(start, end, state, updated)]. Windows with at most ``bridge`` seconds between them are one stretch; a longer
+    hole is a seek. The stretch with the latest 'updated' is where the viewer is now."""
+    runs = []
+    for start, end, state, updated in sorted(windows):
+        if state not in REACHED_STATES:
+            continue
+        if not runs or start - runs[-1]['end'] > bridge:
+            runs.append({'start': start, 'end': end, 'updated': updated, 'finished': False})
+        run = runs[-1]
+        run['end'], run['updated'] = max(run['end'], end), max(run['updated'], updated)
+        run['finished'] = run['finished'] or state in FINISHED_STATES
+    return runs
 
 
 def has_centre(stream):
@@ -196,13 +310,18 @@ class ScoutHost:
 
     It never starts a model: a block is fed only while the analysis worker of the dub is already warm
     (``analysis.scout_client()`` returns a client) and ``busy()`` says no window of the dub is waiting. A film whose scout
-    ended (done, failed, sidecar restarted) is not scouted again in this run of the app."""
+    ended (done, failed, sidecar restarted) is not scouted again in this run of the app.
+
+    A streamed film is scouted from the start of the stretch being dubbed, once a window of it is finished (the live Diart
+    stream is then up). After a seek the scout moves along only while it has fed nothing: film ids of one Diart stream mean
+    nothing to the next, so once a map exists the scout waits until the dub is back at its position."""
 
     def __init__(self, config, store, analysis, *, busy, terminal=('complete', 'error', 'cancelled', 'needs_review'), poll_seconds=.25):
         import threading
         self.config, self.store, self.analysis, self.busy, self.terminal, self.poll = config, store, analysis, busy, terminal, poll_seconds
         self._stop, self._thread = threading.Event(), None
         self._job_id = self._scout = self._client = None
+        self._spans = {}                      # window index -> (start, end) of the current streamed film
         self.finished = {}                    # job id -> why its scout ended
 
     def start(self):
@@ -232,9 +351,81 @@ class ScoutHost:
                 return job
         return None
 
+    def _map_path(self, job):
+        from pathlib import Path
+        return film_speakers.path_for(Path(self.config.cache) / str(job['id']))
+
+    def _build(self, job, **streamed):
+        payload = job.get('payload') or {}
+        fingerprint = str(payload.get('source_fingerprint') or job['id'])
+        duration = float(payload.get('duration') or 0.0)
+        stream = next((s for s in ((payload.get('media') or {}).get('streams') or ())
+                       if s.get('index') == payload.get('audio_index')), None)
+        if streamed:
+            read_block = range_block_reader(self.config['ffmpeg'], payload['source'], has_centre(stream), duration)
+        else:
+            read_block = ffmpeg_block_reader(self.config['ffmpeg'], payload['source'], payload['audio_index'], has_centre(stream))
+
+        def feed(samples, start):
+            if streamed:                               # the read can take a while: a worker that ended meanwhile is not revived
+                self._client = self.analysis.scout_client()
+                if self._client is None:
+                    raise BlockUnavailable('no_worker')
+            return self._client.scout_feed(samples, start, fingerprint)
+        return FilmScout(
+            self._map_path(job), duration, read_block=read_block, feed=feed,
+            centers=lambda: self._client.scout_centers(fingerprint), busy=self.busy, **streamed)
+
+    # ---- streamed films
+    def _refusal(self, job):
+        """Why a streamed film is not scouted at all, or None."""
+        from .youtube_stream import range_session
+        try:
+            session = range_session(job['payload']['source'])
+        except ValueError:
+            return 'skipped:stream_ended'
+        if not audio_only(session):
+            return 'skipped:muxed_source'
+        if film_speakers.load(self._map_path(job)):
+            return 'skipped:earlier_map'               # its film ids may be in use and a new stream cannot continue them
+        return None
+
+    def _current_run(self, job_id):
+        """The stretch of film being dubbed now (dubbed_runs), or None."""
+        windows = []
+        for row in self.store.chunk_rows(job_id):
+            if row['state'] not in REACHED_STATES:
+                continue
+            if row['idx'] not in self._spans:          # a receipt is large and its span never changes: read it once
+                payload = (self.store.chunk(job_id, row['idx']) or {}).get('payload') or {}
+                try:
+                    self._spans[row['idx']] = (float(payload['start']), float(payload['end']))
+                except (KeyError, TypeError, ValueError):
+                    continue
+            windows.append((*self._spans[row['idx']], row['state'], row['updated']))
+        return max(dubbed_runs(windows), key=lambda run: run['updated'], default=None)
+
+    @staticmethod
+    def _inside(run, position):
+        return run is not None and run['start'] - 1e-3 <= position <= run['end'] + RANGE_LEAD_SECONDS + 1e-3
+
+    def _limit(self, job_id, position):
+        run = self._current_run(job_id)
+        return run['end'] + RANGE_LEAD_SECONDS if self._inside(run, position) else position
+
+    def _anchor(self, job):
+        """Place a streamed film's scout that has fed nothing yet. True when it may take a step."""
+        run = self._current_run(job['id'])
+        if self._scout is not None and self._inside(run, self._scout.position):
+            return True
+        if run is None or not run['finished']:
+            return False
+        self._scout = self._build(job, start=run['start'], rebuild_every=RANGE_REBUILD_EVERY,
+                                  limit=lambda position: self._limit(job['id'], position))
+        return True
+
     def step(self):
         """One poll: pick the film, build its scout once, feed at most one block. True when a block was fed."""
-        from pathlib import Path
         if not film_speakers.enabled(self._beta()):
             return False
         job = self._job()
@@ -244,17 +435,16 @@ class ScoutHost:
         if client is None:
             return False
         self._client = client
+        streamed = is_range_source((job.get('payload') or {}).get('source'))
         if self._job_id != job['id']:
-            payload = job.get('payload') or {}
-            fingerprint = str(payload.get('source_fingerprint') or job['id'])
-            stream = next((s for s in ((payload.get('media') or {}).get('streams') or ())
-                           if s.get('index') == payload.get('audio_index')), None)
-            self._scout = FilmScout(
-                film_speakers.path_for(Path(self.config.cache) / str(job['id'])), float(payload.get('duration') or 0.0),
-                read_block=ffmpeg_block_reader(self.config['ffmpeg'], payload['source'], payload['audio_index'], has_centre(stream)),
-                feed=lambda samples, start: self._client.scout_feed(samples, start, fingerprint),
-                centers=lambda: self._client.scout_centers(fingerprint), busy=self.busy)
+            refusal = self._refusal(job) if streamed else None
+            if refusal:
+                self.finished[job['id']] = refusal
+                return False
+            self._scout, self._spans = None if streamed else self._build(job), {}
             self._job_id = job['id']
+        if streamed and (self._scout is None or not self._scout.blocks) and not self._anchor(job):
+            return False
         fed = self._scout.tick()
         if self._scout.stopped:
             self.finished[job['id']] = self._scout.stopped

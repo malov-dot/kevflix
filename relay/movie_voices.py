@@ -193,16 +193,27 @@ def _split_events(cue, evidence, turns, report, ident, raw):
     Boundary splits deliberately replace the cue ID. The original event
     classification may exclude a child, but cannot establish its identity.
     """
-    from .actor_reference import excerpt_solo_label
     source = cue['voice_source']
-    local = source.get('local_speaker')
-    binding = report.get('speaker_binding_evidence', {}).get('local_decisions', {}).get(local) or {}
+    binding = report.get('speaker_binding_evidence', {}).get('local_decisions', {}).get(source.get('local_speaker')) or {}
+    if (binding.get('decision') != ident or binding.get('reason') != source.get('bind_reason')
+            or binding.get('reason') not in ('known_ok', 'bound_existing')):
+        return None
+    return parent_events(cue, evidence, turns, report, raw)
+
+
+def parent_events(cue, evidence, turns, report, raw, *, prefix_guard=None):
+    """Events of the one solo utterance a boundary split was cut from. Says nothing about the actor.
+
+    With ``prefix_guard`` another speaker may follow in the rest of the parent.
+    The cue must then open the parent, and be solo until that many seconds
+    after the split. Such events can only exclude the cue.
+    """
+    from .actor_reference import excerpt_solo_label
+    local = cue['voice_source'].get('local_speaker')
     if (not raw or not local or cue.get('language') not in ('ru', 'rus')
             or cue.get('split_reason') not in ('window_clause', 'prepared_prefix', 'committed_prefix')
             or cue.get('source_cue_ids') or cue['id'] in evidence or cue.get('separate_reply')
-            or cue.get('basis') != 'audio' or cue.get('caption_index') is not None
-            or binding.get('decision') != ident or binding.get('reason') != source.get('bind_reason')
-            or binding.get('reason') not in ('known_ok', 'bound_existing')):
+            or cue.get('basis') != 'audio' or cue.get('caption_index') is not None):
         return None
     parents = [row for row in report.get('dialogue_raw_cues') or () if row['id'] == cue['split_parent']]
     if len(parents) != 1:
@@ -216,12 +227,16 @@ def _split_events(cue, evidence, turns, report, ident, raw):
                                           'separate_reply', 'source_cue_ids'))):
         return None
     words, original = cue.get('words'), parent.get('words')
-    span = parent['start'], parent['end']
+    span = solo = parent['start'], parent['end']
+    if prefix_guard is not None:
+        if not words or not original or words != original[:len(words)] or abs(cue['start']-span[0]) > .001:
+            return None
+        solo = cue['start'], cue['end']+prefix_guard
     if (not words or not original or len(words) >= len(original)
             or words not in (original[:len(words)], original[-len(words):])
             or cue['start'] != words[0]['start'] or cue['end'] != words[-1]['end']
             or not span[0] <= cue['start'] < cue['end'] <= span[1]
-            or excerpt_solo_label(turns, span, span) != raw):
+            or excerpt_solo_label(turns, solo, solo) != raw):
         return None
     events = classify(parent, evidence)
     if (not events or not all(math.isfinite(v) for v in events.values()) or events.get('Speech', 0) < .4

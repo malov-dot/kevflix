@@ -406,3 +406,143 @@ def extend_scene_voice(cues, all_cues, turns, voices, picks, decisions, evidence
             audit[c['id']]=dict(donor=donor['id'],source_hz=hz,donor_hz=tones[0],cosine=round(scores[0],4),
                 peer_cosines={p['id']:round(s,4) for p,s in zip(peers,scores[1:])})
     return audit
+
+
+NEW_VOICE_MIN_SECONDS = 3.         # shorter lines are left to stabilize_scene
+NEW_VOICE_GAP_SECONDS = .5         # a longer pause ends the passage
+NEW_VOICE_LINE_LIMIT = 6           # lines per window compared in new-actor passages (at most two new embeddings each)
+NEW_VOICE_EDGE_SECONDS = .06       # the match must also hold without the sounds next to the neighboring line
+NEW_VOICE_SPLIT_GUARD_SECONDS = 1. # same solo speaker needed after a split whose parent ends with someone else
+NEW_VOICE_MATCH = .70
+QUOTE_MARKS = '"«»„“”'
+
+
+def continue_new_voice(cues, all_cues, turns, voices, lending, evidence, report, measure, similarity):
+    """One clean own reference for the long consecutive lines of an actor first heard in this window.
+
+    A new identity has no saved voice to compare with, so only the lines
+    themselves can agree. Every line of the passage must match the audio that
+    would be lent. One disputed line rejects the whole passage, since a shared
+    label may then cover two actors.
+
+    A boundary split may take its events from its parent, but never lends.
+    If another speaker is heard later in that parent, its exact opening clause
+    can still end a passage: one raw turn must cover the whole passage and a
+    guard after the split, and the label must be bound to the same actor.
+    ``lending`` are cues that already lend their reference: they never borrow.
+    Returns (picks, audit). Nothing is written to a cue or to the movie bank.
+    """
+    from .borrowed_reference import contaminated_reference, _touches_other_dialogue
+    from .movie_voices import classify, parent_events
+    decisions=report.get('speaker_binding_evidence',{}).get('local_decisions',{})
+    selected={c['id'] for c in cues}
+    speech={}
+    prefixes=set()  # opening clauses of a parent that is not solo to its end
+
+    def labels(a,b):
+        return {t['speaker'] for t in turns if t['start']<b and t['end']>a}
+
+    def one_turn(a,b,raw):
+        return labels(a,b)=={raw} and any(t['speaker']==raw and t['start']<=a and t['end']>=b for t in turns)
+
+    def speaker(c):
+        """(window label, new actor, raw label) of a clear solo line with its own exact, admitted voice, else None."""
+        src=c.get('voice_source') or {}
+        local,ident=c.get('local_speaker'),src.get('bank_ident')
+        span=(c.get('line_reference') or {}).get('source_interval')
+        text=c.get('text') or ''
+        if (c['id'] not in selected or not local or not ident or src.get('local_speaker')!=local
+                or src.get('mode')!='line-own' or src.get('line_reason')=='merged_label'
+                or src.get('bind_reason')!='new_identity' or (decisions.get(local) or {}).get('reason')!='new_identity'
+                or c.get('language') not in ('ru','rus') or not (c.get('probability') or 0)>=.7
+                or not text.strip() or any(mark in text for mark in QUOTE_MARKS)
+                or text.lstrip().startswith(('-','–','—'))
+                or any(c.get(k) for k in ('unclear','turn_overlap','overlapped','overlap_intervals','overlap_relaxed',
+                        'singing','nonverbal','isolated_reply','separate_reply','caption_fallback'))
+                or len(c.get('source_cue_ids') or ())>1 or c.get('speaker')!='line-'+c['id'] or c['speaker'] not in voices
+                or c['end']-c['start']<NEW_VOICE_MIN_SECONDS
+                or not span or len(span)!=2 or not max(abs(span[0]-c['start']),abs(span[1]-c['end']))<=.001
+                or contaminated_reference(c,all_cues,turns)):
+            return None
+        raw=labels(c['start'],c['end'])
+        if len(raw)!=1 or None in raw:
+            return None
+        raw=next(iter(raw))
+        events=parent_events(c,evidence,turns,report,raw) if c.get('split_parent') else classify(c,evidence)
+        if not events and c.get('split_parent') and decisions[local].get('decision')==ident:
+            events=parent_events(c,evidence,turns,report,raw,prefix_guard=NEW_VOICE_SPLIT_GUARD_SECONDS)
+            if events:
+                prefixes.add(c['id'])
+        if (not events or not events.get('Speech',0)>=.45
+                or any(not events.get(k,0)<.035 for k in ('Whispering','Shout','Yell','Bellow','Screaming','Singing'))):
+            return None
+        speech[c['id']]=events['Speech']
+        return local,ident,raw
+
+    runs,run,last=[],[],None
+    for c in sorted(all_cues,key=lambda c:c['start']):
+        who=speaker(c)
+        follows=(who and who==last and -.04<=c['start']-run[-1]['end']<=NEW_VOICE_GAP_SECONDS
+                 and len(labels(run[-1]['start'],c['end']))==1)
+        if c['id'] in prefixes:
+            # It can only end a passage. A failed guard leaves the earlier lines as they were.
+            if follows and one_turn(run[0]['start']-NEW_VOICE_EDGE_SECONDS,c['end']+NEW_VOICE_SPLIT_GUARD_SECONDS,who[2]):
+                run.append(c)
+            run,last=[],None
+            continue
+        if follows:
+            run.append(c)
+            continue
+        run,last=[c],who
+        if who:
+            runs.append(run)
+
+    def inner(c):
+        a,b=c['line_reference']['source_interval']
+        return dict(c,line_reference=dict(c['line_reference'],
+            source_interval=[a+NEW_VOICE_EDGE_SECONDS,b-NEW_VOICE_EDGE_SECONDS]))
+
+    def matches(score):
+        return score is not None and NEW_VOICE_MATCH<=score<=1.00001
+
+    picks,audit={},{}
+    compared=0
+    for run in runs:
+        donors=[c for c in run if not c.get('split_parent')]
+        if (len(run)<2 or not donors or compared+len(run)>NEW_VOICE_LINE_LIMIT
+                or len({c['film_speaker'] for c in run if c.get('film_speaker')})>1):
+            continue
+        # An existing lender cannot borrow. Otherwise use the cleanest sample.
+        donor=min(donors,key=lambda c:(c['id'] not in lending,bool(_touches_other_dialogue(c,all_cues)),
+                                       -speech[c['id']],c['start']-c['end'],c['id']))
+        borrowers=[c for c in run if c is not donor and c['id'] not in lending]
+        if not borrowers:
+            continue
+        sound={c['id']:measure(c) for c in run}
+        if not all(m and m['hz'] and not m['clipped'] for m in sound.values()):
+            continue
+        hz,db=([m[k] for m in sound.values()] for k in ('hz','db'))
+        if 12*math.log2(max(hz)/min(hz))>2 or max(db)-min(db)>6:
+            continue
+        compared+=len(run)
+        scores={}
+        for c in run:
+            if c is donor:
+                continue
+            full=similarity(c,donor)
+            trimmed=similarity(inner(c),inner(donor)) if matches(full) else None
+            if not matches(trimmed):
+                break
+            scores[c['id']]=full,trimmed
+        else:
+            for c in borrowers:
+                gap=max(0.,c['start']-donor['end'],donor['start']-c['end'])
+                label=c['local_speaker']
+                picks[c['id']]=dict(donor=donor,same_raw_label=True,gap_seconds=round(gap,3),pitch_mismatch=False,
+                    label_relation='scene',adjacent=gap<=2,borrower_local_speaker=label,donor_local_speaker=label)
+                full,trimmed=scores[c['id']]
+                audit[c['id']]=dict(donor=donor['id'],source_hz=sound[c['id']]['hz'],donor_hz=sound[donor['id']]['hz'],
+                    cosine=round(full,4),trimmed_cosine=round(trimmed,4),event_parent=c.get('split_parent'),lines=len(run))
+                if c['id'] in prefixes:
+                    audit[c['id']]['parent_prefix_only']=True
+    return picks,audit

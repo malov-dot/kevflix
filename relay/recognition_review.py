@@ -1,5 +1,6 @@
 """Cross-check one unusually long Russian word against two readings of the source."""
 from difflib import SequenceMatcher
+import math
 from pathlib import Path
 import re
 from statistics import median
@@ -7,7 +8,7 @@ import tempfile
 import time
 
 from .process import Cancelled
-from .russian_speech import WORD_PROBABILITY
+from .russian_speech import SENTENCE_GAP_SECONDS, WORD_PROBABILITY
 from .word_review import isolated, token
 
 
@@ -28,6 +29,46 @@ _ADDRESS = re.compile('[А-ЯЁа-яё]+[^оеёуюыиэь][,!]')     # "Name,
 _WHOLE = re.compile(r'(?!.*([а-яё])\1\1)["«(]*[а-яё]+[,.!?…:;"»)]*')
 _FIRST_SECONDS = 2.         # without spare lead: at most this much of what the basic gap check left unspent
 _FIRST_CALL = .15           # assumed for one reading until a slower one is measured
+
+# A line that breaks off inside its last word ("...") while the same voice goes on.
+_TAIL_BEFORE = 7.           # seconds of context before the broken word
+_TAIL_AFTER = .85           # seconds after the end of the detected voice
+_TAIL_ROOM = (.6, 6.)       # uncovered seconds of the same turn; a longer stretch is no lost line end
+_TAIL_SOUND = .3            # of which at least this much is audible in the isolated voice
+_TAIL_SHIFT = .24           # largest time difference between two readings of one word
+_CUT_OFF = re.compile(r'[а-яё]{2,}(?:\.{2,}|…)')
+_SPELLED = re.compile('[а-яё]+(?:-[а-яё]+)*')
+_DANGLING = {'и', 'а', 'но', 'или', 'либо', 'что', 'чтобы', 'если', 'хотя', 'потому'}
+# Whole numerals only: _NUMBER also matches the beginnings of ordinary words.
+_NUMERIC = re.compile(r'н[оу]л[ьяюе]м?|один|одн(?:а|о|и|у|ой|ого|ому|им|их|ими|ом)|дв(?:а|е|ух|ум|умя|ое|оих|оим)|'
+                      r'тр(?:и|ех|ем|емя|ое|оих|оим)|четыр(?:е|ех|ем|ьмя)|четвер(?:о|ых|ым)|'
+                      r'(?:пят|шест|сем|девят)(?:ь|и|ью)|восемью?|восьми|восьмью|сорока?|девяност[оа]|ст[оа]|'
+                      r'двести|триста|четыреста|(?:двух|трех|четырех|пят[ьи]|шест[ьи]|сем[ьи]|восемь|восьми|девят[ьи])сот|'
+                      r'пол(?:у)?тор[аы]|(?:тысяч|миллион|миллиард|сотн|половин|перв|втор|четверт).*|трет(?:ий|ь.*)|'
+                      r'(?:пят|шест|седьм|восьм|девят|сот)(?:ый|ой|ого|ому|ым|ом|ая|ую|ое|ые|ых|ыми)|'
+                      r'.*(?:дцат|десят).*|.*[0-9].*')
+# Parts of one spelled number below a thousand: (words, room the part needs, room it leaves for the next part).
+_NUMBER_PARTS = (
+    (re.compile(r'ст[оа]|двести|триста|четыреста|(?:двух|трех|четырех|пят[ьи]|шест[ьи]|сем[ьи]|восемь|восьми|девят[ьи])сот'),
+     999, 99),
+    (re.compile(r'(?:два|три)дцат(?:ь|и|ью)|сорока?|(?:пять|шесть|семь|восемь)десят|(?:пяти|шести|семи|восьми)десяти|'
+                r'девяност[оа]'), 99, 9),
+    (re.compile(r'(?:один|две|три|четыр|пят|шест|сем|восем|девят)надцат(?:ь|и|ью)|десят(?:ь|и|ью)'), 99, 0),
+    (re.compile(r'один|одн(?:а|о|у|ой|ого|ому|им|ом)|дв(?:а|е|ух|ум|умя)|тр(?:и|ех|ем|емя)|четыр(?:е|ех|ем|ьмя)|'
+                r'(?:пят|шест|девят)(?:ь|и|ью)|сем[ьи]|восемь|восьми'), 9, 0))
+# One thousand, million or billion can begin a number: (its form, the forms its smaller parts take after it).
+# "тысячи двести" is no such number: it is the end of "две тысячи двести".
+_DIRECT = (r'сто|двести|триста|четыреста|(?:пять|шесть|семь|восемь|девять)сот|сорок|девяносто|.*дцать|.*десять?|'
+           r'один|одно|два|две|три|четыре|пять|шесть|семь|восемь|девять')
+_GENITIVE = (r'(?:ст|сорок|девяност)а|(?:двух|трех|четырех|пяти|шести|семи|восьми|девяти)сот|.*дцати|.*десяти|'
+             r'одно(?:го|й)|двух|трех|четырех|(?:пят|шест|сем|восьм|девят)и')
+_SCALES = {word: re.compile(parts) for word,parts in (
+    ('тысяча', _DIRECT+'|одна'), ('тысячу', _DIRECT+'|одну|одного'),
+    ('миллион', _DIRECT+'|одн(?:а|у|ого)'), ('миллиард', _DIRECT+'|одн(?:а|у|ого)'),
+    ('тысячи', _GENITIVE), ('миллиона', _GENITIVE), ('миллиарда', _GENITIVE))}
+_TAIL_NUMBER_SHIFT = .12    # three 40 ms recognizer frames: the readings of a number must match more closely
+_TAIL_CLOSE = (.42, .48)    # seconds before the first known word and after the detected voice in a number's third reading
+_TAIL_FRAMES = 25           # recognizer frames per second: a cut inside a frame can change the first word
 
 # Basic gap check: several clips share one call of the resident recognizer (one piece of at most 22 s).
 _BATCH_SECONDS = 20.
@@ -114,7 +155,7 @@ def _reading(rows, offset, left, target, right):
     return middle
 
 
-def _original(original, rate, start, stop, folder, client):
+def _original(original, rate, start, stop, folder, client, **options):
     import numpy as np
     import soundfile as sf
     from scipy.signal import resample_poly
@@ -125,7 +166,7 @@ def _original(original, rate, start, stop, folder, client):
     with tempfile.TemporaryDirectory(dir=folder, prefix='crosscheck-') as tmp:
         path = Path(tmp) / 'source.wav'
         sf.write(str(path), resample_poly(clip, 1, 3), 16000, subtype='PCM_16')
-        rows, info = client.speech(path, 'ru', vad=False)
+        rows, info = client.speech(path, 'ru', vad=False, **options)
         return rows if info.get('language') == 'ru' else []
 
 
@@ -354,6 +395,232 @@ def recover_first_word(segments, turns, origin, render_start, render_end, durati
                    recognition_pass='first-word-crosscheck')
     kept('agreed')
     check.update(adopted=True,before=old,after=new)
+    return result,[check]
+
+
+def _spelled(word):
+    return token(word).replace('ё','е')
+
+
+def _protected(text):
+    """A negation or a number: an existing word may neither become one nor stop being one."""
+    return text.startswith(('не','ни','без')) or bool(_NUMERIC.fullmatch(text))
+
+
+def _counted(words):
+    """How many words one whole spelled number and the complete word after it take at the beginning, else 0."""
+    room=999
+    forms=_SCALES.get(_spelled(words[0])) if words else None
+    if forms and re.search('[,;:.!?…]',words[0]['text']):
+        return 0
+    scale=1 if forms else 0     # at least one smaller part must follow it
+    for i,word in enumerate(words[scale:]):
+        text=_spelled(word)
+        part=next(((need,left) for pattern,need,left in _NUMBER_PARTS if pattern.fullmatch(text)),None)
+        if part is None:
+            # "недель" is a noun, not a negation.
+            whole=(i>0 and len(text)>=3 and _SPELLED.fullmatch(text) and text not in _DANGLING
+                   and (text.startswith('недел') or not _protected(text)) and not re.search(r'\.\.|…',word['text']))
+            return scale+i+1 if whole else 0
+        if part[0]>room or forms and not forms.fullmatch(text) or re.search('[,;:.!?…]',word['text']):
+            return 0
+        room=part[1]
+    return 0
+
+
+def _on_frames(start, stop, low, high):
+    """The nearest edges on whole recognizer frames, counted from the analysis origin, inside low..high."""
+    first=max(round(start*_TAIL_FRAMES),math.ceil(low*_TAIL_FRAMES-1e-6))
+    last=min(round(stop*_TAIL_FRAMES),math.floor(high*_TAIL_FRAMES+1e-6))
+    return first/_TAIL_FRAMES,last/_TAIL_FRAMES
+
+
+def _tail_candidates(segments, turns, origin, start, end, duration):
+    """Lines that break off inside their last word while the same detected voice goes on.
+    Yields (uncovered seconds of the turn, segment index, clip start, clip end, turn end), times from the analysis origin.
+    """
+    spans=[(t['start']-origin,t['end']-origin,t.get('speaker')) for t in turns]
+    for i,seg in enumerate(segments):
+        words=seg.get('words') or []
+        # An earlier check may have corrected another word of this line, so recognition_pass is allowed here.
+        if (len(words)<3 or any(seg.get(k) for k in _UNSAFE if k!='recognition_pass')
+                or seg.get('language','ru') not in ('ru','rus') or (seg.get('no_speech_probability') or 0)>.4
+                or ' '.join(seg['text'].split())!=' '.join(w['text'].strip() for w in words)):
+            continue
+        first,second,tail=words[-3:]
+        if (not _CUT_OFF.fullmatch(tail['text'].strip().casefold()) or _protected(_spelled(tail))
+                or not all(_SPELLED.fullmatch(_spelled(w)) and not re.search(r'\.\.|…',w['text']) for w in (first,second))
+                or _spelled(first)==_spelled(second) or max(len(token(first)),len(token(second)))<3
+                or first['end']>second['start'] or second['end']>tail['start']):
+            continue
+        inside=[t for t in spans if t[0]<tail['end'] and t[1]>first['start']]
+        if len(inside)!=1 or not inside[0][2]:
+            continue
+        onset,stop,_=inside[0]
+        others=[t for t in spans if t is not inside[0]]
+        lines=[(s['start'],s['end']) for s in segments if s is not seg]
+        if (onset>first['start']+.04 or any(t[0]<stop and t[1]>first['start'] for t in others)
+                or any(t[0]<tail['end'] and t[1]>first['start'] for t in lines)):
+            continue
+        high=min([duration,stop+_TAIL_AFTER]+[t[0] for t in others+lines if t[0]>=tail['end']])
+        last=min(stop,high)
+        if (_TAIL_ROOM[0]<=last-tail['end']<=_TAIL_ROOM[1]
+                and start<=origin+first['start'] and origin+last<=end):
+            yield last-tail['end'],i,max(0.,tail['start']-_TAIL_BEFORE),high,stop
+
+
+def _tail_heard(rows, offset, known):
+    """(words from the completed one on, None) when a reading repeats both words before it in place, else (None, reason)."""
+    words=[dict(w,start=w['start']+offset,end=w['end']+offset) for row in rows for w in row.get('words') or ()]
+    if not words:
+        return None,'nothing_heard'
+    # A failed Russian recognizer answers through Whisper.
+    if any(w.get('probability')!=WORD_PROBABILITY for w in words):
+        return None,'recognizer_unavailable'
+    if any(any(row.get(k) for k in _UNSAFE) or (row.get('no_speech_probability') or 0)>.4
+           or row.get('language','ru') not in ('ru','rus') for row in rows):
+        return None,'unclear_reading'
+    *anchors,tail=known
+    # Punctuation can move the end of a word by up to .3 s, but not its start.
+    found=[i for i in range(len(words)-2) if all(
+        _spelled(w)==_spelled(k) and abs(w['start']-k['start'])<=_TAIL_SHIFT and abs(w['end']-k['end'])<=_FIRST_END
+        for w,k in zip(words[i:],anchors))]
+    if len(found)!=1:
+        return None,'anchors_changed'
+    part=words[found[0]:]
+    full=part[2]
+    if (abs(full['start']-tail['start'])>_TAIL_SHIFT or full['end']-max(full['start'],tail['start'])<.05
+            or any(x['end']>y['start'] for x,y in zip(part[:2],part[1:3]))):
+        return None,'timing'
+    old,new=_spelled(tail),_spelled(full)
+    if not _SPELLED.fullmatch(new) or not new.startswith(old) or new==old:
+        return None,'not_completed'
+    # The broken word is no number itself. It may turn out to begin one, but only with all of that number and its noun.
+    if _protected(new) and not _counted(part[2:]):
+        return None,'protected_word'
+    # After a numeral, a thousand is the middle of a number whose beginning was not checked.
+    if new in _SCALES and _NUMERIC.fullmatch(_spelled(anchors[-1])):
+        return None,'protected_word'
+    return part[2:],None
+
+
+def _tail_agreed(first, second, stop, limit, shift=_TAIL_SHIFT):
+    """The completed word and the new words up to the first doubt, with the times of the first reading."""
+    kept=[]
+    for x,y in zip(first,second):
+        if (_spelled(x)!=_spelled(y) or not _SPELLED.fullmatch(_spelled(x))
+                or any(abs(x[k]-y[k])>shift for k in ('start','end')) or x['end']-x['start']<.05
+                or x['start']>=stop or x['end']>min(stop+_FIRST_END,limit-.08)
+                or kept and not 0<=x['start']-kept[-1]['end']<SENTENCE_GAP_SECONDS):
+            break
+        kept.append(x)
+    # The first part of a number is another number.
+    split=any(_NUMERIC.fullmatch(_spelled(w)) for words in (first,second) for w in words[len(kept):len(kept)+1])
+    while len(kept)>1 and (_spelled(kept[-1]) in _DANGLING or split and _NUMERIC.fullmatch(_spelled(kept[-1]))):
+        kept.pop()
+    return kept
+
+
+def _tail_repeats(known, fresh):
+    """Whether the new words say a word twice in a row or go back over the same line."""
+    said=list(map(_spelled,known[-2:]+fresh))
+    before=list(map(_spelled,known))
+    pairs=list(zip(said[2:],said[3:]))
+    return (any(x==y for x,y in zip(said,said[1:])) or len(set(pairs))<len(pairs)
+            or bool(set(pairs)&set(zip(before,before[1:]))))
+
+
+def recover_tail(segments, turns, origin, render_start, render_end, duration, reread,
+                 vocals, original, rate, folder, client, available):
+    """Hear the end of one line again when it breaks off inside a word and its speaker goes on.
+
+    The isolated voice and the original mix must both repeat the two words before the
+    broken one in place, complete it the same way and agree on every added word and its
+    time. The rest is left out. At most one line and two calls, paid for by spare lead.
+    Only the broken word changes; any doubt leaves the whole line as it was.
+
+    A word completed to a number needs more: both readings must agree on the whole number
+    and the noun after it, and a third call on a closer cut must repeat all of that.
+    Nothing after the noun is added. Its words are compared with the noise of the closer
+    cut: a line can fade below what counts as sound beside louder noise seconds before.
+    """
+    if (rate!=48000 or original is None or vocals is None or original.shape!=vocals.shape
+            or original.ndim!=2 or original.shape[1] not in (1,2)):
+        return segments,[]
+    found=list(_tail_candidates(segments,turns,origin,render_start,render_end,duration))
+    if not found:
+        return segments,[]
+    _,i,a,b,stop=max(found)
+    words=segments[i]['words']
+    tail=words[-1]
+    check=dict(kind='tail_words',start=tail['start'],end=tail['end'],adopted=False,added=0,
+               candidates=len(found),passes=[])
+    def kept(reason):
+        check['result']=reason
+        return segments,[check]
+    readings,near=[],None
+    try:
+        voice=_clip(vocals,rate,a,b,True)
+        if voice is None or _audible_seconds(voice,tail['end']-a,min(stop,b)-a)<_TAIL_SOUND:
+            return kept('no_voice')
+        for name in ('vocals','original'):
+            if not available():
+                return kept('low_lead')
+            # Numbers as words: digits cannot be compared letter by letter.
+            rows=(reread(a,b,True) if name=='vocals' else
+                  _original(original,rate,a,b,folder,client,spoken_numbers=True))
+            check['passes'].append(name)
+            heard,reason=_tail_heard(rows,a,words[-3:])
+            if reason:
+                return kept(reason)
+            readings.append(heard)
+        number=_protected(_spelled(readings[0][0]))
+        fresh=_tail_agreed(*readings,stop,b,_TAIL_NUMBER_SHIFT if number else _TAIL_SHIFT)
+        if not fresh:
+            return kept('no_consensus')
+        if number:
+            if not _counted(fresh):
+                return kept('no_consensus')
+            c,d=_on_frames(words[-3]['start']-_TAIL_CLOSE[0],stop+_TAIL_CLOSE[1],a,b)
+            if max(c-a,b-d)<_PHRASE_SHIFT:
+                return kept('no_third_window')
+            if not available():
+                return kept('low_lead')
+            rows=reread(c,d,True)
+            check['passes'].append('closer_vocals')
+            check['closer']=[round(float(c),3),round(float(d),3)]
+            heard,reason=_tail_heard(rows,c,words[-3:])
+            if reason:
+                return kept(reason)
+            fresh=_tail_agreed(fresh,heard,stop,d,_TAIL_NUMBER_SHIFT)
+            fresh=fresh[:_counted(fresh)]
+            if not fresh:
+                return kept('not_corroborated')
+            near=voice[max(0,round((c-a)*16000)):round((d-a)*16000)]
+        if _tail_repeats(words[:-1],fresh):
+            return kept('repetition')
+        local=[dict(w,start=w['start']-a,end=w['end']-a) for w in fresh]
+        if not _each_audible(local,voice,near):
+            return kept('inaudible_words')
+        refused=_refusal(local[1:] or local,a,voice,turns,origin,segments)
+        if refused:
+            return kept(refused)
+    except Exception as error:  # optional reading
+        _raise_hold(error)
+        check['error']=type(error).__name__
+        return kept('error')
+    # Keep the start and the capital letter of the broken word. Its "..." moves to the new end of the line.
+    old,new,text=token(tail),token(fresh[0]),tail['text']
+    at=text.casefold().index(old)
+    shown,mark=new[0].upper()+new[1:] if text[at].isupper() else new,text[at+len(old):]
+    added=[dict(tail,text=text[:at]+shown,end=fresh[0]['end'])]+fresh[1:]
+    if not re.search('[.!?…]$',added[-1]['text'].strip()):
+        added[-1]=dict(added[-1],text=added[-1]['text'].rstrip(' ,:;')+mark)
+    updated=words[:-1]+added
+    result=list(segments)
+    result[i]=dict(segments[i],end=updated[-1]['end'],words=updated,
+                   text=' '.join(w['text'].strip() for w in updated),recognition_pass='tail-crosscheck')
+    check.update(result='agreed',adopted=True,added=len(fresh)-1,before=old,after=' '.join(map(token,fresh)))
     return result,[check]
 
 
@@ -730,14 +997,31 @@ def _phrase_context(vocals, rate, first, last, low, high, lead, tail):
     return a,b
 
 
-def _each_audible(words, voice):
-    """Every word needs sound of its own in the isolated voice, not just two matching transcripts."""
+def _voice_levels(voice):
+    """(level of every 50 ms of a 16 kHz clip, the level that counts as sound in it)."""
     import numpy as np
     frames=voice[:len(voice)//800*800].reshape(-1,800)
     if not len(frames):
-        return False
+        return np.zeros(0),_PHRASE_FLOOR
     rms=np.sqrt(np.mean(frames**2,axis=1))
-    floor=max(_PHRASE_FLOOR,2*float(np.percentile(rms,10)))
+    return rms,max(_PHRASE_FLOOR,2*float(np.percentile(rms,10)))
+
+
+def _audible_seconds(voice, start, stop):
+    rms,floor=_voice_levels(voice)
+    return .05*int((rms[max(0,round(start/.05)):max(0,round(stop/.05))]>=floor).sum())
+
+
+def _each_audible(words, voice, near=None):
+    """Every word needs sound of its own in the isolated voice, not just two matching transcripts.
+    near: the part of the clip whose noise counts, instead of all of it. _PHRASE_FLOOR always holds.
+    """
+    import numpy as np
+    rms,floor=_voice_levels(voice)
+    if not len(rms):
+        return False
+    if near is not None:
+        floor=_voice_levels(near)[1]
     for word in words:
         first=int(word['start']/.05)
         level=rms[first:max(first+1,int(np.ceil(word['end']/.05)))]
