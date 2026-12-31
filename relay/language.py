@@ -1229,8 +1229,12 @@ class LanguageTools:
                  "no_speech_probability": float(found.no_speech_prob), "words": []}], {"language": 'en', "probability": 1.0}
 
     def _listen_closer(self, wav, vad):
+        # This is a verification of one already generated English take.
+        # Retain the full-context beam search, but do not let Whisper's
+        # temperature ladder keep sampling a doubtful line for tens of
+        # seconds. A mismatch remains a mismatch for the take reviewer.
         segments, info = self.first_listener.transcribe(str(wav), language='en', beam_size=5, vad_filter=vad,
-                                                        condition_on_previous_text=False)
+                                                        condition_on_previous_text=False, temperature=0.0)
         return ([{'start': float(x.start), 'end': float(x.end), 'text': x.text.strip(), 'log_probability': float(x.avg_logprob),
                   'no_speech_probability': float(x.no_speech_prob), 'words': []} for x in segments if x.text.strip()],
                 {'language': 'en', 'probability': 1.0, 'readback_beam_size': 5})

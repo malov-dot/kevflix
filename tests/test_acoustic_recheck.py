@@ -36,6 +36,30 @@ class AcousticRecheck(unittest.TestCase):
         word.update(start=1.98,end=2.02)
         self.assertEqual(self.check(rows)[1][0]['added'],0)
 
+    def test_more_than_three_gaps_with_lead_and_stop_on_seek(self):
+        gaps=[(i,i+.9) for i in range(5)]
+        self.client.audio_events.side_effect=lambda _,spans:[dict(Music=1.) for _ in spans]
+        with patch.object(review,'acoustic_gaps',return_value=gaps):
+            for budget,expected in (([True,True],5),([True,False],3)):
+                self.client.reset_mock()
+                _,checks=review.recover_unheard([],self.audio,self.audio,48000,20.,20.,28.,
+                    'test.wav',self.read,None,self.client,Mock(side_effect=budget))
+                self.assertEqual(sum(len(c.args[1]) for c in self.client.audio_events.call_args_list),expected)
+                if expected<5:
+                    self.assertEqual(checks[-1]['candidates'],5-expected)
+        self.read.assert_not_called()
+
+    def test_gap_budget_rechecks_playback_and_charges_later_reviews(self):
+        with patch('relay.playback_lead.seconds',side_effect=[0.,24.,30.,30.,30.,41.,0.]):
+            spare=actor.review_budget(None,'job',1,60.,90.,True)
+            self.assertFalse(spare(.75,gap=True))
+            self.assertFalse(spare(.75,gap=True))
+            self.assertTrue(spare(.75,gap=True))
+            self.assertTrue(spare(.75,gap=True))
+            self.assertFalse(spare(.75,gap=True))
+            self.assertFalse(spare(.25))
+            self.assertFalse(spare(.75,gap=True))
+
     def test_no_extra_work_on_seek_or_stall(self):
         result,checks=review.recover_unheard([],self.audio,self.audio,48000,20.,20.,28.,
                                           'test.wav',self.read,None,self.client,lambda:False)
@@ -58,19 +82,37 @@ class AcousticRecheck(unittest.TestCase):
         self.assertEqual(self.check(self.observed)[1],[])
 
 
+class MixedSongReview(unittest.TestCase):
+    def test_original_confirms_lyric_pair_but_not_spoken_interruptions(self):
+        for speech, music, expected in ((.30,.55,True),(.44,.50,False),(.20,.30,False)):
+            rows=[dict(id=i,language='ru',start=10.+2*i,end=11.+2*i,text='') for i in range(3)]
+            ev={i:dict(features=dict(tone_run_s=.4,tone_share=.5),
+                       events=dict(Music=.08,Speech=.35,Singing=.03)) for i in range(3)}
+            ev[2]['events']['Speech']=.8
+            check=Mock(return_value=[dict(Music=music,Speech=speech,Singing=.04)])
+            actor.protect_song_phrases(rows,ev,origin=10.,mix_events=check)
+            check.assert_called_once_with([[0.,3.]])
+            self.assertEqual([bool(c.get('unclear')) for c in rows],[expected,expected,False])
+
+
 class SpeakerReview(unittest.TestCase):
-    def make(self,words,starts,ends,turns,scores,hz=None):
+    def make(self,words,starts,ends,turns,scores,hz=None,group=False):
         tokens=[dict(text=' '+w,start=a,end=b,probability=.9) for w,a,b in zip(words.split(),starts,ends)]
         cue=dict(id='a',start=starts[0],end=ends[-1],language='ru',basis='audio',text=words,words=tokens)
+        if group:
+            from relay.dialogue_units import _unit
+            cue=_unit([cue],'transcript-utterance','A')
         return rc.split_exchanges([cue],[],[],0.,window=(0.,10.,11.),turns=turns,
                                   compare=Mock(side_effect=scores),pitch=Mock(side_effect=hz))
 
     def test_hidden_answer(self):
-        def read(scores):
+        def read(scores,group=False):
             return self.make('верни свои вещи не вернём ничего',
                      [1,1.6,2.1,2.7,2.9,3.5],[1.6,2.1,2.5,2.9,3.5,4.3],
-                     [dict(speaker='A',start=.8,end=5.)],scores)
+                     [dict(speaker='A',start=.8,end=5.)],scores,group=group)
         self.assertEqual([c['text'] for c in read([.22,.26])],['верни свои вещи','не вернём ничего'])
+        self.assertEqual(len(read([.22,.26],group=True)),2)
+        self.assertEqual(len(read([.22,.45],group=True)),1)
         self.assertEqual(len(read([.22,.45])),1)
         self.assertEqual(len(read([None])),1)
 

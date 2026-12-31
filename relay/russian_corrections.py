@@ -193,10 +193,20 @@ def _speaker_break(cue, words, compare, turns, pitch):
     import math
     spans = cue.get('overlap_intervals') or ()
     if (not compare or len(words) < 4
-            or cue.get('source_cue_ids') or cue.get('split_parent')
+            or cue.get('split_parent')
             or any(cue.get(k) for k in ('unclear', 'singing', 'nonverbal', 'overlapped', 'turn_overlap'))
             or any((w.get('probability') or 0) < .7 for w in words)):
         return
+    # Grouping wraps even one untouched ASR utterance. Keep its word
+    # timings eligible, but never reopen an assembled or retimed unit.
+    ids = cue.get('source_cue_ids')
+    unit = cue.get('dialogue_unit') or {}
+    if ids or unit:
+        if (not ids or len(ids) != 1 or unit.get('basis') != 'transcript-utterance'
+                or unit.get('member_cue_ids') != ids or unit.get('caption') or unit.get('dash_part')
+                or cue.get('source_intervals') != [[cue['start'], cue['end']]]
+                or any(w.get('source_cue_id') != ids[0] for w in words)):
+            return
     if not spans:
         return _unmarked_break(cue,words,compare,turns,pitch)
     if len(spans)!=1 or not cue.get('speaker'):

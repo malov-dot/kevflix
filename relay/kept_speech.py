@@ -20,7 +20,7 @@ Rule (owner, 2026-10-20: a word that is left original must not be cut):
             lose exactly the zones, so the word and a margin of KEEP_PAD_SECONDS around it are the original, bit for bit apart from
             the 10 ms envelope fade, and every core is removed as it was.
 
-Stdlib only; spans are absolute seconds.
+Spans are absolute seconds. The stem and generated-audio checks run only in the mixer.
 """
 from __future__ import annotations
 
@@ -143,6 +143,51 @@ def reply_onsets(spans, placements, committed, origin):
             continue
         clear.append((start,a))
     return clear
+
+
+def isolated_turns(intervals, placements, committed, turns, render_start, render_end, *,
+                   stem, generated, rate, origin, lfe_index=None):
+    """Protect a short, separately diarized reply between two dubbed turns.
+
+    keep_zones merges labels before applying the word minimum. A complete
+    interjection can be shorter than that minimum plus the two grace periods.
+    Require both neighbours to be real, replaced speakers. Neither their
+    source spans nor their English takes may reach into the reply.
+    """
+    from .speech_activity import ACTIVITY_FADE_SECONDS, span_activity_intervals
+    ordered = sorted((t for t in turns or () if isinstance(t, dict)), key=lambda t:t['start'])
+    if len(ordered) < 3 or not intervals or stem is None or len(stem) != len(generated):
+        return []
+    records = [c for c,_ in placements]+list(committed)
+    cores = merge([span for row in records for span in record_spans(row)])
+    occupied = cores + [(p['start'],p['end']) for _,p in placements]
+    occupied.extend((c['start'],c['end']) for c in committed)
+    holes = []
+    for left, turn, right in zip(ordered, ordered[1:], ordered[2:]):
+        a,b = turn['start'], turn['end']
+        if (not render_start <= a < b <= render_end or not .15 <= b-a <= .6
+                or not all(t.get('speaker') for t in (left,turn,right))
+                or turn['speaker'] in (left['speaker'],right['speaker'])
+                or not 0 <= a-left['end'] <= .25 or not 0 <= right['start']-b <= .25
+                or any(t is not turn and t['start'] < b and t['end'] > a for t in ordered)
+                or any(s < b and e > a for s,e in occupied)
+                or not any(s < b and e > a for s,e in intervals)):
+            continue
+        if (not any(0 <= a-e <= .25 and min(e,left['end'])-max(s,left['start']) >= .15 for s,e in cores)
+                or not any(0 <= s-b <= .12 and min(e,right['end'])-max(s,right['start']) >= .15 for s,e in cores)):
+            continue
+        lo,hi = round(a*rate)-round(origin*rate), round(b*rate)-round(origin*rate)
+        if lo < 0 or hi > len(generated) or generated[lo:hi].any():
+            continue
+        try:
+            active = span_activity_intervals(stem, rate, a, b, origin, pad_before=0., pad_after=0.,
+                                             lfe_index=lfe_index)
+        except ValueError:
+            continue
+        if sum(stop-start for start,stop in active) >= max(.1,.6*(b-a)):
+            # Keep both envelope fades inside the undubbed span.
+            holes.append((a+ACTIVITY_FADE_SECONDS,b-ACTIVITY_FADE_SECONDS))
+    return holes
 
 
 def _missing_answer(cue, words):

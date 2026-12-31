@@ -35,6 +35,7 @@ class ReadbackDispatch(unittest.TestCase):
         _,info=tools.speech('test.wav','en',finished_line=True,beam_size=1)
         self.assertEqual(info['readback_beam_size'],5)
         self.assertEqual(tools.first_listener.transcribe.call_args.kwargs['beam_size'],5)
+        self.assertEqual(tools.first_listener.transcribe.call_args.kwargs['temperature'],0.0)
 
     def test_compact_second_pass_and_uncertainty_fallback(self):
         tools = language.LanguageTools.__new__(language.LanguageTools)

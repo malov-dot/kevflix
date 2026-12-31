@@ -564,17 +564,21 @@ def original_dialogue_rows(cues, fallback):
 
 
 def review_budget(store, job_id, revision, start, end, enabled):
-    """Never wait to build lead. Spend only spare time above a full production interval."""
+    """Never wait for lead. Reserve playback time before optional review."""
     from .playback_lead import seconds
     spent = 0.
-    def available(cost=0.):
+    def available(cost=0., *, gap=False):
         nonlocal spent
         if not enabled or end <= start:
             return False
         lead = seconds(store,job_id,revision,time.time())
         # The shared renderer still needs time for the next scene. As the
         # lead grows, more checks fit. Recheck each time, including on seeks.
-        if lead <= end-start or spent+cost > (lead-(end-start))*.15:
+        # Small, isolated speech probes can start sooner than the more
+        # expensive translation and synthesis retries. They still debit
+        # the same budget and require a fresh, playing TV position.
+        reserve = min(end-start, 20.) if gap else end-start
+        if lead <= reserve or spent+cost > (lead-reserve)*.15:
             return False
         spent += cost
         return True
@@ -2558,7 +2562,7 @@ def _song_bed_levels(background, rate, origin, start, end):
     return tuple(round(float(db), 1) for db in 10*np.log10(1e-12 + np.percentile(power, [20, 50])))
 
 
-def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0., phrase_events=None):
+def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0., phrase_events=None, mix_events=None):
     """Keep a sung phrase intact across fragmented recognition results.
 
     The event model hears isolated vocals. Inspect the already separated bed
@@ -2644,6 +2648,31 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
             continue
         if (spoken is not None and spoken < .25 and sung >= .04 and music >= .10 and backed(i)):
             keep([i], 'isolated_melodic_phrase')
+
+    # Two separated melodic fragments may each sound like speech once
+    # the accompaniment is removed. Recheck the entire phrase in the mix.
+    # Require independent vocal evidence on BOTH sides. Do not extend the
+    # verdict to adjacent dialogue or through an already protected cue.
+    if mix_events is not None:
+        def possible_lyric(i):
+            speech, song, music = labels(i)
+            f = features(i)
+            return (cues[i].get('language') in ('ru','rus') and eligible(i)
+                    and speech < .43 and song >= .015 and music >= .04
+                    and (f.get('tone_run_s') or 0.) >= .30
+                    and (f.get('tone_share') or 0.) >= .30)
+        pairs = [(i,i+1) for i in range(len(cues)-1)
+                 if 0 <= cues[i+1]['start'] - cues[i]['end'] <= 2.5
+                 and 2 <= cues[i+1]['end'] - cues[i]['start'] <= 10
+                 and possible_lyric(i) and possible_lyric(i+1)]
+        if pairs:
+            spans = [[cues[a]['start']-origin, cues[b]['end']-origin] for a,b in pairs]
+            for pair, events in zip(pairs, mix_events(spans) or ()):
+                ev, _ = _events_dict(events)
+                music, speech = ev.get('Music',0.), ev.get('Speech',1.)
+                if (music >= .4 and speech < .38 and music >= speech + .14
+                        and max(ev.get(k,0.) for k in SING_LABELS) >= .03):
+                    keep(pair, 'melodic_pair_in_mix')
 
     # An isolated singer can be classified as ordinary speech throughout.
     # Require repeated, rhythmically aligned words AND an independent beat
@@ -3277,7 +3306,7 @@ class ActorPipeline:
                     if min(float(item['end']),float(segment['end'])+.1)>max(float(item['start']),float(segment['start'])-.1)]
         return apply_second_readings(segments,picks,redecode)
 
-    def _nonverbal_audio(self,owner,speech,rate,origin,cues,folder,*,background=None):
+    def _nonverbal_audio(self,owner,speech,rate,origin,cues,folder,*,background=None,original=None):
         """Marks cues whose ORIGINAL audio is not speech to dub: singing or chant, coughs, sneezes, sighs, screams without
         words, silence the recognizer invented text over, and audio that is English in a foreign film. Evidence: the
         language of the audio (cue['language']), pitch and level measured on the separated vocals, and AudioSet labels from
@@ -3307,8 +3336,20 @@ class ActorPipeline:
                 return self._language_client(owner).audio_events(wav, intervals)
             except (MovieConfigurationError, MovieContentFallback):
                 return []
+        def mix_events(intervals):
+            import tempfile
+            try:
+                with tempfile.TemporaryDirectory(dir=folder, prefix='melody-') as tmp:
+                    path=Path(tmp)/'mix.wav'
+                    mix=original.mean(axis=1) if original.ndim==2 else original
+                    sf.write(path,_evidence.to_mono_16k(mix,rate),16000,subtype='FLOAT')
+                    return self._language_client(owner).audio_events(path, intervals)
+            except (MovieConfigurationError, MovieContentFallback, OSError) as exc:
+                import logging
+                logging.getLogger(__name__).warning('Song mix check unavailable: %s',type(exc).__name__)
+                return []
         protect_song_phrases(cues, decided, rate=rate, origin=origin, background=background,
-                             phrase_events=phrase_events)
+                             phrase_events=phrase_events, mix_events=mix_events if original is not None else None)
         return decided
 
     def _english(self,owner,text,language):
@@ -3651,7 +3692,7 @@ class ActorPipeline:
                 from . import recognition_review
                 try:
                     segments,extra=recognition_review.recover_unheard(segments,speech,original,rate,origin,
-                        render_start,render_end,analysis_wav,reread,folder,self._language_client(owner),lambda:spare(.75))
+                        render_start,render_end,analysis_wav,reread,folder,self._language_client(owner),lambda:spare(.75,gap=True))
                     russian_checks.extend(extra)
                 except (MovieConfigurationError,MovieContentFallback) as exc:
                     russian_checks.append(dict(kind='acoustic_gap',result=type(exc).__name__))
@@ -3712,6 +3753,7 @@ class ActorPipeline:
             reason=nonverbal_reason(cue.get('text')) or sparse_speech_reason(float(cue['end'])-float(cue['start']),len(cue.get('words') or []))
             if reason:cue['unclear']=True;cue['nonverbal']=reason
         window_language=language['language']
+        youtube = isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
         nonverbal_record={}
         for cue in cues:
             cue['language'],cue['language_from_audio']=cue_language(cue,language_spans,origin,window_language)
@@ -3719,6 +3761,7 @@ class ActorPipeline:
                 cue['unclear']=True;cue['nonverbal']='english_audio'      # English spoken in a foreign film: it stays as it is
         if policy_knobs['nonverbal_audio']:
             nonverbal_record=self._nonverbal_audio(owner,speech,rate,origin,cues,folder,
+                original=original if youtube else None,
                 background=fp_arrays['background'] if first_pass is not None else None)
         raw_source_cues=None
         if line_voice_mode:
@@ -3746,7 +3789,6 @@ class ActorPipeline:
                                    'minimum_similarity':min(scores),'utterances':len(values)})
         if line_voice_mode:
             raw_source_cues=copy.deepcopy(cues)
-            youtube = isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id')
             if youtube and policy_knobs['fragment_seconds']:
                 def segment_probe(c):
                     return segment_vectors.get((round((c['start']-origin)*16000),round((c['end']-origin)*16000)))
@@ -5179,6 +5221,11 @@ class ActorPipeline:
             if replies:
                 intervals=_kept.subtract(intervals,replies)
                 report['kept_speech']['uncovered_replies']=replies
+            isolated=_kept.isolated_turns(intervals,placed,committed,report.get('raw_turns'),render_start,render_end,
+                stem=activity,generated=generated,rate=rate,origin=origin,lfe_index=lfe)
+            if isolated:
+                intervals=_kept.subtract(intervals,isolated)
+                report['kept_speech']['isolated_turns']=isolated
         envelope=replacement_envelope(len(original),rate,origin,merge_intervals(intervals),fade_seconds=.01)
         if carried_take_fix(self.config):
             # F01: a wall this render raised (a cue kept original) never covers a take that is already committed: the take

@@ -23,6 +23,22 @@ class SpeakerBreak(unittest.TestCase):
         self.assertEqual(sum((c['words'] for c in rows), []),self.cue['words'])
         self.assertTrue(all(c['speaker'] is None and c['separate_reply'] for c in rows))
 
+    def test_single_utterance_wrapper_keeps_timed_handoff(self):
+        from relay.dialogue_units import _unit
+        cue = _unit([self.cue], 'transcript-utterance', 'a')
+        cue['overlap_intervals'] = self.cue['overlap_intervals']
+        rows = self.check_rows(**cue)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([w for c in rows for w in c['words']], cue['words'])
+        for c in rows:
+            self.assertEqual(c['split_parent'], cue['id'])
+            self.assertIsNone(c['speaker'])
+            self.assertFalse(set(c) & {'dialogue_unit', 'source_intervals', 'source_cue_ids'})
+        for changes in (dict(source_cue_ids=['a','b']),dict(source_intervals=[[1.,4.]]),
+                        dict(dialogue_unit=dict(cue['dialogue_unit'],basis='caption')),
+                        dict(words=[dict(w,source_cue_id='b') for w in cue['words']])):
+            self.assertEqual(len(self.check_rows(**dict(cue,**changes))),1)
+
     def test_no_ambiguous_cut(self):
         for score in (None,.65,-1,float('nan')):
             self.assertEqual(len(self.check_rows(score)),1)

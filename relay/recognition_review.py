@@ -203,11 +203,20 @@ def recover_unheard(segments, vocals, original, rate, origin, start, end, analys
     checks=[]
     # Classification and both recognition passes draw from measured lead.
     # Never queue these optional requests on a cold start, seek or stall.
-    if not available():
-        return segments,[dict(kind='acoustic_gap',result='low_lead',candidates=len(gaps),added=0)]
-    intervals=gaps[:3]
-    events=client.audio_events(analysis_wav,intervals)
-    for (a,b),labels in zip(intervals,events or ()):
+    def classified():
+        # Bound the work between playback checks, not the number of gaps
+        # that can be reviewed while the renderer is ahead.
+        for offset in range(0,len(gaps),3):
+            if not available():
+                checks.append(dict(kind='acoustic_gap',result='low_lead',
+                                   candidates=len(gaps)-offset,added=0))
+                return
+            intervals=gaps[offset:offset+3]
+            events=client.audio_events(analysis_wav,intervals)
+            if not events:
+                return
+            yield from zip(intervals,events)
+    for (a,b),labels in classified():
         check=dict(kind='acoustic_gap',start=a,stop=b,added=0)
         checks.append(check)
         if (not labels or labels.get('Speech',0)<.40 or labels.get('Music',0)>.20
