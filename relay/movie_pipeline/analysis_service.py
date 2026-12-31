@@ -1229,6 +1229,28 @@ class LanguageClient(_Client):
         """One {label: probability} (or None) per [start, end] span of a 16 kHz wav; all None without a classifier folder."""
         return list(self._call('audio_events', {'wav': _FileArg(wav), 'spans': [[float(a), float(b)] for a, b in spans]}))
 
+    def review_english(self, rows):
+        """Cancel only the optional request on expiry, never kill the shared worker."""
+        from types import SimpleNamespace
+        from ..movie_faults import MovieContentFallback
+        owner = self._owner or _NoOwner()
+        until = time.monotonic() + 2.
+        class ReviewStop:
+            expired = False
+            def is_set(self):
+                if owner.cancelled.is_set():
+                    return True
+                self.expired = time.monotonic() >= until
+                return self.expired
+        stop = ReviewStop()
+        try:
+            return LanguageClient(self._service, SimpleNamespace(cancelled=stop)).english_batch(rows)
+        except AnalysisCancelled as error:
+            if (owner.cancelled.is_set() or not stop.expired or error.fault_code!='window_cancelled'
+                    or getattr(self._service,'_closed',False)):
+                raise
+            raise MovieContentFallback('review_deadline','Translation review expired') from None
+
     def english_batch(self, rows):
         """Translate several cues in one go (Qwen3: left-padded batches of at most 16 rows in the warm GPU child).
 

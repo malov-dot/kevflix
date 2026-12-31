@@ -563,6 +563,24 @@ def original_dialogue_rows(cues, fallback):
     return rows
 
 
+def review_budget(store, job_id, revision, start, end, enabled):
+    """Never wait to build lead. Spend only spare time above a full production interval."""
+    from .playback_lead import seconds
+    spent = 0.
+    def available(cost=0.):
+        nonlocal spent
+        if not enabled or end <= start:
+            return False
+        lead = seconds(store,job_id,revision,time.time())
+        # The shared renderer still needs time for the next scene. As the
+        # lead grows, more checks fit. Recheck each time, including on seeks.
+        if lead <= end-start or spent+cost > (lead-(end-start))*.15:
+            return False
+        spent += cost
+        return True
+    return available
+
+
 def caption_reserve(store, job_id, revision, now):
     """No extra translator work at startup, on stale heartbeats or near a stall."""
     import sqlite3
@@ -859,7 +877,7 @@ def fit_clear_fast_speech(path, receipt, *, text, span, window, lead, cfg, check
     return take[0], dict(take[1], paced_before_retry=True, paced_pitch_delta_st=final_delta)
 
 
-def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS,shorten_first=False,pitch_distance=None,repair_failed_voice=False):
+def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEEDS,recoverable=lambda error:False,concise=None,line_span=None,concise_seeds=CONCISE_SEEDS,shorten_first=False,pitch_distance=None,repair_failed_voice=False,review_pitch=None):
     """(path,receipt) is a take already passed through fit_rendered_take. It is accepted when it fits `window` and, if a
     `check(path,receipt) -> {'critical': bool, 'error': float}` (readback) is given, reads back with no critical change, an
     ordinary word error <= READBACK_ORDINARY_ERROR and, when the verdict also carries the readback transcript
@@ -898,6 +916,8 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
             words=english_word_count(intended)
             if words>=5 and 0<seconds and words>3.1*min(seconds,window):entry['fast']=True
         missing=missing_tail_words(intended,verdict.get('readback')) if check is not None else None
+        if review_pitch and intended and verdict.get('readback'):
+            entry['exact_words'] = word_error(intended,verdict['readback']) == 0
         if missing is not None:
             entry['tail_ok']=not missing
             if missing:entry['tail_missing']=missing
@@ -941,6 +961,18 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         if attempts[-1][0]['accepted'] and not attempts[-1][0].get('pitch_burst'):break
         if clear_but_word_limited(initial,receipt.get('requested_text')):break
         attempt(seed)
+    # With a confirmed playable lead, also check an otherwise accepted but
+    # off-register line. Use the same actor, text and approved alternate. The
+    # ordinary winner stays first until the stricter pitch comparison below.
+    if (len(attempts)==1 and initial['accepted'] and initial.get('tail_ok') is True
+            and not initial.get('voice_unmeasured') and pitch_distance and review_pitch and review_pitch(0.)):
+        delta=pitch_distance(path)
+        if delta is not None and 3 <= delta <= 9 and primary != 7 and 7 in seeds and review_pitch(max(.75,window*.4)):
+            attempt(7)
+            alternate=attempts[-1][0]
+            if alternate.get('voice_unmeasured') or not alternate.get('exact_words'):
+                # No optional pitch improvement can displace words.
+                alternate.update(accepted=False,pitch_review_rejected=True)
     usable=[item for item in attempts if item[1] is not None]
     # A bad reading can survive both approved seeds even at a normal
     # speaking rate. Try a different faithful wording on the same actor.
@@ -1000,6 +1032,7 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
                     and entry['factor']<=PREFERRED_FIT_FACTOR
                     and abs(entry['seconds']-target)<=abs(best[0]['seconds']-target)+LINE_FIT_TOLERANCE_SECONDS)
         peers=[item for item in usable if item[2]==best[2] and not item[0]['critical']
+               and not item[0].get('pitch_review_rejected')
                and not item[0].get('pitch_burst')
                and not item[0]['overrun'] and item[0]['error']<=best[0]['error']
                and item[0].get('tail_ok') is True and item[0]['fast']<=best[0]['fast']
@@ -3470,6 +3503,8 @@ class ActorPipeline:
         # Include speech-gap recovery in the agreement check. A recovered
         # fragment can overlap a number in the primary reading.
         russian_checks=[]
+        spare=review_budget(store,job_id,revision,render_start,render_end,
+            bool((self._audio_stream or {}).get('kevflix_youtube_id') and language['language']=='ru'))
         if line_voice_mode and language['language']=='ru':
             def reread(start=None,stop=None,spoken_numbers=True):
                 owner.check()
@@ -3491,6 +3526,11 @@ class ActorPipeline:
             if isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id'):
                 segments,gap_checks=russian.restore_gaps(segments,turns,origin,render_start,render_end,reread)
                 russian_checks.extend(gap_checks)
+                if spare():
+                    from . import word_review
+                    segments,interior=word_review.recover(segments,turns,origin,render_start,render_end,
+                        len(recognition)/16000.,reread,lambda:spare(.35))
+                    russian_checks.extend(interior)
             segments,turn_checks=russian.restore_turns(segments,turns,origin,render_start,render_end,reread)
             russian_checks.extend(turn_checks)
             elapsed=time.perf_counter()-review_start
@@ -4014,7 +4054,7 @@ class ActorPipeline:
             candidates = [c for c in active if c['id'] not in reserved]
             delivery_cuts = movie_voices.assign(candidates, bank, nonverbal_record, turns, speech, rate, origin,
                 _periodic_pitch, probe, report, overlap_policy(self.config)['bank_min'],
-                self.config['actor_reference_seconds'], all_cues=all_cues)
+                self.config['actor_reference_seconds'], all_cues=all_cues, review=spare(.25))
             report['line_voice_policy'].update(voice_policy='movie-delivery-v2',extra_voice_probes=len(new_probes))
             selected = {c['speaker'] for c in candidates if (c.get('voice_source') or {}).get('delivery')}
             admit_bank(selected, delivery_cuts)
@@ -4100,6 +4140,23 @@ class ActorPipeline:
                     continue
                 translated_rows.append({'id':row['id'],'english':english,'translation':basis})
             sources={row['id']:row for row in translation_rows}
+            if translated_rows and spare(2.):
+                from . import dialogue_review
+                owner.check()
+                optional=getattr(self._language_client(owner),'review_english',None)
+                if optional:
+                    reviewed=[dict(row) for row in translated_rows]
+                    try:
+                        review=dialogue_review.review(sources,reviewed,optional)
+                    except (MovieContentFallback,MovieConfigurationError,OSError) as error:
+                        if getattr(error,'fault_code',None)!='review_deadline':
+                            _check_caption_failure(error)
+                        owner.check()
+                        report['translation_review_error']=getattr(error,'fault_code',type(error).__name__)
+                    else:
+                        owner.check()
+                        translated_rows=reviewed
+                        report['translation_review']={'checked':len(translated_rows),'retries':review}
             overlong=[(row,words) for row in translated_rows if sources[row['id']].get('language') in ('ru','rus')
                       for words in [overlong_translation(row['english'],line_seconds[row['id']])] if words]
             if overlong:
@@ -4463,6 +4520,8 @@ class ActorPipeline:
                     'voice_unmeasured':bool(voice_check and not voice_check.measured(path,receipt)),
                     'error':entry['readback_word_error'],
                     'readback':entry['readback'],'intended':receipt.get('requested_text') or cue['english']}
+        pitch_spare=review_budget(store,job_id,revision,render_start,render_end,
+            bool((self._audio_stream or {}).get('kevflix_youtube_id')))
         def fit_take(cue,path,receipt,window,again=None):
             """Fit the take into its slot; when it still overruns or does not read back clean and `again(seed)` can render
             the same words on another seed, search the retry seeds (choose_take). The result is published under the cue's
@@ -4554,6 +4613,7 @@ class ActorPipeline:
             chosen=first if again is None else choose_take(*first,window,render=again,fit=fit,check=lambda p,r:take_check(cue,p,r),
                                pitch_distance=pitch_distance if compare_pitch else None,
                                repair_failed_voice=bool(ru and (self._audio_stream or {}).get('kevflix_youtube_id')),
+                               review_pitch=pitch_spare if vox and ru and tone_target else None,
                                seeds=(7,) if vox else TAKE_RETRY_SEEDS,
                                concise_seeds=(42,7) if vox else CONCISE_SEEDS,
                                line_span=line_span,

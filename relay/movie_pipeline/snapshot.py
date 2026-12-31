@@ -48,6 +48,12 @@ def snapshot_store(real_store, dest_dir, store_class, *, fence=None, check_fence
             self._trial_real, self._trial_fence, self._trial_check = real_store, fence, check_fence
             super().__init__(directory)
 
+        def playback_sessions(self):
+            """Only this read sees newer TV heartbeats. Keep all job data on the snapshot."""
+            if self._trial_fence is not None and self._trial_check is not None:
+                self._trial_check(self._trial_real, self._trial_fence)
+            return self._trial_real.records('sessions')
+
         @contextlib.contextmanager
         def connect(self):
             if self._trial_fence is not None and self._trial_check is not None:

@@ -184,13 +184,58 @@ def _paired_base(parts, items, ident, known, probe, minimum, limit):
     return None
 
 
-def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, report, minimum, limit, *, all_cues=None):
+def _split_events(cue, evidence, turns, report, ident, raw):
+    """Recover event labels for one exact piece of an isolated ASR utterance.
+
+    Boundary splits deliberately replace the cue ID. The original event
+    classification may exclude a child, but cannot establish its identity.
+    """
+    from .actor_reference import excerpt_solo_label
+    source = cue['voice_source']
+    local = source.get('local_speaker')
+    binding = report.get('speaker_binding_evidence', {}).get('local_decisions', {}).get(local) or {}
+    if (not raw or not local or cue.get('language') not in ('ru', 'rus')
+            or cue.get('split_reason') not in ('window_clause', 'prepared_prefix', 'committed_prefix')
+            or cue.get('source_cue_ids') or cue['id'] in evidence or cue.get('separate_reply')
+            or cue.get('basis') != 'audio' or cue.get('caption_index') is not None
+            or binding.get('decision') != ident or binding.get('reason') != source.get('bind_reason')
+            or binding.get('reason') not in ('known_ok', 'bound_existing')):
+        return None
+    parents = [row for row in report.get('dialogue_raw_cues') or () if row['id'] == cue['split_parent']]
+    if len(parents) != 1:
+        return None
+    parent = parents[0]
+    if (parent.get('speaker') != local or parent.get('basis') != 'audio'
+            or parent.get('language') != cue['language'] or parent.get('caption_index') is not None
+            or (parent.get('probability') or 0) < .7
+            or any(parent.get(k) for k in ('singing', 'unclear', 'nonverbal', 'overlapped', 'overlap_relaxed',
+                                          'turn_overlap', 'overlap_intervals', 'caption_fallback', 'isolated_reply',
+                                          'separate_reply', 'source_cue_ids'))):
+        return None
+    words, original = cue.get('words'), parent.get('words')
+    span = parent['start'], parent['end']
+    if (not words or not original or len(words) >= len(original)
+            or words not in (original[:len(words)], original[-len(words):])
+            or cue['start'] != words[0]['start'] or cue['end'] != words[-1]['end']
+            or not span[0] <= cue['start'] < cue['end'] <= span[1]
+            or excerpt_solo_label(turns, span, span) != raw):
+        return None
+    events = classify(parent, evidence)
+    if (not events or not all(math.isfinite(v) for v in events.values()) or events.get('Speech', 0) < .4
+            or any(events.get(k, 0) >= .06 for k in ('Whispering', 'Shout', 'Yell', 'Bellow', 'Screaming'))):
+        return None
+    return events
+
+
+def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, report, minimum, limit, *,
+           all_cues=None, review=False):
     """Select a clean base or delivery from one source. Return eligible cuts for admission."""
     import soundfile as sf
     from .speakers import cosine
     from .actor_reference import excerpt_solo_label
     from .dialogue_units import non_english_source
     groups, cuts, audit = defaultdict(list), {}, {}
+    split_reviews = set()
     for cue in cues:
         src = cue.get('voice_source') or {}
         ident = src.get('bank_ident')
@@ -205,6 +250,11 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
             continue
         raw = excerpt_solo_label(turns, (a,b), (a,b))
         events = classify(cue, evidence)
+        if (events is None and review and cue.get('split_parent')
+                and (stored_voice(bank.known, ident) or {}).get('reference')):
+            events = _split_events(cue, evidence, turns, report, ident, raw)
+            if events:
+                split_reviews.add(cue['id'])
         if not raw or events is None:
             continue
         info = measure(speech[round((a-origin)*rate):round((b-origin)*rate)], rate, pitch)
@@ -323,8 +373,11 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                         cuts[key] = [seed, partner]
                 if seed is None:
                     continue
-            supported = (supported_run(items, ident, bank, probe, report, all_cues or cues)
-                         if mode=='base' and seed is None and len(items)>=3 else set())
+            # A reviewed child must win its own probe. It cannot contribute
+            # evidence to a run, seed a voice or borrow a sibling's score.
+            peers = [row for row in items if row[0]['id'] not in split_reviews]
+            supported = (supported_run(peers, ident, bank, probe, report, all_cues or cues)
+                         if mode=='base' and seed is None and len(peers)>=3 else set())
             for cue, info, events, raw in items:
                 short = cue['end'] - cue['start'] < 1.5
                 gap = distance(info['hz'], anchor['hz'])
@@ -340,6 +393,8 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                     matched = (cue['id'] in supported or
                                (reference_match(ident, vector, bank.known, short=short, anchor=seed_vector)
                                 and (seed is None or cosine(vector, seed_vector) >= (.72 if short else .62))))
+                    if cue['id'] in split_reviews and not matched:
+                        continue
                     if not (normal and matched):
                         if (mode != 'base' or events.get('Speech', 0) < .4
                                 or any(events.get(k, 0) >= .06 for k in
@@ -356,10 +411,15 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                                          origin='current' if seed else 'frozen', supported_run=cue['id'] in supported)
                 if proof:
                     audit[cue['id']]['confirmed_base'] = proof
+                if cue['id'] in split_reviews:
+                    audit[cue['id']]['event_parent'] = cue['split_parent']
                 if partner is not None:
                     audit[cue['id']]['base_cue_ids'] = [seed['id'], partner['id']]
     if audit:
-        report['movie_voices'] = audit
+        if review:
+            report.setdefault('movie_voices', {}).update(audit)
+        else:
+            report['movie_voices'] = audit
     return cuts
 
 
