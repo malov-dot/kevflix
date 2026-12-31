@@ -129,6 +129,26 @@ def retry_voicing(ref, take):
     if (take['voiced_fraction'] <= .1 and take['weak'] >= .75
             and take['regular'] < .4 and take['strong'] < .5):
         return True
+    # A mostly voiced reference can become gravelly for part of a take
+    # without losing every pitched frame. Compare independent changes in
+    # periodicity, voiced coverage and register before spending another seed.
+    if ref['regular'] >= .75 and ref['voiced_fraction'] >= .65:
+        coverage_loss = ref['voiced_fraction'] - take['voiced_fraction']
+        regularity_loss = ref['regular'] - take['regular']
+        pitch = take.get('review_pitch')
+        if (take['regular'] < .65 and regularity_loss >= .25 and take['weak'] >= .25
+                and (coverage_loss >= .30 or (coverage_loss >= .20 and pitch
+                                              and pitch < ref['review_pitch'] * .77))):
+            return True
+        # The upper quartile must fall too. A single subharmonic or a
+        # naturally low source should not trigger a register comparison.
+        if (pitch and ref['review_pitch'] >= 190 and pitch < min(185, .67 * ref['review_pitch'])
+                and take['review_upper'] < .78 * ref['review_upper']):
+            return True
+        # Loss of treble alone can just reflect different consonants.
+        if (ref['high'] - take['high'] > 14 and take['high'] < -15
+                and regularity_loss > .08 and coverage_loss > .08):
+            return True
     # Relative lift as well as an absolute high register. A bright original
     # delivery or an isolated high frame should not trigger a retry.
     return bool(take.get('review_pitch') and ref['regular'] >= .6

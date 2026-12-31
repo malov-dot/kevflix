@@ -53,10 +53,14 @@ def scored_repeat(cues, background, rate, origin):
         return None
     left = max(0,round((starts[min(locked)]-origin)*rate))
     right = round((min(cues[max(locked)]['end'],stop+2*period)-origin)*rate)
+    # Keep the 10 ms energy blocks on the soundtrack's sample clock. A
+    # millisecond of recognition jitter must not move every beat between
+    # blocks. Start at the next full block inside the selected phrase.
+    step = max(1, round(rate*.01))
+    left += (-(round(origin*rate) + left)) % step
     background = background[left:right]
     if len(background) < 2.5*period*rate:
         return None
-    step = max(1, round(rate*.01))
     x = np.asarray(background, dtype=np.float32).reshape(len(background),-1).mean(1)
     x = x[:len(x)//step*step].reshape(-1,step)
     rise = np.maximum(0, np.diff(np.log1p(500*np.sqrt(np.mean(x*x,axis=1)))))

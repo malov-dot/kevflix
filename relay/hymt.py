@@ -272,6 +272,17 @@ def rules_first(text):
         always, background, source, length)
 
 
+def explicit_complement(text):
+    """Short attitude + explicit subject and predicate, distinct from an elliptical reply."""
+    return re.fullmatch(
+        r'(?:(?:я|мы)\s+)?(?:надеюсь|надеемся|думаю|думаем|считаю|считаем|полагаю|полагаем|верю|верим)'
+        r',\s*(?:что\s+)?((я|мы|ты|вы|они|он|она)\s+[а-яё-]{3,}(?:\s+[а-яё-]+){0,5})[.!]?', text, re.I)
+
+
+def prospective_role(text):
+    return re.search(r'\b(?:невеста|жених|помолвлен[аы]?)\b', text, re.I)
+
+
 def message(text, language, words=None, fuller=None, topic='', before='', after=''):
     """The user message for one line: the conversation around it as background, then what a dub needs."""
     background = ['Spoken dialogue transcribed by ear. A word can be misheard. Use the surrounding conversation to resolve sound-alikes.']
@@ -286,9 +297,17 @@ def message(text, language, words=None, fuller=None, topic='', before='', after=
              'Keep every sentence and reply, including questions, exclamations, negatives, names, numbers, family relationships, who is a man or a woman and who does what to whom. '
              'Use contractions. Omit only stutters and empty fillers. Do not add information.']
     if language in ('ru','rus','Russian'):
-        tasks[0] = ('Write concise English a person could say in the same time. Keep the tone and level of formality. '
-                    'Use conversational English. Translate slang and idioms by meaning. Keep the same speaker, intent and tense. Keep short replies short. '
-                    'The context may be a different speaker. Never include their words.')
+        tasks[0] = ('Use concise, grammatical spoken English that fits the same time. Keep tone, formality, speaker, intent and tense. '
+                    'Translate slang and idioms by meaning. Recognize game names, titles and spoken letters in context. '
+                    'Keep short replies short. Never include another speaker’s words from context.')
+        if fuller and not words and explicit_complement(text):
+            tasks.append('Say what the speaker hopes or believes. Keep the subject and action of the following clause even in a short line.')
+        if prospective_role(text):
+            tasks.append('Distinguish marriageable age, an engagement and an actual marriage. Preserve the relationship status given.')
+        if words:
+            tasks.append('Shorten by rephrasing. Keep necessary articles and possessives.')
+            if re.fullmatch(r'(?:я|мы)\s+[^,;.!?]+[.!]?', text, re.I):
+                tasks.append('Keep the first-person subject when shortening. Do not turn a promise into an order.')
     if language in ('ru','rus','Russian') and re.search(
             r'\b(?:вам|тебе|ему|ей|им)\b',text,re.I) and re.search(
             r'\b(?:предлож|предлаг|подар|переда|показа|покаж|прин[её]с|отда|дава|отправ|помо)[а-яё]*|\b(?:дай|дам|дал)\b',text,re.I):

@@ -1016,8 +1016,10 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
                 and entry['error']<=READBACK_ORDINARY_ERROR and entry.get('tail_ok') is True)
     # A retry can fix the voice yet misread words. In that case use the
     # same actor with another faithful rendering before giving up the line.
+    def clean_repair(entry):
+        return safe_voice(entry) and not entry.get('pitch_burst') and not entry.get('possible_omission')
     exhausted = repair_failed_voice and (
-        (initial.get('voice_issue') and not any(safe_voice(item[0]) for item in usable))
+        (initial.get('voice_issue') and not any(clean_repair(item[0]) for item in usable))
         or all(item[0]['critical'] or item[0].get('tail_ok') is False
                or item[0]['error'] >= UNINTELLIGIBLE_ERROR for item in usable))
     if not tried_shorter and concise is not None and (exhausted or all(item[0]['overrun'] for item in usable)):
@@ -1033,6 +1035,10 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         # primary. Missing readback evidence does not establish completeness.
         clear=[item for item in usable if safe_voice(item[0])]
         if clear:
+            # Do not demote a usable reading to silence when every alternate
+            # is imperfect. Prefer a clean, complete reading if it exists.
+            strong=[item for item in clear if clean_repair(item[0]) and item[0]['accepted']]
+            if strong:clear=strong
             usable=clear
             accepted=[item for item in clear if item[0]['accepted']]
         else:
@@ -3642,6 +3648,13 @@ class ActorPipeline:
                                                             reread,next_pause=pause)
                 russian_checks.extend(edge_checks)
             if isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id'):
+                from . import recognition_review
+                try:
+                    segments,extra=recognition_review.recover_unheard(segments,speech,original,rate,origin,
+                        render_start,render_end,analysis_wav,reread,folder,self._language_client(owner),lambda:spare(.75))
+                    russian_checks.extend(extra)
+                except (MovieConfigurationError,MovieContentFallback) as exc:
+                    russian_checks.append(dict(kind='acoustic_gap',result=type(exc).__name__))
                 segments,gap_checks=russian.restore_gaps(segments,turns,origin,render_start,render_end,reread)
                 russian_checks.extend(gap_checks)
                 if spare():
@@ -3649,7 +3662,6 @@ class ActorPipeline:
                     segments,interior=word_review.recover(segments,turns,origin,render_start,render_end,
                         len(recognition)/16000.,reread,lambda:spare(.35))
                     russian_checks.extend(interior)
-                    from . import recognition_review
                     segments,crosschecks=recognition_review.recover(segments,turns,origin,render_start,render_end,
                         len(recognition)/16000.,reread,original,rate,folder,self._language_client(owner),lambda:spare(.5))
                     russian_checks.extend(crosschecks)
@@ -3765,9 +3777,11 @@ class ActorPipeline:
                         return self._embedding(owner,recognition[round((x-origin)*16000):round((y-origin)*16000)])
                     left,right=voice(a,b),voice(c,d)
                     if left and right and any(left) and any(right):return cosine(left,right)
+                def turn_pitch(a,b):
+                    return _periodic_pitch(recognition[round((a-origin)*16000):round((b-origin)*16000)],16000)
                 cues=russian_corrections.split_exchanges(cues,issues,canonical,render_start,
                     window=(origin,render_end,end) if youtube and caption_rules else None,
-                    prepared=cuts,revision=revision,compare=compare_turns)
+                    prepared=cuts,revision=revision,compare=compare_turns,turns=turns,pitch=turn_pitch)
             if youtube:
                 from .speech_activity import span_activity_intervals
                 def active_onset(a,b):

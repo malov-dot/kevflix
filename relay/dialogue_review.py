@@ -1,7 +1,7 @@
 """One optional, bounded review of Russian translations before timing and synthesis."""
 import re
 
-from . import russian
+from . import hymt, russian
 from .movie_faults import MovieConfigurationError, MovieContentFallback
 from .nonverbal import translation_artifact_reason
 
@@ -36,7 +36,27 @@ def _participants(tail, english=None):
 
 
 def drops_setup(source, english, shorter):
-    """Prevent a timing rewrite from undoing a restored question setup."""
+    """Prevent a timing rewrite from undoing a clause, role or question setup."""
+    # A double object can collapse into a noun compound. Require the same
+    # verb stem and both nouns in order with both determiners stripped.
+    for verb, recipient, item in re.findall(
+            r'\b([a-z]{3,}) (?:my|your|our|his|her|their) ([a-z]+) an? ([a-z]+)\b', english.lower()):
+        stem = re.sub(r'(?<=[a-z]{3})(?:ing|ed|es|s|e)$', '', verb)
+        if re.search(r'\b' + stem + r'(?:ing|ed|es|s|e)? ' + recipient + ' ' + item + r'\b', shorter.lower()):
+            return True
+    # A promise shortened to the same transitive verb and its object alone
+    # sounds like an order. Leave elliptical greetings and new wording alone.
+    subject = re.match(r'^(я|мы)\s+[^,;.!?]+[.!]?$', source, re.I)
+    if subject:
+        who = 'i' if subject[1].lower() == 'я' else 'we'
+        promise = re.search(r"\b" + who + r"(?:['’]ll| will) ([a-z]+) "
+                            r"(it|them|him|her|this|that|these|those|the|your|my|our)\b", english, re.I)
+        if promise and re.match(r'^(?:please )?' + promise[1] + ' ' + promise[2] + r'\b', shorter, re.I):
+            return True
+    if _ELLIPSIS.fullmatch(shorter) and hymt.explicit_complement(source):
+        return True
+    if _marriage_error(source, shorter) and not _marriage_error(source, english):
+        return True
     parts = _setup(source)
     if not parts:
         return False
@@ -45,6 +65,52 @@ def drops_setup(source, english, shorter):
     return (len(shorter.split()) * 5 <= len(english.split()) * 3
             or bool(_participants(tail, english) - _participants(tail, shorter))
             or 'number_changed' in critical_readback_changes(_counts(english), _counts(shorter)))
+
+
+_ELLIPSIS = re.compile(r'((?:I|We) (?:hope|think|suppose|believe|guess)) so[.!]?', re.I)
+
+
+def _marriage_error(source, english):
+    """Only a simple status assertion. Mixed statuses, events and negatives are ambiguous."""
+    role = hymt.prospective_role(source)
+    if (not role or re.search(r'\b(?:не|нет|женат\w*|замуж\w*|женил\w*|свадьб\w*|брак\w*|муж|жена)\b', source, re.I)
+            or not re.search(r"\b(?:is|are|'s|'re|’s|’re) (?:already |now )?married[.!]?$", english, re.I)):
+        return
+    # The second translation must agree word for word outside the status.
+    if role[0].lower().startswith('помолвлен'):
+        status = 'engaged'
+    else:
+        noun = 'bride' if role[0].lower() == 'невеста' else 'groom'
+        status = rf'(?:a {noun}(?:-to-be)?|of marriageable age|old enough to marry)'
+    return 'changed_relationship', re.compile(re.escape(english[:english.lower().rindex('married')])
+                                              + status + r'[.!]?', re.I)
+
+
+def _confirmed_complement(source, original, candidate, witness):
+    """A separate translation of the complement must support the added action."""
+    if isinstance(witness, MovieContentFallback) or not witness[1] or witness[1] == 'already-English':
+        return False
+    clause, subject = hymt.explicit_complement(source).groups()
+    pronoun = {'я': 'i', 'мы': 'we', 'ты': 'you', 'вы': 'you', 'они': 'they', 'он': 'he', 'она': 'she'}[subject.lower()]
+    lead = _ELLIPSIS.fullmatch(original)[1]
+    rest = re.fullmatch(re.escape(lead) + r' (?:that )?(' + pronoun + r"\b[^.!?]+)[.!]?", candidate, re.I)
+    separate = witness[0].strip()
+    if (not rest or not re.match(pronoun + r'\b', separate, re.I)
+            or translation_artifact_reason(separate, clause) or russian.problem(clause, separate)
+            or russian.says_more(clause, separate)):
+        return False
+    from .verified_speech import critical_readback_changes
+    if critical_readback_changes(separate, rest[1]):
+        return False
+    def content(line):
+        # Keep word order and short objects (me, us, it). An auxiliary can
+        # differ between a standalone prediction and an embedded clause.
+        words = re.findall(r'\b[a-z]+\b', line.lower())[1:]
+        if words and words[0] in ('will', 'll', 'can', 'would', 'could'):
+            words = words[1:]
+        return words
+    expected = content(separate)
+    return bool(expected and expected == content(rest[1]))
 
 
 def _restored(source, original, candidate, witness):
@@ -129,6 +195,16 @@ def _echo_repair(request, english, neighbours):
         return 'neighbour_echo', (parts[1-index],)
 
 
+def _confirmed(reason, expected, key, original, candidate, results):
+    if reason == 'missing_setup':
+        return _restored(key, original, candidate, results[expected])
+    if reason == 'missing_complement':
+        return _confirmed_complement(key, original, candidate, results[expected])
+    if reason == 'changed_relationship':
+        return bool(expected.fullmatch(candidate))
+    return candidate.replace('’', "'") in [s.replace('’', "'") for s in expected]
+
+
 def review(sources, translated_rows, translate):
     """Compare contextual translations with a single batch of distinct, isolated requests.
 
@@ -152,10 +228,15 @@ def review(sources, translated_rows, translate):
         if len(english.split()) * 5 <= len(text.split()) * 3 and english.endswith('?'):
             parts = _setup(text)
             if parts and parts[0] not in plain:
-                omissions.setdefault(text, (request, parts[0], []))[2].append(row)
+                omissions.setdefault(text, (request, parts[0], 'missing_setup', []))[3].append(row)
+        if _ELLIPSIS.fullmatch(english):
+            complement = hymt.explicit_complement(text)
+            if complement and complement[1] not in plain:
+                omissions.setdefault(text, (request, complement[1], 'missing_complement', []))[3].append(row)
         if request['text'] in plain:
             continue
         evidence = (_numeric_repair(text, english) or _polarity_repair(text, english)
+                    or _marriage_error(text, english)
                     or _echo_repair(request, english, [('before', adjacent.get(i-1), 0),
                                                        ('after', adjacent.get(i+1), 1)]))
         if not evidence:
@@ -167,12 +248,12 @@ def review(sources, translated_rows, translate):
         checks.append((row, key, evidence))
     # Exact repairs have first claim on the existing batch limit. A distinct
     # minimum length keeps this request useful even for an isolated first pass.
-    for text, (request, head, rows) in omissions.items():
+    for text, (request, head, reason, rows) in omissions.items():
         if len(requests) + 2 > MAX_RECHECKS or text in requests or head in requests:
             continue
-        requests[text] = dict(russian.alone(request), min_words=min(60, round(.8 * len(text.split()))))
+        requests[text] = dict(russian.alone(request), min_words=max(5, min(60, round(.8 * len(text.split())))))
         requests[head] = dict(text=head, language=request['language'])
-        checks.extend((row, text, ('missing_setup', head)) for row in rows)
+        checks.extend((row, text, (reason, head)) for row in rows)
     if not requests:
         return []
     answers = list(translate(list(requests.values())))
@@ -196,9 +277,7 @@ def review(sources, translated_rows, translate):
                         and answer[1] and answer[1] != 'already-English'
                         and not translation_artifact_reason(candidate, key) and not russian.problem(key, candidate)
                         and not russian.says_more(key, candidate) and ('?' not in key or '?' in candidate)
-                        and (_restored(key, row['english'], candidate, results[expected])
-                             if reason == 'missing_setup' else
-                             candidate.replace('’', "'") in [s.replace('’', "'") for s in expected]))
+                        and _confirmed(reason, expected, key, row['english'], candidate, results))
         outcome = answer.fault_code if isinstance(answer, MovieContentFallback) else (
             'confirmed' if accepted else 'unconfirmed')
         audit.append(dict(id=row['id'], reason=reason, original=row['english'], candidate=candidate,

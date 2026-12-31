@@ -230,6 +230,103 @@ def _split_events(cue, evidence, turns, report, ident, raw):
     return events
 
 
+def _saved_match(cue, ident, report):
+    if cue.get('split_parent'):
+        parents = [c for c in report.get('dialogue_raw_cues') or () if c['id'] == cue['split_parent']]
+        if len(parents) != 1:
+            return False
+        cue = parents[0]
+    rows = [r for r in report.get('speaker_evidence') or ()
+            if (r.get('start'),r.get('end')) == (cue['start'],cue['end'])]
+    if len(rows) != 1:
+        return False
+    r = rows[0]
+    scores = r.get('candidates') or []
+    return (r.get('resolved') and r.get('basis') == 'saved-actor-reference'
+            and r.get('speaker') == 'KNOWN::'+ident and scores and scores[0][1] == ident
+            and .70 <= scores[0][0] <= 1.00001
+            and all(scores[0][0]-s >= .18 for s,_ in scores[1:]))
+
+
+def _solo_continuation(cue, ident, raw, events, vector, known, report, all_cues, turns):
+    """Corroborate a single frozen sample before other actors have clean samples.
+
+    A KNOWN binding's 1.0 score is for the stored reference itself. Use the
+    actual utterance comparison instead. For a diarizer-only line require
+    both immediate neighbours to have independently matched the same actor.
+    Never use a recovered assignment as evidence.
+    """
+    from .actor_reference import excerpt_solo_label
+    from .scene_consensus import comparisons, unit
+    row = known.get(ident, {})
+    voice = row.get('voice') or {}
+    spans = voice.get('source_intervals') or []
+    digest = voice.get('reference_sha256')
+    refs = row.get('reference_vectors') or []
+    src = cue['voice_source']
+    local = src.get('local_speaker')
+    decisions = report.get('speaker_binding_evidence', {}).get('local_decisions', {})
+    binding = decisions.get(local) or {}
+    raw_binding = decisions.get(raw) or {}
+    if (not raw or not local or not vector or cue.get('basis') != 'audio'
+            or cue.get('language') not in ('ru','rus') or cue.get('caption_index') is not None
+            or cue.get('separate_reply') or len(cue.get('source_cue_ids') or ()) > 1
+            or cue['end']-cue['start'] < 2 or events.get('Speech',0) < .60
+            or not all(math.isfinite(v) for v in events.values())
+            or any(events.get(k,0) >= .035 for k in ('Whispering','Shout','Yell','Bellow','Screaming'))
+            or binding.get('decision') != ident or binding.get('reason') != src.get('bind_reason')
+            or raw_binding.get('decision') != ident or raw_binding.get('reason') != 'bound_existing'
+            or not (raw_binding.get('best') or 0) >= .75 or not (raw_binding.get('margin') or 0) >= .25
+            or not digest or digest != row.get('reference_vectors_sha256')
+            or row.get('reference_vectors_space') != row.get('embedding_space')
+            or row.get('reference_vectors_version') != 4 or len(refs) < 3 or len(spans) != 1
+            or any(key != ident and value.get('reference_vectors') for key,value in known.items())
+            or any(c['id'] != cue['id'] and c['start'] < cue['end'] and c['end'] > cue['start']
+                   for c in all_cues)):
+        return None
+    span = spans[0]
+    if (not isinstance(span,(tuple,list)) or len(span) != 2
+            or not all(isinstance(x,(int,float)) and math.isfinite(x) for x in span)
+            or not span[0]+3 <= span[1] <= cue['start']):
+        return None
+    anchor, rivals = comparisons(known, ident)
+    v = unit(vector)
+    samples = [unit(x) for x in refs]
+    if (v is None or anchor is None or len(v) != len(anchor)
+            or any(x is None or len(x) != len(v) for x in samples)):
+        return None
+    identity = float(v@anchor)
+    full = float(v@samples[0])
+    portions = sorted((float(v@x) for x in samples[1:]), reverse=True)
+    if any(float(v@x) > min(identity,full)-.25 for x in rivals):
+        return None
+
+    if binding.get('reason') == 'known_ok':
+        if (local != 'KNOWN::'+ident or not _saved_match(cue, ident, report)
+                or identity < .72 or full < .65 or portions[1] < .55):
+            return None
+        support = 'saved_utterance'
+    elif binding.get('reason') == 'bound_existing':
+        if (local != raw or cue.get('split_parent') or not (binding.get('best') or 0) >= .80
+                or identity < .65 or full < .57 or portions[1] < .52):
+            return None
+        index = next((i for i,c in enumerate(all_cues) if c['id'] == cue['id']), None)
+        if not index or index+1 >= len(all_cues):
+            return None
+        left, right = all_cues[index-1], all_cues[index+1]
+        extent = left['start'], right['end']
+        if (not 0 <= cue['start']-left['end'] <= .5 or not 0 <= right['start']-cue['end'] <= .5
+                or excerpt_solo_label(turns,extent,extent) != raw
+                or any(c.get('separate_reply') or c.get('split_parent') or c['end']-c['start'] < 2
+                       or len(c.get('source_cue_ids') or ()) > 1 or not _saved_match(c, ident, report)
+                       for c in (left,right))):
+            return None
+        support = 'saved_neighbours'
+    else:
+        return None
+    return dict(identity=round(identity,3), reference=round(full,3), corroboration=support)
+
+
 def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, report, minimum, limit, *,
            all_cues=None, review=False, consensus=False):
     """Select a clean base or delivery from one source. Return eligible cuts for admission."""
@@ -254,7 +351,9 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
             continue
         raw = excerpt_solo_label(turns, (a,b), (a,b))
         events = classify(cue, evidence)
-        if (events is None and review and cue.get('split_parent')
+        if (events is None and cue.get('split_parent')
+                and (review or (consensus and src.get('bind_reason') == 'known_ok' and b-a >= 2
+                                and len(split_reviews) < 2 and _saved_match(cue, ident, report)))
                 and (stored_voice(bank.known, ident) or {}).get('reference')):
             events = _split_events(cue, evidence, turns, report, ident, raw)
             if events:
@@ -415,12 +514,18 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                                 and (seed is None or cosine(vector, seed_vector) >= (.72 if short else .62))))
                     if cue['id'] in split_reviews and not matched:
                         continue
-                    if not (normal and matched):
+                    strict_child = cue['id'] in split_reviews and not review
+                    if strict_child or not (normal and matched):
                         if (mode != 'base' or events.get('Speech', 0) < .4
                                 or any(events.get(k, 0) >= .06 for k in
                                        ('Whispering','Shout','Yell','Bellow','Screaming'))):
                             continue
-                        proof = confirmed_base(cue, ident, vector or probe(cue), bank, report, seed_vector, consensus=consensus and seed is None)
+                        if not strict_child:
+                            proof = confirmed_base(cue, ident, vector or probe(cue), bank, report, seed_vector, consensus=consensus and seed is None)
+                        if (not proof and consensus and seed is None
+                                and (not cue.get('split_parent') or cue['id'] in split_reviews)):
+                            proof = _solo_continuation(cue, ident, raw, events, vector, bank.known,
+                                                       report, all_cues or cues, turns)
                         if not proof:
                             continue
                 cue['speaker'] = key

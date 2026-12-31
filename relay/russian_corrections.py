@@ -132,17 +132,74 @@ def _continuation(cue, prior, render_start, window_cut=None):
     return None
 
 
-def _speaker_break(cue, words, compare):
+def _unmarked_break(cue, words, compare, turns, pitch):
+    """Look for an independent speaker change where ASR missed punctuation.
+
+    Do not split on an embedding change alone. Narrow the search to a reply
+    with a grammatical change of person, or an independently timed new turn.
+    Confirm again on interior audio to reject transient noises near the gap.
+    """
+    import math
+    if not turns or len(words)<5:
+        return
+    tokens=[re.sub('[^а-яё]', '', w['text'].lower()) for w in words]
+    cuts=[]
+    # A single word from another person can be absorbed into the reply.
+    # Require enough clean source for both references, a large register
+    # separation and a very low timbre match on two different cuts.
+    a,b=words[0]['end'],words[1]['start']
+    if (pitch and not cue.get('speaker') and b-a>=.22 and .6<=a-cue['start']<=1.3
+            and cue['end']-b>=1.5):
+        holders=[t for t in turns if t['start']<=cue['start'] and t['end']>=b+1.]
+        if len(holders)==1 and b-max(holders[0]['start'],cue['start']-.32)>=1.06:
+            start=max(holders[0]['start'],cue['start']-.32)
+            end=min(b+3,cue['end'])
+            first,second=pitch(start,a),pitch(b,end)
+            if (first and second and min(first,second)>=75 and max(first,second)<=420
+                    and abs(12*math.log2(first/second))>=6):
+                scores=[compare(start,a,b,end),compare(cue['start'],a,b+.08,end-.12)]
+                if all(v is not None and math.isfinite(v) and -.999<=v<.16 for v in scores):
+                    cuts.append(1)
+    for j in range(2,len(words)-1):
+        a,b=words[j-1]['end'],words[j]['start']
+        if b-a<.10 or min(a-cue['start'],cue['end']-b)<1.2:
+            continue
+        onset=any(t.get('speaker') and a-.04<=t['start']<=b+.06 and t['end']>=b+.9 for t in turns)
+        # Russian second-person imperative followed by a negative first-person
+        # plural response. Neither cue is translated or rewritten here.
+        command=any(len(t)>=4 and re.search(r'(?:й|и|йте|ите|ьтесь)$',t)
+                    for t in tokens[max(0,j-6):j-1])
+        response=(tokens[j]=='не' and len(tokens[j+1])>=4
+                  and re.search(r'(?:ем|ём|им)(?:ся)?$',tokens[j+1]))
+        if not (onset or (command and response)):
+            continue
+        left,right=max(a-3,cue['start']),min(b+3,cue['end'])
+        threshold=.27 if onset else .36
+        score=compare(left,a,b,right)
+        if score is None or not math.isfinite(score) or not -.999<=score<threshold:
+            continue
+        interior=compare(left+.15,a-.12,b+.12,right-.15)
+        if interior is not None and math.isfinite(interior) and -.999<=interior<threshold:
+            cuts.append(j)
+    if len(cuts)==1:
+        return cuts[0]
+
+
+def _speaker_break(cue, words, compare, turns, pitch):
     """A brief second voice at a timed word break can be a handoff, even
     when diarization assigns the same dominant label to the entire line.
     Compare independent clean spans and leave uncertain cases intact.
     """
     import math
     spans = cue.get('overlap_intervals') or ()
-    if (not compare or len(spans) != 1 or not cue.get('speaker') or len(words) < 4
+    if (not compare or len(words) < 4
             or cue.get('source_cue_ids') or cue.get('split_parent')
             or any(cue.get(k) for k in ('unclear', 'singing', 'nonverbal', 'overlapped', 'turn_overlap'))
             or any((w.get('probability') or 0) < .7 for w in words)):
+        return
+    if not spans:
+        return _unmarked_break(cue,words,compare,turns,pitch)
+    if len(spans)!=1 or not cue.get('speaker'):
         return
     a, b = spans[0]
     if not .10 <= b-a <= .55 or min(a-cue['start'], cue['end']-b) < 1.05:
@@ -156,7 +213,7 @@ def _speaker_break(cue, words, compare):
             return cuts[0]
 
 
-def split_exchanges(cues, issues, committed=(), render_start=None, *, window=None, prepared=(), revision=None, compare=None):
+def split_exchanges(cues, issues, committed=(), render_start=None, *, window=None, prepared=(), revision=None, compare=None, turns=(), pitch=None):
     """Split a window continuation between words.
 
     Leave protected audio, recognition issues and ambiguous matches alone.
@@ -207,7 +264,7 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
         handoff = None
         if (window and not prior and not window_cut and cue['id'] not in blocked
                 and render_start <= cue['start'] and cue['end'] <= window[1]):
-            handoff = _speaker_break(cue, words, compare)
+            handoff = _speaker_break(cue, words, compare, turns, pitch)
             cut = handoff
         # Some recognizers include leading spaces in their word tokens,
         # others use separate words or a script without spaces. Accept only

@@ -673,7 +673,7 @@ class Config:
                    # owner-approved dubbing behaviour (2026-10-19): speed fit, speech-only removal, non-speech lines
                    'take_fit','speech_activity','nonverbal','loudness_reference','audio_evidence','audio_events','borrowed_reference','take_deess','take_quality','movie_voices','tone_fit','voice_integrity','kept_speech','russian_corrections','actor_surround',
                    # owner decision 2026-10-20: slow a take that ends before the original speaker stopped (relay/slot_fill.py)
-                   'slot_fill',
+                   'slot_fill','dialogue_review','hymt','recognition_review','voice_balance','reference_samples','scene_consensus','chorus',
                    # owner decision 2026-10-19/20: Diart film-global speaker turns (opt-in actor_beta.diart_turns)
                    'diart_turns',
                    # F15 (2026-11-11): film-level speakers; an id may refuse a borrowed reference (relay/film_speakers.py)
