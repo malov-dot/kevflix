@@ -662,7 +662,7 @@ class SpeakerBank:
             if digest!=voice.get('reference_sha256'):
                 raise MovieConfigurationError('speaker_reference_changed', 'Saved actor reference changed')
             changed = False
-            if (value.get('reference_vectors_sha256')!=digest or value.get('reference_vectors_version')!=3 or
+            if (value.get('reference_vectors_sha256')!=digest or value.get('reference_vectors_version')!=4 or
                     value.get('reference_vectors_space')!=self.embedding_space or not value.get('reference_vectors')):
                 wave,rate=sf.read(path,dtype='float32',always_2d=True)
                 mono=resample_poly(wave.mean(axis=1),16000,rate).astype('float32')
@@ -670,10 +670,13 @@ class SpeakerBank:
                 intervals=voice.get('source_intervals',[])
                 lengths=[round((end-begin)*16000) for begin,end in intervals]
                 expected=sum(lengths)+1920*max(0,len(lengths)-1)
+                components=[]
                 if len(lengths)>1 and abs(expected-len(mono))<=len(lengths)*2:
                     offset=0
-                    for count in lengths:
-                        if count>=4000:examples.append(list(map(float,encoder(mono[offset:offset+count]))))
+                    for index,count in enumerate(lengths):
+                        if count>=4000:
+                            examples.append(list(map(float,encoder(mono[offset:offset+count]))))
+                            components.append(dict(interval=intervals[index],index=len(examples)-1))
                         offset+=count+1920
                 if len(mono)>=40000:
                     # Different phonetic portions of the same clean actor clip
@@ -682,7 +685,8 @@ class SpeakerBank:
                     starts=list(range(0,len(mono)-25600+1,12800))
                     if starts[-1]!=len(mono)-25600:starts.append(len(mono)-25600)
                     for at in starts:examples.append(list(map(float,encoder(mono[at:at+25600]))))
-                value.update(reference_vectors=examples,reference_vectors_sha256=digest,reference_vectors_version=3,
+                value.update(reference_vectors=examples,reference_vectors_sha256=digest,reference_vectors_version=4,
+                             reference_vectors_components=components,
                              reference_vectors_space=self.embedding_space)
                 changed = True
             if value.get('embedding_space') != self.embedding_space:

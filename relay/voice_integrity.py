@@ -36,17 +36,26 @@ def profile(samples, rate):
     # Normalize by the energy shared at each lag, as in a musical pitch
     # detector. Otherwise deep voices score worse simply for longer periods.
     body = sosfilt(butter(3,[65,1950],btype='bandpass',fs=16000,output='sos'),frames)
-    ac = np.fft.irfft(abs(np.fft.rfft(body,1024))**2)[:,40:236]
+    ac = np.fft.irfft(abs(np.fft.rfft(body,1024))**2)[:,26:236]
     sums = np.pad(np.cumsum(body**2,axis=1),((0,0),(1,0)))
-    lag = np.arange(40,236)
+    lag = np.arange(26,236)
     ac *= 2/(sums[:,640-lag]+sums[:,640,None]-sums[:,lag]+1.e-15)
-    strength = ac.max(axis=1)
-    # Prefer the first strong peak to avoid counting a second cycle.
-    peaks = ((ac[:,1:-1] >= ac[:,:-2]) & (ac[:,1:-1] > ac[:,2:])
-             & (ac[:,1:-1] >= np.maximum(.65,.90*strength[:,None])))
-    voiced = peaks.any(axis=1)
-    frequencies = 16000/(41+np.argmax(peaks[voiced],axis=1))
-    hz = float(np.median(frequencies)) if voiced.sum() >= max(7,len(frames)*.38) else None
+
+    def periods(first):
+        # Prefer the first strong peak to avoid counting a second cycle.
+        region = ac[:,first-26:]
+        strength = region.max(axis=1)
+        peaks = ((region[:,1:-1] >= region[:,:-2]) & (region[:,1:-1] > region[:,2:])
+                 & (region[:,1:-1] >= np.maximum(.65,.90*strength[:,None])))
+        return strength, 16000/(first+1+np.argmax(peaks[peaks.any(axis=1)],axis=1))
+
+    # Retain the original lag range for every hard check. The wider search
+    # catches sustained high notes which can look like half their true pitch.
+    strength, frequencies = periods(40)
+    _, wide = periods(26)
+    minimum = max(7,len(frames)*.38)
+    hz = float(np.median(frequencies)) if len(frequencies) >= minimum else None
+    centre, upper = map(float, np.quantile(wide, [.5,.75])) if len(wide) >= minimum else (None,None)
     # A spectral peak at the same frequency provides independent support
     # for a large change. Do not count an isolated harmonic as a new voice.
     fundamental = None
@@ -58,7 +67,8 @@ def profile(samples, rate):
                 and power[peak] > 4*power[max(1,round(first/2))]):
             fundamental = peak*25
     return dict(low=band(75,425)-middle, high=band(4500,7100)-middle,
-                pitch=hz,fundamental=fundamental,
+                pitch=hz,fundamental=fundamental, voiced_fraction=len(wide)/len(frames),
+                review_pitch=centre, review_upper=upper,
                 regular=float(np.median(strength)), strong=float(np.quantile(strength,.8)),
                 weak=float(np.mean(strength < .44)))
 
@@ -110,6 +120,22 @@ def defect(ref, take):
     return None
 
 
+def retry_voicing(ref, take):
+    """A reason to compare a second take, never evidence for suppressing speech."""
+    if not ref or not take or not ref.get('review_pitch') or ref['strong'] < .8:
+        return False
+    # A periodic reference can still have many unvoiced consonants. Require
+    # near-total loss in the take, not just an uncertain median.
+    if (take['voiced_fraction'] <= .1 and take['weak'] >= .75
+            and take['regular'] < .4 and take['strong'] < .5):
+        return True
+    # Relative lift as well as an absolute high register. A bright original
+    # delivery or an isolated high frame should not trigger a retry.
+    return bool(take.get('review_pitch') and ref['regular'] >= .6
+                and take['review_pitch'] >= max(310, 1.05 * ref['review_pitch'])
+                and take['review_upper'] >= max(340, 2**(2.5/12) * ref['review_upper']))
+
+
 class VoiceCheck:
     """One render window. Cache measurements only, never PCM or actor state."""
     def __init__(self, language):
@@ -140,7 +166,7 @@ class VoiceCheck:
                 self.profiles[key] = None
         return self.profiles[key]
 
-    def issue(self, cue, path, receipt):
+    def _pair(self, cue, path, receipt):
         if (receipt.get('engine') != 'VoxCPM2/audio.cpp' or receipt.get('canonical_id')
                 or receipt.get('singing') or not non_english_source(cue.get('language') or self.language)
                 or (cue.get('voice_source') or {}).get('delivery','base') != 'base'
@@ -152,6 +178,17 @@ class VoiceCheck:
             return None
         ref = self.read(voice['reference'], voice.get('reference_sha256'))
         take = self.read(path, receipt.get('sha256')) if ref else None
+        return ref, take
+
+    def review(self, cue, path, receipt):
+        pair = self._pair(cue, path, receipt)
+        return bool(pair and retry_voicing(*pair))
+
+    def issue(self, cue, path, receipt):
+        pair = self._pair(cue, path, receipt)
+        if not pair:
+            return None
+        ref, take = pair
         if not ref or not take:
             self.unmeasured.add(cue['id'])
             return None

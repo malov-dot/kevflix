@@ -173,6 +173,9 @@ def plan(take_seconds, span_seconds, window_seconds, *, words=None, cfg=None):
             and target - take * cap >= .5):
         cap = max(cap, min(1.30, words / (take * 2.75)))
         record['max_slowdown'] = cap
+    if cfg.get('natural_voice'):
+        cap = min(cap, 1.12 if (words or 0) > take*3.1 else 1.08)
+        record['max_slowdown'] = cap
     if take < cfg['short_seconds'] and (words is None or words <= SHORT_WORDS):
         if gap < cfg['short_min_gap']:
             return dict(record, reason='short_interjection')
@@ -283,7 +286,8 @@ def slot_fill_rendered_take(path, receipt, *, span_seconds, window, cfg=None, ff
 
     ``check(path, receipt) -> {'critical', 'error', 'readback'?, 'intended'?}`` is the readback gate of the take search
     (actor_pipeline.take_check); ``tail_missing`` is actor_pipeline.missing_tail_words and ``ordinary_error`` its limit.
-    Without ``check`` the slowed take is not re-read (tests, offline tools). Cancellation, resource waits, timeouts and
+    Natural voice requires positive tail checks before and after slowing. Other modes allow an omitted checker
+    (tests, offline tools). Cancellation, resource waits, timeouts and
     errors of ``check`` propagate; ffmpeg / file failures leave the take unchanged with reason 'fill_failed'."""
     import soundfile as sf
     from .media import file_hash
@@ -299,7 +303,20 @@ def slot_fill_rendered_take(path, receipt, *, span_seconds, window, cfg=None, ff
                                                   **planned, **extra))
     if not decision['applied']:
         return (path, receipt) if decision['reason'] in _QUIET_REASONS else (path, dict(receipt, slot_fill=decision))
-    before = summarize(check(path, receipt), receipt, tail_missing) if check is not None else None
+    natural = cfg.get('natural_voice')
+    def measure(audio, record):
+        verdict = check(audio, record) if check is not None else None
+        if natural and (not verdict or type(verdict.get('error')) not in (float, int)
+                        or not math.isfinite(verdict['error']) or verdict['error'] < 0
+                        or not str(verdict.get('readback') or '').strip()):
+            return None
+        summary = summarize(verdict, record, tail_missing) if check is not None else None
+        if natural:
+            summary['error'] = verdict['error']  # avoid rounding a worse reading down to a tie
+        return summary
+    before = measure(path, receipt)
+    if natural and (before is None or before['tail_ok'] is not True or before['error'] > ordinary_error):
+        return refused('uncertain_before_stretch', readback={'before':before})
     if before is not None and before['critical']:
         return refused('readback_critical', readback={'before': before})        # the line keeps the original audio anyway
     try:
@@ -327,8 +344,10 @@ def slot_fill_rendered_take(path, receipt, *, span_seconds, window, cfg=None, ff
     if 'audio' in receipt:
         slowed_receipt['audio'] = str(target)
     if check is not None:
-        after = summarize(check(target, slowed_receipt), slowed_receipt, tail_missing)
-        if not not_worse(before, after, ordinary_error):
+        after = measure(target, slowed_receipt)
+        if ((natural and (after is None or after['tail_ok'] is not True
+                          or after['error'] > before['error'] + 1e-9))
+                or not not_worse(before, after, ordinary_error)):
             if written and target.exists():
                 target.unlink()                                  # nothing else holds this file: it was written just now
             return refused('readback_rejected', readback={'before': before, 'after': after})

@@ -95,7 +95,7 @@ def reference_match(ident, probe, known, *, short, anchor=None):
                 and (len(ranked) == 1 or ranked[0][0]-ranked[1][0] >= margin))
 
 
-def confirmed_base(cue, ident, vector, bank, report, anchor=None):
+def confirmed_base(cue, ident, vector, bank, report, anchor=None, *, consensus=False):
     """A second path for a returning actor with independent line and movie evidence.
 
     A local diarizer label can cover two actors. Require the individual clip to
@@ -130,6 +130,9 @@ def confirmed_base(cue, ident, vector, bank, report, anchor=None):
             references[key] = max(cosine(vector, v) for v in samples)
     identity = embeddings.pop(ident, -1.)
     voice = references.pop(ident, -1.)
+    if consensus and embeddings and not references and decision.get('reason') == 'bound_existing':
+        from .scene_consensus import frozen_match
+        return frozen_match(cue, ident, vector, bank.known, decision)
     if not embeddings or not references:
         return None  # No independent runner-up for this secondary admission.
     margin = identity - max(embeddings.values())
@@ -228,7 +231,7 @@ def _split_events(cue, evidence, turns, report, ident, raw):
 
 
 def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, report, minimum, limit, *,
-           all_cues=None, review=False):
+           all_cues=None, review=False, consensus=False):
     """Select a clean base or delivery from one source. Return eligible cuts for admission."""
     import soundfile as sf
     from .speakers import cosine
@@ -236,6 +239,7 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
     from .dialogue_units import non_english_source
     groups, cuts, audit = defaultdict(list), {}, {}
     split_reviews = set()
+    trimmed = {}
     for cue in cues:
         src = cue.get('voice_source') or {}
         ident = src.get('bank_ident')
@@ -255,6 +259,15 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
             events = _split_events(cue, evidence, turns, report, ident, raw)
             if events:
                 split_reviews.add(cue['id'])
+        if not raw and events and consensus:
+            # Disagreement at an edge cannot supply a seed. Only re-use a
+            # corroborated voice if both the admitted solo excerpt and the
+            # full clip independently support it.
+            span = (cue.get('line_reference') or {}).get('source_interval')
+            if span and a<=span[0]<span[1]<=b and span[1]-span[0]>=max(2.,.8*(b-a)):
+                label=excerpt_solo_label(turns,span,span)
+                if label and label==src.get('local_speaker'):
+                    trimmed[cue['id']]=(cue,ident,span,events)
         if not raw or events is None:
             continue
         info = measure(speech[round((a-origin)*rate):round((b-origin)*rate)], rate, pitch)
@@ -290,6 +303,7 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
             key = ident if mode == 'base' else ident+'-'+mode
             sample = stored_voice(bank.known, key)
             seed, partner, anchor, raw_seed = None, None, baseline, None
+            agreement = set()
             if sample and sample.get('reference'):
                 if mode != 'base':
                     try:
@@ -371,6 +385,12 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                     if pair:
                         seed, partner, anchor, raw_seed = pair
                         cuts[key] = [seed, partner]
+                if seed is None and mode=='base' and consensus and not base.get('reference') and len(items)>=3:
+                    from .scene_consensus import confirmed_group
+                    group=confirmed_group(items,ident,bank.known,probe,minimum,limit,speech,rate,origin,all_cues or cues,turns)
+                    if group:
+                        seed,partner,anchor,raw_seed,agreement=group
+                        cuts[key]=[seed,partner]
                 if seed is None:
                     continue
             # A reviewed child must win its own probe. It cannot contribute
@@ -382,7 +402,7 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                 short = cue['end'] - cue['start'] < 1.5
                 gap = distance(info['hz'], anchor['hz'])
                 proof = None
-                if cue is not seed and cue is not partner:
+                if cue is not seed and cue is not partner and cue['id'] not in agreement:
                     if seed is not None and raw != raw_seed:
                         continue
                     normal = gap is None or abs(gap) <= (3 if short else 5)
@@ -400,7 +420,7 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                                 or any(events.get(k, 0) >= .06 for k in
                                        ('Whispering','Shout','Yell','Bellow','Screaming'))):
                             continue
-                        proof = confirmed_base(cue, ident, vector or probe(cue), bank, report, seed_vector)
+                        proof = confirmed_base(cue, ident, vector or probe(cue), bank, report, seed_vector, consensus=consensus and seed is None)
                         if not proof:
                             continue
                 cue['speaker'] = key
@@ -409,12 +429,32 @@ def assign(cues, bank, evidence, turns, speech, rate, origin, pitch, probe, repo
                 audit[cue['id']] = dict(actor=ident, delivery=mode, sample=key,
                                          source_hz=info['hz'], reference_hz=anchor['hz'],
                                          origin='current' if seed else 'frozen', supported_run=cue['id'] in supported)
+                if cue['id'] in agreement:
+                    audit[cue['id']]['independent_group_match'] = True
                 if proof:
                     audit[cue['id']]['confirmed_base'] = proof
                 if cue['id'] in split_reviews:
                     audit[cue['id']]['event_parent'] = cue['split_parent']
                 if partner is not None:
                     audit[cue['id']]['base_cue_ids'] = [seed['id'], partner['id']]
+    if trimmed and audit:
+        from .scene_consensus import verify_trimmed
+        for cid,(cue,ident,span,events) in trimmed.items():
+            if ident not in cuts or len(cuts[ident])!=2:
+                continue
+            first=cuts[ident][0]
+            if (not audit.get(first['id'],{}).get('independent_group_match')
+                    or cue['voice_source']['local_speaker']!=first['voice_source']['local_speaker']):
+                continue
+            hz=audit[first['id']]['reference_hz']
+            info=measure(speech[round((span[0]-origin)*rate):round((span[1]-origin)*rate)],rate,pitch)
+            if not info or not info['hz'] or info['clipped'] or abs(distance(info['hz'],hz))>3:
+                continue
+            if verify_trimmed(cue,span,ident,events,cuts[ident],bank.known,probe):
+                cue['speaker']=ident
+                cue['voice_source'].update(mode='bank',delivery='base',line_reason=None,reference_pitch=hz)
+                audit[cid]=dict(actor=ident,delivery='base',sample=ident,reference_hz=hz,source_hz=info['hz'],
+                                origin='current',verified_trimmed_span=span)
     if audit:
         if review:
             report.setdefault('movie_voices', {}).update(audit)

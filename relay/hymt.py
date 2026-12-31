@@ -11,6 +11,7 @@ load reads 8.7 GB instead of 16.4 GB. Nothing here imports torch or reads weight
 from __future__ import annotations
 
 import json
+import re
 import struct
 import threading
 from pathlib import Path
@@ -282,8 +283,13 @@ def message(text, language, words=None, fuller=None, topic='', before='', after=
              'Use contractions. Omit only stutters and empty fillers. Do not add information.']
     if language in ('ru','rus','Russian'):
         tasks[0] = ('Write concise English a person could say in the same time. Keep the tone and level of formality. '
-                    'Avoid adding slang. Use idiomatic phrasing. Keep short replies short. '
+                    'Use conversational English. Translate slang and idioms by meaning. Keep the same speaker, intent and tense. Keep short replies short. '
                     'The context may be a different speaker. Never include their words.')
+    if language in ('ru','rus','Russian') and re.search(
+            r'\b(?:вам|тебе|ему|ей|им)\b',text,re.I) and re.search(
+            r'\b(?:предлож|предлаг|подар|переда|показа|покаж|прин[её]с|отда|дава|отправ|помо)[а-яё]*|\b(?:дай|дам|дал)\b',text,re.I):
+        tasks.append('Preserve the direction of the action. Keep the giver or helper and the recipient distinct. '
+                     'Keep the object and any additional item mentioned.')
     if question:
         if not any(p in text.rstrip('?!') for p in '.?!'):
             tasks[1] = tasks[1].replace('sentence and reply', 'sentence')

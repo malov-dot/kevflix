@@ -695,12 +695,31 @@ def live_dialogue_batch(rows, extra, cues, translate, report):
     return answers[:len(rows)]
 
 
+def loses_spoken_meaning(english, shorter):
+    """Timing must not turn a sentence into a fragment or delete a second command."""
+    full,short=[re.findall(r"[a-z]+(?:'[a-z]+)?",line.lower().replace("’","'")) for line in (english,shorter)]
+    if not full or not short:
+        return True
+    if (short == full[:len(short)] and len(short)<len(full)
+            and full[len(short)] in ('and','then','but')):
+        return True
+    if len(short)<=3 and len(full)>=4 and set(short)<=set(full):
+        if re.match(r"^(?:we|you|i|she|he|they)(?:'|$)",full[0]) and short[0]!=full[0]:
+            return True
+    if re.search(r'(?i)\b(?:besides|except|instead of|apart from|as well as|in addition to)\b',english):
+        if full[-1] not in short:
+            return True
+    return False
+
+
 def keeps_the_line(source,english,shorter,language='ru'):
     """A shorter wording is used only when it is shorter, still asks what was asked and changes nothing critical."""
     # A budget can cause an otherwise fluent translation to discard an
     # entire reply or a name. Check the full English before accepting it.
     clauses=lambda s: len(re.findall(r'[.!?]+\s+(?=[A-Z])',s))
     if clauses(shorter)<clauses(english):return False
+    if language in ('ru','rus') and loses_spoken_meaning(english,shorter):
+        return False
     names=re.findall(r"(?<=[a-z,] )([A-Z][a-z]{2,})\b",english)
     if any(not re.search(r'\b'+name+r'\b',shorter,re.I) for name in names):return False
     return (0<english_word_count(shorter)<english_word_count(english) and not translation_artifact_reason(shorter,source)
@@ -903,7 +922,7 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         if verdict.get('voice_issue'):
             entry['voice_issue']=verdict['voice_issue']
             entry['critical']=True
-        if repair_failed_voice and got[1].get('pitch_burst'):
+        if repair_failed_voice and (got[1].get('pitch_burst') or verdict.get('review_voicing')):
             entry['pitch_burst']=True
         if verdict.get('voice_unmeasured'):
             entry['voice_unmeasured']=True
@@ -912,6 +931,11 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         entry['fast']=window_fit_factor(got[1],window)>PREFERRED_FIT_FACTOR      # F03: the window's demand, not the line-end fit
         if text is not None:entry['text']=text
         intended=verdict.get('intended') or got[1].get('requested_text') or text
+        if repair_failed_voice and intended and verdict.get('readback') and entry['error']>0:
+            requested,heard=_tail_tokens(intended),_tail_tokens(verdict['readback'])
+            if (0<len(heard)<len(requested) and not any(w.isdigit() for w in heard)
+                    and all(w in requested for w in heard)):
+                entry['possible_omission']=True
         if shorten_first:
             words=english_word_count(intended)
             if words>=5 and 0<seconds and words>3.1*min(seconds,window):entry['fast']=True
@@ -921,8 +945,12 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         if missing is not None:
             entry['tail_ok']=not missing
             if missing:entry['tail_missing']=missing
+        # A shorter take needs positive evidence of its ending, even when
+        # the ordinary fallback ranking would favor its shorter duration.
+        if repair_failed_voice and text is not None and entry.get('tail_ok') is not True:
+            entry['shortening_unverified']=True
         entry['accepted']=(not entry['overrun'] and not entry['critical'] and entry['error']<=READBACK_ORDINARY_ERROR
-                           and not entry['fast'] and entry.get('tail_ok',True))
+                           and not entry['fast'] and entry.get('tail_ok',True) and not entry.get('shortening_unverified'))
         return entry
     primary=receipt.get('requested_seed',42)
     attempts=[(judge(primary,(path,receipt)),(path,receipt),None)]
@@ -941,8 +969,12 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
     def try_shorter():
         shorter=concise()
         if isinstance(shorter,str) and shorter.strip() and shorter.strip()!=str(receipt.get('requested_text') or '').strip():
+            original=receipt.get('requested_text') or receipt.get('text')
+            if (shorten_first or repair_failed_voice) and original and loses_spoken_meaning(original,shorter):
+                return
             for seed in concise_seeds:
-                if attempt(seed,shorter.strip()):break
+                if (attempt(seed,shorter.strip()) and not attempts[-1][0].get('pitch_burst')
+                        and not attempts[-1][0].get('possible_omission')):break
                 if clear_but_word_limited(attempts[-1][0],shorter):break
     def clear_but_word_limited(entry,text):
         # A second seed cannot get this many words below the rate limit even
@@ -958,7 +990,8 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
     if tried_shorter:try_shorter()
     for seed in seeds:
         if seed==primary:continue
-        if attempts[-1][0]['accepted'] and not attempts[-1][0].get('pitch_burst'):break
+        if (attempts[-1][0]['accepted'] and not attempts[-1][0].get('pitch_burst')
+                and not attempts[-1][0].get('possible_omission')):break
         if clear_but_word_limited(initial,receipt.get('requested_text')):break
         attempt(seed)
     # With a confirmed playable lead, also check an otherwise accepted but
@@ -988,6 +1021,7 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
     if not tried_shorter and concise is not None and (exhausted or all(item[0]['overrun'] for item in usable)):
         try_shorter()
         usable=[item for item in attempts if item[1] is not None]
+    usable=[item for item in usable if not item[0].get('shortening_unverified')]
     accepted=[item for item in usable if item[0]['accepted']]
     target=min(window,line_span) if line_span is not None and 0<line_span<math.inf else None
     # A clean-sounding retry is no substitute if words went missing. Never
@@ -1010,10 +1044,18 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         item[0]['overrun'],item[0]['error']>READBACK_ORDINARY_ERROR,item[0].get('tail_ok') is False,item[0]['fast'],
         item[0]['factor'],item[0]['error'] if target else 0,
         abs(item[0]['seconds']-target) if target else 0,item[0]['seconds']))
+    if best[0].get('possible_omission'):
+        complete=[item for item in usable if item[2]==best[2] and safe_voice(item[0])
+                  and not item[0].get('pitch_burst') and not item[0]['error']
+                  and item[0]['fast']<=best[0]['fast'] and item[0]['factor']<=best[0]['factor']+.02]
+        if complete:
+            best=complete[0]
     # A short high-register excursion can be expressive. Prefer a proven
     # cleaner take of the same words, but never sacrifice a word for pitch.
-    if best[0].get('pitch_burst') and best[0]['accepted']:
-        alternatives=[item for item in accepted if item[2]==best[2] and not item[0].get('pitch_burst')
+    if best[0].get('pitch_burst') and not best[0]['critical']:
+        alternatives=[item for item in usable if item[2]==best[2] and not item[0].get('pitch_burst')
+                      and safe_voice(item[0]) and item[0]['fast']<=best[0]['fast']
+                      and not item[0].get('possible_omission')
                       and not item[0].get('voice_unmeasured') and item[0].get('tail_ok') is True
                       and item[0]['error']<=best[0]['error'] and item[0]['factor']<=best[0]['factor']+.02]
         if alternatives:
@@ -1527,7 +1569,7 @@ def _audible_at(blocks,gain,floor,keep,margin,rest_gain=1.):
     return bool(voiced) and heard/len(voiced)>=AUDIBLE_MIN_VOICED_FRACTION
 
 
-def rendered_audibility(mixed,bed,origin,rate,render_start,render_end,takes,duck_db=0.):
+def rendered_audibility(mixed,bed,origin,rate,render_start,render_end,takes,duck_db=0.,*,speech_review=False):
     """v3: measure each take in the RENDERED output. ``bed`` is the same protect_dialogue_mix call with no generated
     speech, so mixed - bed is exactly the generated speech the viewer hears (after protection masks and headroom
     limiting). ``takes``: [{'take_id','kind','start','end','samples','left','pan','gain','gating'}] with ``left`` the
@@ -1614,7 +1656,50 @@ def rendered_audibility(mixed,bed,origin,rate,render_start,render_end,takes,duck
                                **({} if audible else {'reason':'take is silent inside the render range' if not active
                                                        else 'take attenuated in the rendered mix' if not kept
                                                        else 'take masked by the rest of the rendered mix'})}
+        if speech_review and kept and not over and rate>=16000 and hi-lo>=.3 and take['kind']=='generated':
+            _review_masking(rows[take['take_id']],take,output,bed[a:b],expected,rate,a,duck_db)
     return rows
+
+
+def _review_masking(row,take,output,background,expected,rate,left,duck_db):
+    """Check bass-heavy scores in the speech band. Never filter or edit the actual mix.
+
+    Require the full-range take to survive projection first. Re-run both the
+    projection and masking tests on the same passband for all three signals.
+    The second pass uses the same block thresholds and the same lift ceiling.
+    """
+    import numpy as np
+    from scipy.signal import butter, sosfilt
+    residual=output-expected
+    energy=float(np.sum(residual**2))
+    if not energy or not math.isfinite(energy):
+        return
+    bass=sosfilt(butter(3,300,fs=rate,output='sos'),residual,axis=0)
+    if float(np.sum(bass**2)) < .5*energy:
+        return
+    filters=butter(3,(300,6500),btype='bandpass',fs=rate,output='sos')
+    def band(x):
+        return sosfilt(filters,x,axis=0)
+    length=len(output)
+    mono=_placed(take['samples'],int(take['left'])-left,[1.],1.,0,length)[:,0]
+    clipped=dict(take,start=0.,end=length/rate,samples=band(mono),left=0)
+    check=rendered_audibility(band(output),band(background),0.,rate,0.,length/rate,
+                              [clipped],duck_db=duck_db)[take['take_id']]
+    if (not check.get('not_attenuated') or check['voiced_blocks']<5
+            or check.get('rendered_dbfs') is None or check['rendered_dbfs'] < -42
+            or check['expected_dbfs'] is None or check['expected_dbfs'] < row['expected_dbfs']-16):
+        return
+    row['speech_band_review']={k:check[k] for k in ('audible','voiced_heard_fraction',
+        'take_to_rest_db_median','rendered_dbfs','voiced_blocks','voiced_heard_over_mix')}
+    if check['audible']:
+        row.update(audible=True,heard_over_mix=True,full_band_heard_over_mix=False,
+                   masking_basis='300-6500Hz',lift_needed_db=0.,duck_lift_db={})
+        row.pop('reason',None)
+    elif check.get('lift_needed_db') is not None and (row['lift_needed_db'] is None
+                                                     or check['lift_needed_db']<row['lift_needed_db']):
+        row['lift_needed_db']=check['lift_needed_db']
+    elif check.get('duck_lift_db') and not row['duck_lift_db']:
+        row['duck_lift_db']=check['duck_lift_db']
 
 
 def bed_duck_db(config):
@@ -3531,6 +3616,10 @@ class ActorPipeline:
                     segments,interior=word_review.recover(segments,turns,origin,render_start,render_end,
                         len(recognition)/16000.,reread,lambda:spare(.35))
                     russian_checks.extend(interior)
+                    from . import recognition_review
+                    segments,crosschecks=recognition_review.recover(segments,turns,origin,render_start,render_end,
+                        len(recognition)/16000.,reread,original,rate,folder,self._language_client(owner),lambda:spare(.5))
+                    russian_checks.extend(crosschecks)
             segments,turn_checks=russian.restore_turns(segments,turns,origin,render_start,render_end,reread)
             russian_checks.extend(turn_checks)
             elapsed=time.perf_counter()-review_start
@@ -4054,7 +4143,8 @@ class ActorPipeline:
             candidates = [c for c in active if c['id'] not in reserved]
             delivery_cuts = movie_voices.assign(candidates, bank, nonverbal_record, turns, speech, rate, origin,
                 _periodic_pitch, probe, report, overlap_policy(self.config)['bank_min'],
-                self.config['actor_reference_seconds'], all_cues=all_cues, review=spare(.25))
+                self.config['actor_reference_seconds'], all_cues=all_cues, review=spare(.25),
+                consensus=bool(youtube and language['language']=='ru'))
             report['line_voice_policy'].update(voice_policy='movie-delivery-v2',extra_voice_probes=len(new_probes))
             selected = {c['speaker'] for c in candidates if (c.get('voice_source') or {}).get('delivery')}
             admit_bank(selected, delivery_cuts)
@@ -4518,6 +4608,7 @@ class ActorPipeline:
             problem=voice_check.issue(cue,path,receipt) if voice_check else None
             return {'critical':bool(entry['critical_readback_issues'] or problem),'voice_issue':problem,
                     'voice_unmeasured':bool(voice_check and not voice_check.measured(path,receipt)),
+                    'review_voicing':bool(voice_check and voice_check.review(cue,path,receipt)),
                     'error':entry['readback_word_error'],
                     'readback':entry['readback'],'intended':receipt.get('requested_text') or cue['english']}
         pitch_spare=review_budget(store,job_id,revision,render_start,render_end,
@@ -4541,6 +4632,9 @@ class ActorPipeline:
                 timed=fitted
                 if policy['deess_takes']:
                     fitted=deess_rendered_take(*fitted)
+                if natural_voice:
+                    from .voice_balance import balance
+                    fitted=balance(*fitted)
                 if tone_target:
                     from .tone_fit import stabilize
                     fitted=stabilize(*fitted,target=tone_target,pitch=_periodic_pitch,
@@ -4551,6 +4645,9 @@ class ActorPipeline:
             source_language=cue.get('language') or (report.get('language') or {}).get('language')
             ru=source_language in ('ru','rus')
             cfg=dict(policy['slot_fill'],dubbed=_units.non_english_source(source_language))
+            natural_voice=bool(ru and (self._audio_stream or {}).get('kevflix_youtube_id'))
+            if natural_voice:
+                cfg.update(natural_voice=True,adaptive_dub=False)
             # Correct the private speech before the existing readback, never the
             # final mix. Retry seeds get the same target and their own checks.
             tone_target=None
@@ -4609,7 +4706,7 @@ class ActorPipeline:
                     span=line_span,window=window,lead=slack.get('available_lead_seconds',0.),
                     cfg=cfg,check=lambda p,r:take_check(cue,p,r),pitch_distance=pitch_distance,
                     ffmpeg=self.config['ffmpeg'],runner=owner.run)
-                if paced is not None:return paced
+                if paced is not None and not (voice_check and voice_check.review(cue,*paced)):return paced
             chosen=first if again is None else choose_take(*first,window,render=again,fit=fit,check=lambda p,r:take_check(cue,p,r),
                                pitch_distance=pitch_distance if compare_pitch else None,
                                repair_failed_voice=bool(ru and (self._audio_stream or {}).get('kevflix_youtube_id')),
@@ -5065,7 +5162,9 @@ class ActorPipeline:
                 if line.get('canonical_id'):takes.append(canonical_take(line,'canonical_reused',cue['id'],True))
             for item in carry:takes.append(canonical_take(item,'carried',item['id'],False))
             line_state['rendered']=rendered_audibility(mixed,bed,origin,rate,render_start,render_end,takes,
-                                                       duck_db=bed_duck_db(self.config))
+                                                       duck_db=bed_duck_db(self.config),
+                speech_review=bool((self._audio_stream or {}).get('kevflix_youtube_id')
+                    and (report.get('language') or {}).get('language') in ('ru','rus')))
             del bed,beds
             silent=[t['take_id'] for t in takes if t['gating'] and not line_state['rendered'][t['take_id']]['audible']]
             if silent:raise InaudibleTakes(silent,[line_state['rendered'][i] for i in silent])
