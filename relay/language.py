@@ -1068,6 +1068,26 @@ def _qwen3_row(text, language, words, fuller):
     return (text, language) + ((words,) if words else ())
 
 
+def russian_context_votes(spans, found, sure):
+    """Avoid a model swap for weak votes consistent with a clear Russian scene.
+
+    Preserve raw probabilities. Dissent still gets full language detection
+    except an inconclusive fragment surrounded by two nearby Russian lines.
+    """
+    out = dict(sure)
+    for i, item in found.items():
+        if item['language']=='ru' and item['probability']>=.3:
+            out[i]=item
+    for i, item in found.items():
+        if i in out or item['probability']>=.4 or i-1 not in out or i+1 not in out:
+            continue
+        start,end=spans[i]
+        if (end-start<=1.2 and start-spans[i-1][1]<=2. and spans[i+1][0]-end<=2.
+                and out[i-1]['language']==out[i+1]['language']=='ru'):
+            out[i]=item
+    return out
+
+
 class LanguageTools:
     def __init__(self, config, device='cuda'):
         self.config = config
@@ -1227,7 +1247,7 @@ class LanguageTools:
         return {'language': iso(code), 'probability': float(probability),
                 'top': [[iso(c), round(float(p), 3)] for c, p in sorted(every, key=lambda item: -item[1])[:4]]}
 
-    def _languages_first(self, x, spans):
+    def _languages_first(self, x, spans, *, confirmed_ru=False):
         """{index: answer} for the spans the small recognizer is sure about: several lines, and this one is in the language most of
         them are in, or a long stretch of speech. Any other line (another language, a doubt, a short line on its own) is the large
         one's to decide."""
@@ -1251,9 +1271,12 @@ class LanguageTools:
         votes = Counter(item['language'] for item in found.values()).most_common(1)
         if not votes or votes[0][1] * 2 <= len(spans):
             return {}
-        return {index: item for index, item in found.items() if item['language'] == votes[0][0] and item['probability'] >= .8}
+        sure = {i: item for i, item in found.items() if item['language'] == votes[0][0] and item['probability'] >= .8}
+        if confirmed_ru and votes[0][0] == 'ru' and len(sure) >= 2:
+            return russian_context_votes(spans, found, sure)
+        return sure
 
-    def language_id(self, wav, spans):
+    def language_id(self, wav, spans, *, confirmed_ru=False):
         """Spoken language of each [start, end] second span of a 16 kHz wav, from the audio alone (Whisper language
         detection on the excerpt, padded to one second): one {'language', 'probability', 'top'} per span, None for a
         span shorter than 0.3 s. A recognizer that was told the wrong window language writes Russian speech down as
@@ -1265,7 +1288,7 @@ class LanguageTools:
             if rate != 16000:
                 raise MovieConfigurationError('language_id_rate', 'language_id expects a 16 kHz excerpt, got %s Hz' % rate)
             x = x.mean(axis=1)
-            sure = self._languages_first(x, spans)
+            sure = self._languages_first(x, spans, confirmed_ru=confirmed_ru)
             out = []
             for index, (start, end) in enumerate(spans):
                 if index in sure:

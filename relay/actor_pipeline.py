@@ -944,8 +944,15 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
     usable=[item for item in attempts if item[1] is not None]
     # A bad reading can survive both approved seeds even at a normal
     # speaking rate. Try a different faithful wording on the same actor.
-    exhausted = repair_failed_voice and all(item[0]['critical'] or item[0].get('tail_ok') is False
-                                            or item[0]['error'] >= UNINTELLIGIBLE_ERROR for item in usable)
+    def safe_voice(entry):
+        return (not entry['critical'] and not entry['overrun'] and not entry.get('voice_unmeasured')
+                and entry['error']<=READBACK_ORDINARY_ERROR and entry.get('tail_ok') is True)
+    # A retry can fix the voice yet misread words. In that case use the
+    # same actor with another faithful rendering before giving up the line.
+    exhausted = repair_failed_voice and (
+        (initial.get('voice_issue') and not any(safe_voice(item[0]) for item in usable))
+        or all(item[0]['critical'] or item[0].get('tail_ok') is False
+               or item[0]['error'] >= UNINTELLIGIBLE_ERROR for item in usable))
     if not tried_shorter and concise is not None and (exhausted or all(item[0]['overrun'] for item in usable)):
         try_shorter()
         usable=[item for item in attempts if item[1] is not None]
@@ -956,9 +963,7 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
     if initial.get('voice_issue'):
         # Deliberately require a positive tail check to replace a failed
         # primary. Missing readback evidence does not establish completeness.
-        clear=[item for item in usable if not item[0]['critical'] and not item[0]['overrun']
-               and not item[0].get('voice_unmeasured')
-               and item[0]['error']<=READBACK_ORDINARY_ERROR and item[0].get('tail_ok') is True]
+        clear=[item for item in usable if safe_voice(item[0])]
         if clear:
             usable=clear
             accepted=[item for item in clear if item[0]['accepted']]
@@ -2884,6 +2889,24 @@ def clear_russian(segments):
     return len(words)>=4
 
 
+def confirmed_russian_batch(language, segments):
+    """Independently detected Russian audio with no mixed-script cues.
+
+    Per-word scores from the Russian recognizer can be constants. Never
+    infer a language from them, the channel tag or the film lock alone.
+    """
+    detection = language.get('detected') if language.get('basis')=='film-lock' else language
+    if (language.get('basis')=='declared' or language.get('language')!='ru'
+            or (detection or {}).get('language')!='ru' or float(detection.get('probability') or 0)<.95
+            or not clear_russian(segments)):
+        return False
+    for seg in segments:
+        letters=''.join(ch for ch in str(seg.get('text') or '').lower() if ch.isalpha())
+        if not re.fullmatch(r'[а-яё]+',letters):
+            return False
+    return True
+
+
 class PreparedPlanRequired(Exception):
     """Internal scheduler signal: defer this render until fresh reference work can run serially."""
 
@@ -3049,8 +3072,13 @@ class ActorPipeline:
         if not eligible and not window_detection:return segments,[],[]
         import soundfile as sf
         total=len(recognition)/16000.
-        raw=self._language_client(owner).language_id(analysis_wav,[[max(0.,float(segments[i]['start'])-LID_PAD_SECONDS),
-                                                                  min(total,float(segments[i]['end'])+LID_PAD_SECONDS)] for i in eligible]) if eligible else []
+        spans=[[max(0.,float(segments[i]['start'])-LID_PAD_SECONDS),
+                min(total,float(segments[i]['end'])+LID_PAD_SECONDS)] for i in eligible]
+        context={}
+        if (len(spans)>=3 and (getattr(self,'_audio_stream',None) or {}).get('kevflix_youtube_id')
+                and confirmed_russian_batch(language,segments)):
+            context['confirmed_ru']=True
+        raw=self._language_client(owner).language_id(analysis_wav,spans,**context) if eligible else []
         ids=[None]*len(segments)
         for i,ident in zip(eligible,raw):ids[i]=ident
         if window_detection:ids=film_guard_ids(segments,ids,window_detection,language['language'])
@@ -4939,7 +4967,12 @@ class ActorPipeline:
             bed_gain=duck_envelope(len(original),rate,origin,[(a,b) for _,a,b,_ in ducked],max(d for *_,d in ducked))
             report['bed_duck']={'version':BED_DUCK_VERSION,'fade_seconds':BED_DUCK_FADE_SECONDS,
                                 'takes':[{'cue':ident,'start':a,'end':b,'depth_db':d} for ident,a,b,d in ducked]}
-        mixed,mix=protect_dialogue_mix(original,speech if removal is None else removal,generated,envelope,origin=origin,rate=rate,
+        mixer = protect_dialogue_mix
+        if removal is not None and (self._audio_stream or {}).get('kevflix_youtube_id'):
+            from functools import partial
+            from .peak_recovery import remix_if_needed
+            mixer = partial(remix_if_needed, protect_dialogue_mix)
+        mixed,mix=mixer(original,speech if removal is None else removal,generated,envelope,origin=origin,rate=rate,
             channel_layout=layout,protected_intervals=protected,transition_seconds=PROTECTION_TRANSITION_SECONDS,bed_out=beds,
             bed_gain=bed_gain,room_vocals=activity if activity is not removal and removal is not None else None)
         report['mix']=mix

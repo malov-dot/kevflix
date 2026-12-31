@@ -1218,9 +1218,12 @@ class LanguageClient(_Client):
         output, basis = self._call('english', {'text': str(text), 'language': language})
         return str(output), str(basis)
 
-    def language_id(self, wav, spans):
+    def language_id(self, wav, spans, *, confirmed_ru=False):
         """One {'language', 'probability', 'top'} (or None for a span under 0.3 s) per [start, end] span of a 16 kHz wav."""
-        return list(self._call('language_id', {'wav': _FileArg(wav), 'spans': [[float(a), float(b)] for a, b in spans]}))
+        args = {'wav': _FileArg(wav), 'spans': [[float(a), float(b)] for a, b in spans]}
+        if confirmed_ru:
+            args['confirmed_ru'] = True
+        return list(self._call('language_id', args))
 
     def audio_events(self, wav, spans):
         """One {label: probability} (or None) per [start, end] span of a 16 kHz wav; all None without a classifier folder."""

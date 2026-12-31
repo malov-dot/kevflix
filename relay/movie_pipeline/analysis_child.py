@@ -729,10 +729,13 @@ class Worker:
                 raise
         if op == 'language_id':
             spans = [[float(a), float(b)] for a, b in args['spans']]
+            context = {'confirmed_ru': True} if args.get('confirmed_ru') is True else {}
+            def identify():
+                return self.language.language_id(args['wav'], spans, **context)
             if self.device != 'cpu':
-                return self.language.language_id(args['wav'], spans)
-            return self._cached('language-id-processor-v1', {'audio': self.file_identity(args['wav']), 'spans': spans},
-                                lambda: self.language.language_id(args['wav'], spans))
+                return identify()
+            return self._cached('language-id-processor-v1',
+                                {'audio': self.file_identity(args['wav']), 'spans': spans, **context}, identify)
         if op == 'audio_events':
             if self.audio_events is None or not self.audio_events.available:
                 return [None] * len(args['spans'])        # no classifier folder: the nonverbal rules use text and pitch only

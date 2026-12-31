@@ -130,18 +130,37 @@ def recover_early_onsets(cues, turns, start, end, voiced):
                                            'singing','nonverbal','caption','split_parent'))):
             continue
         holders = [r for r in turns if .15 <= t-r['start'] <= .4 and r['end'] >= t+.35]
+        # A small ASR onset delay can leave a one-word reply just below the
+        # reference minimum. Recover it only when the entire resulting line
+        # is isolated and the detected speech itself supplies the missing time.
+        short = not holders
+        if short:
+            if (c.get('language') not in ('ru', 'rus') or len(c['words']) != 1
+                    or (c.get('probability') or 0) < .6 or c['end']-t >= 1
+                    or (c.get('speech_start') or t) > t or (c.get('speech_end') or c['end']) < c['end']
+                    or c.get('overlap_relaxed')):
+                continue
+            holders = [r for r in turns if .1 <= t-r['start'] < .15 and r['end'] >= t+.35
+                       and c['end']-r['start'] >= 1]
         if len(holders)!=1:
             continue
         turn=holders[0]
         a=turn['start']
-        if (not turn.get('speaker') or any(r is not turn and r['end']>a-.12 and r['start']<t+.15 for r in turns)
-                or any(r is not c and r['end']>a-.12 and r['start']<t+.15 for r in cues)):
+        guard_end = c['end']+.12 if short else t+.15
+        if (not turn.get('speaker') or any(r is not turn and r['end']>a-.12 and r['start']<guard_end for r in turns)
+                or any(r is not c and r['end']>a-.12 and r['start']<guard_end for r in cues)):
+            continue
+        if short and (any(x < guard_end and y > a-.12 for row in cues for x,y in row.get('overlap_intervals') or ())
+                      or any(w['start'] < guard_end and w['end'] > a-.12 for row in cues if row is not c
+                             for w in row.get('words') or ())):
             continue
         # Do not erase a distinct short reply before the dubbed word.
         pieces=voiced(a,t+.14)
         if len(pieces)!=1 or pieces[0][0]>a+.06 or pieces[0][1]<t+.10:
             continue
         onset=max(a,pieces[0][0])
+        if short and c['end']-onset < 1:
+            continue
         c.update(start=onset, speech_start=onset, speech_end=c.get('speech_end',c['end']),
                  original_word_onset=t, cue_seconds=c['end']-onset)
 
