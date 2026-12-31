@@ -417,7 +417,7 @@ def _untouched(cue, words):
     return True
 
 
-def _speaker_break(cue, words, compare, turns, pitch, cues=(), rapid_compare=None):
+def _speaker_break(cue, words, compare, turns, pitch, cues=(), rapid_compare=None, window=None, short_compare=None):
     """A brief second voice at a timed word break can be a handoff, even
     when diarization assigns the same dominant label to the entire line.
     Compare independent clean spans and leave uncertain cases intact.
@@ -435,7 +435,7 @@ def _speaker_break(cue, words, compare, turns, pitch, cues=(), rapid_compare=Non
     if brief:
         return brief
     if len(words) < 4:
-        return
+        return _short_break(cue, words, short_compare or compare, turns, pitch, cues, window)
     if not spans:
         compared=[]
         def measured(*span):
@@ -529,6 +529,118 @@ def _brief_handoff(cue, words, compare, turns, cues=()):
     return cuts[0]
 
 
+def _surrounded_reply(compare, one, two, before, after):
+    """Confirm a short handoff by the second voice heard on both sides of it.
+
+    The two outer turns must first prove to be one voice. The first side must
+    then be unrelated to each of them, and the second side must match each of
+    them far better than the first side does. Any missing result refuses.
+    """
+    def score(x, y):
+        (left, a), (b, right) = sorted((x, y))
+        return _number(compare(left, a, b, right))
+    for x, y, low, high in ((one, two, -.999, .10), (before, after, .50, 1.001)):
+        value = score(x, y)
+        if value is None or not low <= value < high:
+            return False
+    for context in (before, after):
+        other = score(one, context)
+        if other is None or not -.999 <= other < .10:
+            return False
+        same = score(two, context)
+        if same is None or not .40 <= same < 1.001 or same-other < .33:
+            return False
+    return True
+
+
+def _short_break(cue, words, compare, turns, pitch, cues=(), window=None):
+    """Separate two voices in a line of two or three words without a pause.
+
+    Neither side is long enough to be trusted alone. The second voice must
+    also match its own clean turn nearby, and the first must match neither.
+    One actor raising the voice for a word can produce the same pattern, so a
+    pitch jump is a reason to refuse here. When neither side has a measurable
+    pitch, clean turns on both sides must confirm the voices instead. The text
+    is never consulted, and the nearby turns are only compared, never used as
+    a reference for the line.
+    """
+    import math
+    if (not window or not pitch or len(words) < 2 or cue.get('overlap_intervals')
+            or any(o['id'] != cue['id'] and o['start'] < cue['end']-.05 and o['end'] > cue['start']+.05 for o in cues)):
+        return
+    heard = sorted((t for t in turns or () if t['start'] < cue['end'] and t['end'] > cue['start']),
+                   key=lambda t: t['start'])
+    # A few frames of a neighboring turn at the edge are not a voice in this line.
+    voices = [t for t in heard if min(t['end'], cue['end'])-max(t['start'], cue['start']) > .10]
+    if len(voices) != 2:
+        return
+    first, second = voices
+    if (not first.get('speaker') or not second.get('speaker') or first['speaker'] == second['speaker']
+            or second['end'] <= first['end'] or not -.06 <= second['start']-first['end'] <= .12
+            or any(t is not first and t is not second and t['end'] > first['start'] and t['start'] < second['end']
+                   for t in heard)):
+        return
+    b, c = sorted((first['end'], second['start']))
+
+    def held(turn, part):
+        return sum(max(0, min(turn['end'], w['end'])-max(turn['start'], w['start'])) for w in part)
+    cuts = []
+    for j in range(1, len(words)):
+        before, after = words[:j], words[j:]
+        stop, onset = before[-1]['end'], after[0]['start']
+        # _brief_handoff already judges a pause between exactly two turns.
+        if ((len(heard) > 2 or onset-stop < .10) and stop-.25 <= b and c <= onset+.10
+                and min(stop-cue['start'], cue['end']-onset) >= .35
+                and all(held(first, [w]) > held(second, [w]) for w in before)
+                and all(held(second, [w]) > held(first, [w]) for w in after)
+                and held(first, before) >= .5*sum(w['end']-w['start'] for w in before)
+                and held(second, after) >= .5*sum(w['end']-w['start'] for w in after)):
+            cuts.append(j)
+    if len(cuts) != 1:
+        return
+    # Audio between the label change and the word break belongs to neither voice.
+    one = max(first['start'], cue['start']), min(b, words[cuts[0]-1]['end'])
+    two = max(c, words[cuts[0]]['start']), min(second['end'], cue['end'])
+    if min(one[1]-one[0], two[1]-two[0]) < .45:
+        return
+
+    def distance(t):
+        return max(t['start']-cue['end'], cue['start']-t['end'])
+
+    def clean(t, slack=0.):
+        return (t.get('speaker') == second['speaker'] and t['end']-t['start'] >= .8 and 0 <= distance(t) <= 5
+                and window[0]-slack <= t['start'] and t['end'] <= window[2]+slack
+                and not any(o is not t and o['start'] < t['end'] and o['end'] > t['start'] for o in turns)
+                and not any(o['start'] < t['end'] and o['end'] > t['start']
+                            and any(o.get(k) for k in ('overlap_intervals', 'overlapped', 'turn_overlap',
+                                                       'nonverbal', 'singing')) for o in cues))
+    # Only the nearest one is tried. Searching for a turn that agrees is not evidence.
+    nearby = min((t for t in turns if clean(t)), key=distance, default=None)
+    if nearby is None:
+        return
+    values = [_number(pitch(*one)), _number(pitch(*two))]
+    # A single measured side cannot rule out a jump, so it is still refused below.
+    if values == [None, None]:
+        # A turn at the analysis edge can round just past it. Only the audio
+        # inside the analysis and closest to the line is compared.
+        before, after = [min((t for t in turns if clean(t, .05) and (t['end'] <= cue['start']) == earlier),
+                             key=distance, default=None) for earlier in (True, False)]
+        if before and after and _surrounded_reply(
+                compare, one, two, (max(before['start'], window[0], before['end']-3), before['end']),
+                (after['start'], min(after['end'], window[2], after['start']+3))):
+            return cuts[0]
+        return
+    if not all(v and 60 <= v <= 420 for v in values) or abs(12*math.log2(values[0]/values[1])) >= 5:
+        return
+    context =nearby['start'], min(nearby['end'], nearby['start']+3)
+    for x, y, low, high in ((one, two, -.999, .10), (one, context, -.999, .16), (two, context, .50, 1.001)):
+        (left, a), (b, right) = sorted((x, y))
+        score = _number(compare(left, a, b, right))
+        if score is None or not low <= score < high:
+            return
+    return cuts[0]
+
+
 # An optional connective and preposition, a question word, and at most two more words.
 _SHORT_QUESTION = re.compile(
     '(?:(?:а|и|но|ну|так|да) )?'
@@ -608,10 +720,14 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
     blocked = {i.get('cue') for i in issues if i.get('kind') != 'speaker_unresolved'}
     children = {}
     result = []
-    # Two embeddings each. Lines left when a busy window runs out stay intact.
-    probes = iter(range(16))
+    # Two embeddings each. Rapid and very short lines are limited separately,
+    # so neither can use up the other's checks.
+    # Lines left when a busy window runs out stay intact.
+    probes, short_probes = iter(range(16)), iter(range(16))
     def rapid_compare(*spans):
         return compare(*spans) if next(probes, None) is not None else None
+    def short_compare(*spans):
+        return compare(*spans) if next(short_probes, None) is not None else None
     for cue in cues:
         # Only the YouTube cue-start path supplies a window. Exact-prefix
         # recovery without a measured cut applies only to Russian.
@@ -654,7 +770,7 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
         handoff = question = None
         if (window and not prior and not window_cut and cue['id'] not in blocked
                 and render_start <= cue['start'] and cue['end'] <= window[1]):
-            handoff = _speaker_break(cue, words, compare, turns, pitch, cues, rapid_compare)
+            handoff = _speaker_break(cue, words, compare, turns, pitch, cues, rapid_compare, window, short_compare)
             if handoff is None and russian:
                 handoff = question = _question_break(cue, words, compare, turns, pitch, cues)
             cut = handoff

@@ -681,7 +681,9 @@ class Config:
                    # owner decision 2026-10-21: live streaming Diart sidecar (actor_beta.diart_stream, default on with the beta)
                    'diart_stream',
                    # F02 (2026-11-11): the film's language is decided once from its confident windows (relay/film_language.py)
-                   'film_language','russian_speech','hymt')
+                   'film_language','russian_speech','hymt',
+                   # actor YouTube dialogue loop
+                   'spoken_clock','call_span','sung_passage')
             values['actor_implementation']={name:hashlib.sha256(Path(__file__).with_name(name+'.py').read_bytes()).hexdigest()
                                             for name in names}
             from . import slot_fill as _slot_fill        # stdlib-only; the EFFECTIVE slot-fill / fuller settings (defaults filled in)

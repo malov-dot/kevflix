@@ -3164,8 +3164,28 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
                     or (list(found) in attached and sung_beside_lyrics(rows.values()))):
                 keep([i for i in found if not cues[i].get('unclear')], 'song_chain_in_mix')
 
+    # Every isolated line of a theatrical singer can sound like speech, so no
+    # rule above considers it. Judge the whole passage in one more batch.
+    def check_sung_passage():
+        if mix_events is None or background is None or not rate:
+            return
+        from .sung_passage import bridge_lines, bridged_in_mix, passage_slices, sung_lines
+        # Chosen before the passage protects any line, so its verdicts never enclose another one.
+        held, doubtful = bridge_lines(cues, evidence)
+        slices = passage_slices(cues, evidence, lambda a, b: _song_bed_levels(background, rate, origin, a, b),
+                                origin, len(background)/rate)
+        if slices:
+            keep(sung_lines(cues, evidence, slices, mix_labels(slices), origin), 'sung_passage_in_mix')
+        keep([i for i in held if not cues[i].get('unclear')], 'held_note_between_singing')
+        # Each doubtful line is heard on its own, without the singers around it.
+        doubtful = [i for i in doubtful if not cues[i].get('unclear')]
+        if doubtful:
+            heard = mix_labels([[cues[i]['start']-origin, cues[i]['end']-origin] for i in doubtful])
+            keep(bridged_in_mix(cues, evidence, doubtful, heard), 'line_between_singing_in_mix')
+
     if not anchors:
         check_lyrics_in_mix()
+        check_sung_passage()
         return
 
     def bridge(left, right, limit):
@@ -3321,6 +3341,7 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
     keep(melodic_chain(cues, evidence), 'melodic_chain')
     keep(recurrent_verse(cues, evidence), 'recurrent_verse')
     check_lyrics_in_mix()
+    check_sung_passage()
 
     # Recognize a clipped tail from either side of an overlapping window.
     # Use only local pre-roll, since seeks and parallel preparation mean
@@ -4310,6 +4331,9 @@ class ActorPipeline:
                     return span_activity_intervals(speech,rate,a,b,origin,pad_before=0.,pad_after=0.,lfe_index=lfe)
                 def syllable_onset(t):
                     return sharp_onset(speech,rate,t,origin,lfe_index=lfe)
+                from .call_span import recover_call_spans
+                recover_call_spans(cues,turns,segments,nonverbal_record,speech,rate,origin=origin,
+                    start=render_start,end=render_end,claimed=canonical,lfe_index=lfe)
                 _units.recover_early_onsets(cues,turns,render_start,render_end,active_onset,syllable_onset,claimed=canonical)
         # A performed foreign phrase can span several Russian ASR fragments.
         # Preserve the actor's delivery instead of synthesizing guessed words.
