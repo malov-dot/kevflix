@@ -21,8 +21,13 @@ _FIRST_PADS = (.25, .7)     # seconds of sound around the reply in the two cuts
 _FIRST_END = .35            # a last word can end this far from the end of the detected voice
 _FIRST_OVERLAP = .08        # two 40 ms recognizer frames: punctuation can push the first word's end this far
 _NUMERAL = re.compile(r'.*(?:дцат|десят)|двест|двое|двум|двух|трист|тр[её]х|трем|тро[ей]|четв|четыр|шест(?!в)|'
-                      r'седьм|восьм|восем|девят|девян|сотн|сотый|миллиард|половин')
+                      r'седьм|восьм|восем|девят|девян|сотн|сотый|миллиард|половин|'
+                      r'пят(?:[её]р|[оыау])|сем[её]р|сентябр|октябр')
 _ADDRESS = re.compile('[А-ЯЁа-яё]+[^оеёуюыиэь][,!]')     # "Name, ...": a name in the nominative
+# One complete word: no digit, other script, inner mark or letter three times in a row.
+_WHOLE = re.compile(r'(?!.*([а-яё])\1\1)["«(]*[а-яё]+[,.!?…:;"»)]*')
+_FIRST_SECONDS = 2.         # without spare lead: at most this much of what the basic gap check left unspent
+_FIRST_CALL = .15           # assumed for one reading until a slower one is measured
 
 # Basic gap check: several clips share one call of the resident recognizer (one piece of at most 22 s).
 _BATCH_SECONDS = 20.
@@ -242,37 +247,68 @@ def _first_refusal(before, after, names):
     old,new=token(before),token(after)
     if old==new:
         return 'unchanged'
+    if not _WHOLE.fullmatch(after['text'].strip().casefold()):
+        return 'malformed_text'
     same=0
     while same<min(len(old),len(new)) and old[-1-same]==new[-1-same]:
         same+=1
     if same<5 or same==len(new) or max(len(old),len(new))-same>3:
         return 'not_similar'
-    if not _plain(old) or not _plain(new):
+    # "без" is written "бес" before a voiceless consonant.
+    if not _plain(old) or not _plain(new) or old.startswith('бес')!=new.startswith('бес'):
         return 'protected_word'
-    if {old,new}&names or any(_ADDRESS.fullmatch(w['text'].strip()) for w in (before,after)):
+    # A known name can have another case ending here.
+    stems=[name[:max(4,len(name)-2)] for name in names]
+    if (any(word[:max(4,len(name)-2)]==stem for word in (old,new) for name,stem in zip(names,stems))
+            or any(_ADDRESS.fullmatch(w['text'].strip()) for w in (before,after))):
         return 'possible_name'
 
 
 def recover_first_word(segments, turns, origin, render_start, render_end, duration, reread,
-                       vocals, original, rate, folder, client, available):
+                       vocals, original, rate, folder, client, available, *, hold=None, spent=0., checks=()):
     """Hear one short reply again when its long first word starts later than the voice does.
 
     Two different cuts of the isolated voice and the original mix must all give the
     same new first word and repeat every other word in place. At most one reply and
-    three calls, each paid for by spare lead. Every time stays as it was.
+    three calls, each paid for by spare lead if there is any. Every time stays as it was.
+
+    hold: returns why no work may run now (seek, stall) or None. With it, a call that
+    spare lead cannot pay for uses what the basic gap check, which took `spent` seconds
+    and left the records `checks`, did not use of its time. The window's result and
+    time are then always recorded.
     """
-    if rate!=48000 or original.shape!=vocals.shape or original.ndim!=2 or original.shape[1] not in (1,2):
+    if (rate!=48000 or original is None or vocals is None or original.shape!=vocals.shape
+            or original.ndim!=2 or original.shape[1] not in (1,2)):
         return segments,[]
+    started,longest=time.monotonic(),_FIRST_CALL
+    budget=max(0.,min(_FIRST_SECONDS,_BASIC_SECONDS-spent))
+    check=dict(kind='first_word',adopted=False,candidates=0,passes=[])
+    def kept(reason):
+        check.update(result=reason,seconds=round(time.monotonic()-started,3))
+        return segments,[check]
+    def paused(calls):
+        """Why the next reading may not start, or None. calls: how many are still needed."""
+        reason=hold() if hold else None
+        if reason or available():
+            return reason
+        if hold is None:
+            return 'low_lead'
+        check.update(basis='basic',budget=round(budget,3))
+        # A failed Russian recognizer answers through Whisper, which may not be loaded.
+        if (WORD_PROBABILITY not in [w.get('probability') for s in segments for w in s.get('words') or ()]
+                or any(c.get(k) in ('error','recognizer_unavailable') for c in checks for k in ('result','recheck'))):
+            return 'recognizer_unavailable'
+        # Without room for all of them, this one could not be used.
+        return 'time_limit' if time.monotonic()-started+longest*calls>=budget else None
     found=list(_first_candidates(segments,turns,origin,render_start,render_end,duration))
     if not found:
-        return segments,[]
+        return (segments,[]) if hold is None else kept('no_candidate')
     lead,i,low,high=max(found)
     words=segments[i]['words']
     target,last=words[0],words[-1]
-    check=dict(kind='first_word',start=target['start'],end=target['end'],adopted=False,candidates=len(found),passes=[])
-    def kept(reason):
-        check['result']=reason
-        return segments,[check]
+    check.update(start=target['start'],end=target['end'],candidates=len(found))
+    if token(target) not in target['text'].casefold():
+        return kept('malformed_text')
     names=_names(segments)
     if {token(target),token(words[1])}&names:
         return kept('possible_name')
@@ -290,9 +326,12 @@ def recover_first_word(segments, turns, origin, render_start, render_end, durati
         if refused:
             return kept(refused)
         for name,(a,b) in (('vocals',narrow),('wider_vocals',wide),('original',wide)):
-            if not available():
-                return kept('low_lead')
+            reason=paused(3-len(check['passes']))
+            if reason:
+                return kept(reason)
+            begun=time.monotonic()
             rows=(_original(original,rate,a,b,folder,client) if name=='original' else reread(a,b,False))
+            longest=max(longest,time.monotonic()-begun)
             check['passes'].append(name)
             word,reason=_first_heard(rows,a,words,lead)
             if not reason and heard and (token(word)!=token(heard) or abs(word['start']-heard['start'])>.13):
@@ -313,7 +352,8 @@ def recover_first_word(segments, turns, origin, render_start, render_end, durati
     result=list(segments)
     result[i]=dict(segments[i],words=updated,text=' '.join(w['text'].strip() for w in updated),
                    recognition_pass='first-word-crosscheck')
-    check.update(result='agreed',adopted=True,before=old,after=new)
+    kept('agreed')
+    check.update(adopted=True,before=old,after=new)
     return result,[check]
 
 

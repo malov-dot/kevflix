@@ -3973,10 +3973,12 @@ class ActorPipeline:
                 segments,edge_checks=russian.edge_question(segments,edge-origin,len(recognition)/16000.,
                                                             reread,next_pause=pause)
                 russian_checks.extend(edge_checks)
+            basic_check=None      # what the first-word check may use of the basic check without spare lead
             if isinstance(source_channel_layout,dict) and source_channel_layout.get('kevflix_youtube_id'):
                 from . import recognition_review, russian_speech
                 try:
                     # The basic check needs the resident Russian recognizer. Without it, only spare lead pays for a review.
+                    basic_start=time.perf_counter()
                     before=list(segments)
                     hold=gap_hold(store,job_id,revision,owner) if russian_speech.configured(self.config) else None
                     segments,extra=recognition_review.recover_unheard(segments,speech,original,rate,origin,
@@ -3988,6 +3990,8 @@ class ActorPipeline:
                         render_start,render_end,analysis_wav,reread,folder,self._language_client(owner),lambda:spare(.75,gap=True),
                         hold=hold,turns=turns)
                     russian_checks.extend(phrases)
+                    if hold is not None:
+                        basic_check=dict(hold=hold,spent=time.perf_counter()-basic_start,checks=extra+phrases)
                 except (MovieConfigurationError,MovieContentFallback) as exc:
                     russian_checks.append(dict(kind='acoustic_gap',result=type(exc).__name__))
                 segments,gap_checks=russian.restore_gaps(segments,turns,origin,render_start,render_end,reread)
@@ -4002,11 +4006,12 @@ class ActorPipeline:
                     russian_checks.extend(crosschecks)
             segments,turn_checks=russian.restore_turns(segments,turns,origin,render_start,render_end,reread)
             russian_checks.extend(turn_checks)
-            if spare():
-                # Last, so that it never delays the retries above. Only a YouTube window has spare lead.
+            if basic_check or spare():
+                # Last, so that it never delays the retries above. Only a YouTube window has spare lead or a basic check.
                 from . import recognition_review
                 segments,first_words=recognition_review.recover_first_word(segments,turns,origin,render_start,render_end,
-                    len(recognition)/16000.,reread,speech,original,rate,folder,self._language_client(owner),lambda:spare(.5))
+                    len(recognition)/16000.,reread,speech,original,rate,folder,self._language_client(owner),lambda:spare(.5),
+                    **(basic_check or {}))
                 russian_checks.extend(first_words)
             elapsed=time.perf_counter()-review_start
             timing['asr']+=elapsed
