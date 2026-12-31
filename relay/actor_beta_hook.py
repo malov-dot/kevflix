@@ -534,8 +534,7 @@ def admission_context(config, window, original, speech, cues, all_cues, voices, 
                'original': original, 'speech': speech, 'cues': cues, 'all_cues': all_cues, 'voices': voices,
                'speech_stem': speech_stem, 'model_provenance': model_provenance(config, policy),
                'receipt_dir': str(Path(cache) / window['job_id'] / 'reference-receipts'),
-               # The configured movie cache root: every source, stem and reference lives under it (B's gate admits only
-               # its DEFAULT_ROOTS plus these; nothing broader, no Sem root). All PCM/hash/model checks are unchanged.
+               # Only the configured cache contains the source, stems and references.
                'allowed_roots': [str(Path(cache).resolve())]}
     context['actor_reference_seconds'] = float(_lookup(config, 'actor_reference_seconds'))
     if report is not None and 'raw_turns' in report:

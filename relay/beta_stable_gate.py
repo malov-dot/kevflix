@@ -22,7 +22,6 @@ from pathlib import Path
 
 GATE_VERSION = 'supervisor-b-pipeline-gate/v2'
 RECEIPT_VERSION = 'supervisor-b-source-bound-reference/v2'
-DEFAULT_ROOTS = ('C:/Sem-Migration-Staging/Movie-Dub-Relay', 'C:/Sem-Data/Movie-Dub-Cache')
 PRIVATE_SEGMENTS = {'sem-voice', 'voice', 'voices', 'profile', 'profiles', 'sem-data', 'memory', 'memories',
                     'personal', 'legacy512', 'speaker-bank-512', 'continuity-protection', 'sem-4.0', 'sem-5.0'}
 PERSON_FIELDS = ('person', 'person_id', 'profile', 'profile_id', 'owner', 'owner_id')
@@ -59,7 +58,7 @@ def _norm(p):
 
 def path_allowed(path, allowed_roots=None):
     """True only under a movie root with no private Sem segment below that root."""
-    roots = list(DEFAULT_ROOTS) + [str(r) for r in (allowed_roots or ())]
+    roots = [str(r) for r in (allowed_roots or ()) if r]
     full = _norm(Path(path).resolve()) if Path(path).exists() else _norm(path)
     for root in roots:
         r = _norm(root).rstrip(os.sep)

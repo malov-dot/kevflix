@@ -6,6 +6,14 @@ from relay import actor_pipeline as ap, hymt, russian, nonverbal, chorus
 
 
 class LiveDub(unittest.TestCase):
+    def test_movie_cache_must_be_explicit(self):
+        from relay.beta_stable_gate import path_allowed
+        from pathlib import Path
+        root=Path.cwd().resolve()
+        self.assertFalse(path_allowed(root/'sample.wav'))
+        self.assertTrue(path_allowed(root/'sample.wav',[root]))
+        self.assertFalse(path_allowed(root/'profile'/'sample.wav',[root]))
+
     def test_translate_the_question_itself(self):
         source = 'Что вы собираетесь делать в следующем году?'
         prepared = russian.request(dict(language='ru', text=source, before='Привет!', after='Я еду в горы.'))
