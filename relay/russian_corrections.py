@@ -132,7 +132,31 @@ def _continuation(cue, prior, render_start, window_cut=None):
     return None
 
 
-def split_exchanges(cues, issues, committed=(), render_start=None, *, window=None, prepared=(), revision=None):
+def _speaker_break(cue, words, compare):
+    """A brief second voice at a timed word break can be a handoff, even
+    when diarization assigns the same dominant label to the entire line.
+    Compare independent clean spans and leave uncertain cases intact.
+    """
+    import math
+    spans = cue.get('overlap_intervals') or ()
+    if (not compare or len(spans) != 1 or not cue.get('speaker') or len(words) < 4
+            or cue.get('source_cue_ids') or cue.get('split_parent')
+            or any(cue.get(k) for k in ('unclear', 'singing', 'nonverbal', 'overlapped', 'turn_overlap'))
+            or any((w.get('probability') or 0) < .7 for w in words)):
+        return
+    a, b = spans[0]
+    if not .10 <= b-a <= .55 or min(a-cue['start'], cue['end']-b) < 1.05:
+        return
+    cuts = [j for j in range(2, len(words)-1)
+            if a-.04 <= words[j-1]['end'] < words[j]['start'] <= b+.04
+            and words[j]['start']-words[j-1]['end'] >= .08]
+    if len(cuts) == 1:
+        similarity = compare(max(a-3, cue['start']), a, b, min(b+3, cue['end']))
+        if similarity is not None and math.isfinite(similarity) and -.999 <= similarity < .42:
+            return cuts[0]
+
+
+def split_exchanges(cues, issues, committed=(), render_start=None, *, window=None, prepared=(), revision=None, compare=None):
     """Split a window continuation between words.
 
     Leave protected audio, recognition issues and ambiguous matches alone.
@@ -180,10 +204,15 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
                 cut = None
         elif window_cut:
             cut = window_cut
+        handoff = None
+        if (window and not prior and not window_cut and cue['id'] not in blocked
+                and render_start <= cue['start'] and cue['end'] <= window[1]):
+            handoff = _speaker_break(cue, words, compare)
+            cut = handoff
         # Some recognizers include leading spaces in their word tokens,
         # others use separate words or a script without spaces. Accept only
         # the reconstruction that reproduces the actual cue text.
-        spaced = window_cut and ''.join(w['text'] for w in words).strip() != cue['text'].strip()
+        spaced = (window_cut or handoff) and ''.join(w['text'] for w in words).strip() != cue['text'].strip()
         def text_of(part):
             if spaced:
                 return ' '.join(w['text'].strip() for w in part)
@@ -192,7 +221,7 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
                 or cue.get('basis') != 'audio'
                 or cue.get('caption_index') is not None or any(cue.get(k) for k in
                     ('caption', 'unclear', 'overlapped', 'turn_overlap', 'nonverbal', 'singing'))
-                or any(a < words[cut]['start'] and b > words[cut-1]['end']
+                or not handoff and any(a < words[cut]['start'] and b > words[cut-1]['end']
                        for a, b in cue.get('overlap_intervals', ()))
                 or any(w['start'] >= w['end'] for w in words)
                 or any(a['end'] > b['start'] for a, b in zip(words, words[1:]))
@@ -205,11 +234,13 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
             a, b = part[0]['start'], part[-1]['end']
             text = text_of(part)
             key = hashlib.sha256(('%0.3f:%0.3f:%s' % (a, b, text)).encode()).hexdigest()[:24]
-            reason = ('prepared_prefix' if prior and prior[0].get('prepared') else
+            reason = ('speaker_change' if handoff else 'prepared_prefix' if prior and prior[0].get('prepared') else
                       'committed_prefix' if prior else 'window_clause')
             row = dict(cue, id=key, words=part, text=text, start=a, end=b, speech_start=a, speech_end=b,
                        cue_seconds=b-a, split_parent=cue['id'], speaker=cue.get('speaker') if prior or window_cut else None,
                        split_reason=reason, f0_median_hz=None)
+            if handoff:
+                row.update(separate_reply=True)
             if reason == 'window_clause' and a >= window[1]:
                 row.pop('boundary_revision', None)
             overlaps = [[max(a, x), min(b, y)] for x, y in cue.get('overlap_intervals', ()) if x < b and a < y]

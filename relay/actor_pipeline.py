@@ -718,8 +718,10 @@ def keeps_the_line(source,english,shorter,language='ru'):
     # entire reply or a name. Check the full English before accepting it.
     clauses=lambda s: len(re.findall(r'[.!?]+\s+(?=[A-Z])',s))
     if clauses(shorter)<clauses(english):return False
-    if language in ('ru','rus') and loses_spoken_meaning(english,shorter):
-        return False
+    if language in ('ru','rus'):
+        from . import dialogue_review
+        if loses_spoken_meaning(english,shorter) or dialogue_review.drops_setup(source,english,shorter):
+            return False
     names=re.findall(r"(?<=[a-z,] )([A-Z][a-z]{2,})\b",english)
     if any(not re.search(r'\b'+name+r'\b',shorter,re.I) for name in names):return False
     return (0<english_word_count(shorter)<english_word_count(english) and not translation_artifact_reason(shorter,source)
@@ -2616,18 +2618,34 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
         if cue.get('language') not in ('ru','rus') or cue.get('unclear'):
             continue
         f=features(i)
+        # A sung line can begin or end a window with no neighbouring
+        # song label. Require independent accompaniment and a long held
+        # note or exceptionally sustained melodic motion in the vocal.
+        duration=cue['end']-cue['start']
+        spoken,sung,music=labels(i)
+        run=f.get('tone_run_s') or 0
+        note=f.get('longest_held_note_s') or 0
+        voiced=f.get('voiced_fraction') or 0
+        if (duration>=1.4 and spoken is not None and sung>=.06 and music>=.10 and run>=.4
+                and ((spoken<=.17 and ((note>=.26 and voiced>=.45) or (run>=.65 and sung>=.08 and voiced>=.30 and note>=.10)))
+                     or (duration>=3 and spoken<=.32 and note>=.5 and voiced>=.70))
+                and backed(i)):
+            keep([i], 'sustained_song')
+            continue
         if ((f.get('tone_run_s') or 0) < .6 or (f.get('tone_share') or 0) < .75
                 or (f.get('longest_held_note_s') or 0) < .25
                 or (f.get('voiced_fraction') or 0) < .60):
             continue
-        spoken,sung,music=labels(i)
         if (spoken is not None and spoken < .25 and sung >= .04 and music >= .10 and backed(i)):
             keep([i], 'isolated_melodic_phrase')
 
     # An isolated singer can be classified as ordinary speech throughout.
     # Require repeated, rhythmically aligned words AND an independent beat
     # in the accompaniment. Grow only through connected, backed vocal cues.
-    from .chorus import scored_repeat
+    from .chorus import scored_repeat, metered_stanzas
+    for verse in metered_stanzas(cues,evidence):
+        if all(eligible(i) and backed(i) for i in verse):
+            keep(verse,'metered_verse')
     repeat = scored_repeat(cues, background, rate, origin)
     if repeat:
         def supported_voice(i):
@@ -3742,9 +3760,14 @@ class ActorPipeline:
                 cuts = (russian_corrections.previous_cuts(folder,protection.scope,revision,render_start)
                         if youtube and caption_rules and protection and
                         any(c['start'] < render_start < c['end'] for c in cues) else ())
+                def compare_turns(a,b,c,d):
+                    def voice(x,y):
+                        return self._embedding(owner,recognition[round((x-origin)*16000):round((y-origin)*16000)])
+                    left,right=voice(a,b),voice(c,d)
+                    if left and right and any(left) and any(right):return cosine(left,right)
                 cues=russian_corrections.split_exchanges(cues,issues,canonical,render_start,
                     window=(origin,render_end,end) if youtube and caption_rules else None,
-                    prepared=cuts,revision=revision)
+                    prepared=cuts,revision=revision,compare=compare_turns)
             if youtube:
                 from .speech_activity import span_activity_intervals
                 def active_onset(a,b):
@@ -5128,13 +5151,20 @@ class ActorPipeline:
         intervals,kept_zones,kept_seconds=_kept.carve(intervals,[span for record in removed for span in _kept.record_spans(record)],
             report.get('raw_turns'),stem=activity,rate=rate,origin=origin,lfe_index=lfe)
         report['kept_speech']={'version':_kept.VERSION,'zones':[list(zone) for zone in kept_zones],'removal_returned_seconds':kept_seconds}
-        if beta_spans and (self._audio_stream or {}).get('kevflix_youtube_id'):
-            onsets=_kept.reply_onsets(beta_spans,[(c,p) for c,_,p,_,_ in pending],
-                [(x['start'],x['end']) for x in carry]+
-                [(x['start'],x['end']) for x in lines if x.get('canonical_id')],origin)
+        if (self._audio_stream or {}).get('kevflix_youtube_id'):
+            placed=[(c,p) for c,_,p,_,_ in pending]
+            committed=list(carry)+[x for x in lines if x.get('canonical_id')]
+            onsets=_kept.reply_onsets(beta_spans or (),placed,[(x['start'],x['end']) for x in committed],origin)
             if onsets:
                 intervals=_kept.subtract(intervals,onsets)
                 report['kept_speech']['reply_onsets']=onsets
+            replies=_kept.uncovered_replies(placed,committed,report.get('raw_turns'),render_start,render_end)
+            # Check the actual sum too: an English tail can outlast its recorded placement.
+            replies=[(a,b) for a,b in replies
+                     if not np.any(generated[max(0,round((a-origin-.01)*rate)):round((b-origin+.01)*rate)])]
+            if replies:
+                intervals=_kept.subtract(intervals,replies)
+                report['kept_speech']['uncovered_replies']=replies
         envelope=replacement_envelope(len(original),rate,origin,merge_intervals(intervals),fade_seconds=.01)
         if carried_take_fix(self.config):
             # F01: a wall this render raised (a cue kept original) never covers a take that is already committed: the take

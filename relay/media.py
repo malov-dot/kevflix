@@ -89,9 +89,11 @@ def extract_audio(config, owner, source, audio_index, start, seconds, dest, rate
         return None
     # A film, 2026-11-25 22:19: one window's decode came out 25.3 s of the 36 s asked (a read hiccup on the film) and
     # the whole dub stopped. A short decode is made once more; a film whose audio really ends early stays short.
+    expected = CHANNEL_LAYOUTS[preserve_layout]
     tolerance = min(.08, seconds / 4) if stream else SHORT_DECODE_TOLERANCE
-    if _decoded_seconds(dest, CHANNEL_LAYOUTS[preserve_layout], rate) < seconds - tolerance:
-        if stream and stream.renewal:
+    if _decoded_seconds(dest, expected, rate) < seconds - tolerance:
+        tail = _silent_youtube_end(stream, start, seconds, dest, expected, rate) if stream else None
+        if stream and stream.renewal and tail is None:
             owner.check()
             try:
                 stream.renewal.refresh(kind, previous)
@@ -99,9 +101,9 @@ def extract_audio(config, owner, source, audio_index, start, seconds, dest, rate
                 # A concurrent refresh or cooldown can still leave a valid URL.
                 owner.check()
         owner.run(command, timeout=max(60, seconds * 4))
-        if stream and _decoded_seconds(dest, CHANNEL_LAYOUTS[preserve_layout], rate) < seconds - tolerance:
-            raise ValueError("Incomplete YouTube audio window. Cannot translate missing dialogue.")
-    expected = CHANNEL_LAYOUTS[preserve_layout]
+        if stream and _decoded_seconds(dest, expected, rate) < seconds - tolerance:
+            if tail is None or tail != _silent_youtube_end(stream, start, seconds, dest, expected, rate):
+                raise ValueError("Incomplete YouTube audio window. Cannot translate missing dialogue.")
     header = wav_format(dest)
     if header is None or header["channels"] != expected:
         raise ValueError(f"Extracted audio does not keep the source's {expected} channels")
@@ -112,6 +114,32 @@ def extract_audio(config, owner, source, audio_index, start, seconds, dest, rate
 
 
 SHORT_DECODE_TOLERANCE = 0.5     # seconds: a decode shorter than asked by more than this is made once more
+
+
+def _silent_youtube_end(stream, start, seconds, path, channels, rate):
+    """Identify a repeatable silent EOF just before the listed video duration.
+
+    A rounded video duration can outlast its audio. Accept only identical PCM
+    decodes at the actual end, after a half second of digital silence. Keep
+    the exact decoded frame count for the final render, without padding.
+    """
+    try:
+        duration = float(stream.metadata['duration'])
+        if not math.isclose(start + seconds, duration, rel_tol=0, abs_tol=1/rate):
+            return None
+        with wave.open(str(path), 'rb') as audio:
+            frames = audio.getnframes()
+            quiet = round(.5 * rate)
+            if (audio.getframerate() != rate or audio.getnchannels() != channels
+                    or audio.getsampwidth() != 2 or frames < quiet
+                    or not 0 < seconds - frames/rate <= min(SHORT_DECODE_TOLERANCE, seconds/4)):
+                return None
+            audio.setpos(frames - quiet)
+            if audio.readframes(quiet) != bytes(quiet * channels * 2):
+                return None
+        return file_hash(path)
+    except (KeyError, TypeError, ValueError, OSError, EOFError, wave.Error):
+        return None
 
 
 def _decoded_seconds(path, channels, rate):

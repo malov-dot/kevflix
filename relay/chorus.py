@@ -79,3 +79,32 @@ def scored_repeat(cues, background, rate, origin):
             if abs(np.angle(phase / phases.mean())) * beat / (2*np.pi) <= min(.3, beat*.2):
                 locked.add(nxt)
         return start, stop, locked, period
+
+
+def metered_stanzas(cues, evidence):
+    """Recover a rhymed verse even if the isolated voice was labeled speech.
+    Require regular entrances, held vocal tones and near-equal syllable counts.
+    The caller independently checks accompaniment for every line.
+    """
+    for i in range(len(cues)-3):
+        rows = cues[i:i+4]
+        if any(c.get('unclear') or c.get('language') not in ('ru','rus')
+               or not 1.1 <= c['end']-c['start'] <= 4.5 for c in rows):
+            continue
+        beats = [b['start']-a['start'] for a,b in zip(rows, rows[1:])]
+        if not 1.4 <= min(beats) or max(beats)-min(beats) > .18:
+            continue
+        if any(not .08 <= b['start']-a['end'] <= 1.2 for a,b in zip(rows,rows[1:])):
+            continue
+        verses = [re.findall('[а-яё]+', c['text'].lower()) for c in rows]
+        if any(len(v)<2 for v in verses):
+            continue
+        syllables = [len(re.findall('[ауоыиэяюёе]', ''.join(v))) for v in verses]
+        if min(syllables)<5 or max(syllables)-min(syllables)>1:
+            continue
+        tails = {v[-1] for v in verses if len(v[-1]) >= 4}
+        if not any(sum(t.endswith(w[-3:]) for t in tails)>=3 for w in tails):
+            continue
+        features = [(evidence.get(c['id']) or {}).get('features') or {} for c in rows]
+        if all((f.get('tone_run_s') or 0)>=.28 and (f.get('tone_share') or 0)>=.35 for f in features):
+            yield range(i,i+4)

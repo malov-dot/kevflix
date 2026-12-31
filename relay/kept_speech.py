@@ -9,8 +9,8 @@ that starts or ends in a hole.
 Rule (owner, 2026-10-20: a word that is left original must not be cut):
 
   * cores   the source speech spans of every take mixed in the window (new, reused and carried). Whatever lies inside a core is
-            replaced by its dub and is removed as before; a second voice inside a core cannot be kept without its language
-            bleeding under the English (not handled here).
+            replaced by its dub and is removed as before. The separate YouTube check below can protect a distinct
+            trailing reply only after all English has finished.
   * words   diarized speech (``raw_turns``) outside every core, grown by CORE_GRACE_* around it so the last syllable of a dubbed line
             is still removed, and at least WORD_MIN_SECONDS long: shorter leftovers beside a core are word tails the recognizer's
             end time missed, not words. Given the separated stem, a leftover counts only where the stem is really speaking
@@ -143,3 +143,62 @@ def reply_onsets(spans, placements, committed, origin):
             continue
         clear.append((start,a))
     return clear
+
+
+def _missing_answer(cue, words):
+    """A short reply to a question, with no spoken answer in English."""
+    import re
+    if cue.get('language') not in ('ru','rus') or len(words)<3:
+        return False
+    answer = (words[-1].get('text') or '').strip().lower().rstrip('!.')
+    question = (words[-2].get('text') or '').rstrip().endswith('?')
+    english = (cue.get('english') or '').strip()
+    return (question and answer in ('да','нет') and (words[-1].get('probability') or 0) >= .8
+            and english.endswith('?') and english.count('?') == 1
+            and not re.search(r"(?i)\b(yes|yeah|yep|no|nope|sure|okay|ok|right|not)\b|n['’]t\b",english))
+
+
+def uncovered_replies(placements, committed, turns, render_start, render_end):
+    """A merged cue can contain another speaker's answer well after the English take.
+
+    A shorter translation alone proves nothing. Require a new raw speaker at a
+    word break, a substantial reply and no competing dub or source claim. Only
+    handle replies wholly inside this window so a carried take cannot cut them.
+    """
+    occupied = [(p['start'], p['end']) for _, p in placements]
+    occupied.extend((c['start'], c['end']) for c in committed)
+    occupied.extend(span for c in committed for span in record_spans(c))
+    turns = [t for t in turns or () if isinstance(t, dict) and t.get('speaker')]
+    replies = []
+    for cue, placed in placements:
+        words = cue.get('words') or []
+        end = cue['end']
+        short = _missing_answer(cue, words)
+        if (len(words) < (3 if short else 4) or end - placed['end'] < (.4 if short else 1.)
+                or end + .25 > render_end
+                or cue.get('authorized_audio_spans') or cue.get('singing') or cue.get('nonverbal')
+                or cue.get('overlapped') or cue.get('unclear')):
+            continue
+        # Require timed, ordered words, not a guess at where to divide the text.
+        if (any(w.get('start') is None or w.get('end') is None or not w['start'] < w['end'] for w in words)
+                or any(left['start'] > right['start'] for left,right in zip(words,words[1:]))):
+            continue
+        for i in ([len(words)-1] if short else range(2, len(words)-1)):
+            before, onset = words[i-1]['end'], words[i]['start']
+            if (onset - before < .08 or before < placed['end'] + .08 or before < render_start
+                    or words[-1]['end'] - onset < (.22 if short else .6) or words[-1]['end'] > end + .01):
+                continue
+            prior = {t['speaker'] for t in turns if t['start'] <= before-.3 and t['end'] >= before-.12}
+            if len(prior) != 1 or not any(
+                    t['speaker'] not in prior and before-.08 <= t['start'] <= onset+.08
+                    and t['end'] >= onset+.12 and t['end']-t['start'] >= WORD_MIN_SECONDS
+                    for t in turns):
+                continue
+            a, b = max(before, onset-KEEP_PAD_SECONDS), end+.25
+            if any(s < b+.04 and e > a-.04 for s,e in occupied):
+                continue
+            if any(other is not cue and other['start'] < b and other['end'] > a for other,_ in placements):
+                continue
+            replies.append((a,b))
+            break
+    return replies

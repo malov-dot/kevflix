@@ -262,10 +262,14 @@ def rules_first(text):
     background, rest = text.split('\n\n[Source Text]\n', 1)
     source, tasks = rest.rsplit('\n\n[Translation Tasks]\n', 1)
     tasks = [line.split('. ', 1)[1] for line in tasks.split('\n')]
-    length = tasks[2:-1]
-    always = '\n'.join('%d. %s' % (i, task) for i, task in enumerate(tasks[:2] + tasks[-1:], 1))
+    # A single row can have direction, question and length instructions.
+    # Preserve them all, keeping only the actual budget after the source.
+    length = ''
+    if tasks[-2].startswith(('Use at least ', 'Use between ', 'It has to be said quickly:')):
+        length = '\n\n[Length]\n' + tasks.pop(-2)
+    always = '\n'.join('%d. %s' % (i, task) for i, task in enumerate(tasks, 1))
     return '[Translation Tasks]\n%s\n\n%s\n\n[Source Text]\n%s%s' % (
-        always, background, source, '\n\n[Length]\n' + length[0] if length else '')
+        always, background, source, length)
 
 
 def message(text, language, words=None, fuller=None, topic='', before='', after=''):
@@ -294,6 +298,8 @@ def message(text, language, words=None, fuller=None, topic='', before='', after=
         if not any(p in text.rstrip('?!') for p in '.?!'):
             tasks[1] = tasks[1].replace('sentence and reply', 'sentence')
         tasks.append('Translate each question as an English question ending in a question mark. Never answer it. Preserve who asks whom.')
+        if len(text.split()) >= 10 and re.search(r'[,;:.!—]\s', text):
+            tasks.append('Translate the opening statement as well as the question. Keep its actions, counts and negation.')
     if words and fuller:
         tasks.append('Use between %d and %d words.' % (min(words, fuller), max(words, fuller)))
     elif words:

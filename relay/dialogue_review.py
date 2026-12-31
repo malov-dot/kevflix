@@ -8,6 +8,74 @@ from .nonverbal import translation_artifact_reason
 MAX_RECHECKS = 3
 
 
+def _setup(source):
+    """A substantial statement followed by one question in the same cue."""
+    if not source.endswith('?') or source.count('?') != 1 or len(source.split()) < 10:
+        return
+    for boundary in re.finditer(r'[,;:.!—]\s+', source):
+        head, tail = source[:boundary.start()].strip(), source[boundary.end():]
+        if len(head.split()) >= 6 and len(tail.split()) >= 3:
+            return head, tail
+
+
+_ORDINALS = dict(zip('first second third fourth fifth sixth seventh eighth ninth tenth'.split(),
+                     'one two three four five six seven eight nine ten'.split()))
+
+
+def _counts(text):
+    # "the fourth time" and "four times" should agree.
+    text = re.sub(r'\b(\d+)(?:st|nd|rd|th)\b', r'\1', text.lower())
+    return re.sub(r'\b[a-z]+\b', lambda m: _ORDINALS.get(m[0], m[0]), text)
+
+
+def _participants(tail, english=None):
+    speakers = {'мы': r'we|us', 'я': 'i|me', 'ты': 'you', 'вы': 'you',
+                'он': 'he|him', 'она': 'she|her', 'они': 'they|them'}
+    return {word for word in re.findall('[а-яё]+', tail.lower()) if word in speakers
+            and (english is None or re.search(r'\b(?:' + speakers[word] + r')\b', english, re.I))}
+
+
+def drops_setup(source, english, shorter):
+    """Prevent a timing rewrite from undoing a restored question setup."""
+    parts = _setup(source)
+    if not parts:
+        return False
+    from .verified_speech import critical_readback_changes
+    _, tail = parts
+    return (len(shorter.split()) * 5 <= len(english.split()) * 3
+            or bool(_participants(tail, english) - _participants(tail, shorter))
+            or 'number_changed' in critical_readback_changes(_counts(english), _counts(shorter)))
+
+
+def _restored(source, original, candidate, witness):
+    """Require independent evidence of missing content, beyond a longer answer."""
+    if isinstance(witness, MovieContentFallback) or not witness[1] or witness[1] == 'already-English':
+        return False
+    head, tail = _setup(source)
+    prefix = witness[0].strip()
+    if (not prefix or '?' in prefix or translation_artifact_reason(prefix, head)
+            or russian.problem(head, prefix) or russian.says_more(head, prefix)
+            or not candidate.endswith('?') or candidate.count('?') != 1
+            or len(candidate.split()) < max(len(original.split()) + 3, len(source.split()) * .7)
+            or len(candidate.split()) > len(source.split()) * 1.6):
+        return False
+    from .verified_speech import critical_readback_changes
+    if critical_readback_changes(_counts(prefix), _counts(candidate)):
+        return False
+    if re.search(r'\bне\b', head, re.I) and not re.search(r"\b(?:not|never|cannot)\b|n['’]t\b", prefix, re.I):
+        return False
+    # The final question must still refer to its explicit subject.
+    if _participants(tail) - _participants(tail, candidate):
+        return False
+    def content(text):
+        words = set(re.findall(r'\b[a-z]{4,}\b', _counts(text))) - {
+            'this', 'that', 'these', 'those', 'they', 'then', 'when', 'what', 'where',
+            'with', 'have', 'been', 'from', 'will', 'would', 'could', 'just', 'your', 'cannot'}
+        return {re.sub(r'(?<=[a-z]{4})(?:ing|ed|s)$', '', word) for word in words}
+    missing = content(prefix) - content(original)
+    return len(missing & content(candidate)) >= max(2, len(missing) * .6)
+
+
 def _numeric_repair(source, english):
     """A single explicit identifier or calendar year, never a unit conversion, list or range."""
     if len(re.findall(r'\d+', source)) != 1 or len(re.findall(r'\d+', english)) != 1:
@@ -65,10 +133,10 @@ def review(sources, translated_rows, translate):
     """Compare contextual translations with a single batch of distinct, isolated requests.
 
     The caller has already checked playable lead. A second answer only counts
-    when it exactly confirms a specific correction, never just a paraphrase.
+    when it confirms a specific correction or independently corroborates a lost clause.
     Keep deltas in the audit and leave the spoken row schema unchanged.
     """
-    requests, checks, adjacent = {}, [], {}
+    requests, checks, adjacent, omissions = {}, [], {}, {}
     for i, row in enumerate(translated_rows):
         source = sources.get(row['id'])
         if source and source.get('language') in ('ru', 'rus'):
@@ -79,7 +147,13 @@ def review(sources, translated_rows, translate):
     for i, (text, english) in adjacent.items():
         row = translated_rows[i]
         request = russian.request(sources[row['id']])
-        if request['text'] in plain or not re.search('[а-яё]', text, re.I):
+        if not re.search('[а-яё]', text, re.I):
+            continue
+        if len(english.split()) * 5 <= len(text.split()) * 3 and english.endswith('?'):
+            parts = _setup(text)
+            if parts and parts[0] not in plain:
+                omissions.setdefault(text, (request, parts[0], []))[2].append(row)
+        if request['text'] in plain:
             continue
         evidence = (_numeric_repair(text, english) or _polarity_repair(text, english)
                     or _echo_repair(request, english, [('before', adjacent.get(i-1), 0),
@@ -91,6 +165,14 @@ def review(sources, translated_rows, translate):
             continue
         requests[key] = russian.alone(request)
         checks.append((row, key, evidence))
+    # Exact repairs have first claim on the existing batch limit. A distinct
+    # minimum length keeps this request useful even for an isolated first pass.
+    for text, (request, head, rows) in omissions.items():
+        if len(requests) + 2 > MAX_RECHECKS or text in requests or head in requests:
+            continue
+        requests[text] = dict(russian.alone(request), min_words=min(60, round(.8 * len(text.split()))))
+        requests[head] = dict(text=head, language=request['language'])
+        checks.extend((row, text, ('missing_setup', head)) for row in rows)
     if not requests:
         return []
     answers = list(translate(list(requests.values())))
@@ -110,10 +192,13 @@ def review(sources, translated_rows, translate):
     for row, key, (reason, expected) in checks:
         answer = results[key]
         candidate = None if isinstance(answer, MovieContentFallback) else answer[0].strip()
-        accepted = bool(candidate and candidate.replace('’', "'") in [s.replace('’', "'") for s in expected]
+        accepted = bool(candidate
                         and answer[1] and answer[1] != 'already-English'
                         and not translation_artifact_reason(candidate, key) and not russian.problem(key, candidate)
-                        and not russian.says_more(key, candidate) and ('?' not in key or '?' in candidate))
+                        and not russian.says_more(key, candidate) and ('?' not in key or '?' in candidate)
+                        and (_restored(key, row['english'], candidate, results[expected])
+                             if reason == 'missing_setup' else
+                             candidate.replace('’', "'") in [s.replace('’', "'") for s in expected]))
         outcome = answer.fault_code if isinstance(answer, MovieContentFallback) else (
             'confirmed' if accepted else 'unconfirmed')
         audit.append(dict(id=row['id'], reason=reason, original=row['english'], candidate=candidate,
