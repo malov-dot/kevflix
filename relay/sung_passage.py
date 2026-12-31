@@ -232,3 +232,57 @@ def bridged_in_mix(cues, evidence, doubtful, heard):
         if music >= .4 and speech < .3 and music >= 1.6*speech and singer >= .03:
             found.append(i)
     return found
+
+
+def context_spans(cues, evidence, doubtful, origin, length):
+    """Slices for a second hearing of doubtful lines the mix left open, as {cue index: [start, end]} from the window start.
+
+    A short line can score between singing and speech when heard alone. Neighbours
+    could drown out a remark, so its own mix must already have some singer and
+    less speech than music, and singing must be confirmed directly on both sides.
+    The passage around it needs four such lines, two of them recognized.
+    """
+    def open_line(i):
+        music, speech, singer = evidence[cues[i]['id']].get('song_bridge_scores') or (0., 1., 0.)
+        return music > speech and speech <= .35 and singer >= .005
+
+    def sung(i):
+        return cues[i].get('unclear') and cues[i].get('nonverbal') in (*RECOGNIZED, 'singing_continuation')
+
+    def joined(i):
+        return 0 <= cues[i+1]['start']-cues[i]['end'] <= 2.5
+
+    undecided = {i for i in doubtful if not cues[i].get('unclear') and open_line(i)}
+    spans = {}
+    for i in sorted(undecided):
+        cue = cues[i]
+        # A shorter line would be judged by its neighbours, a longer one by the same audio again.
+        if not SLICE/3 <= cue['end']-cue['start'] <= 2*SLICE/3:
+            continue
+        first = last = i
+        while first > 0 and joined(first-1) and (sung(first-1) or first-1 in undecided):
+            first -= 1
+        while last+1 < len(cues) and joined(last) and (sung(last+1) or last+1 in undecided):
+            last += 1
+        if not (first < i < last and sung(i-1) and sung(i+1)):
+            continue
+        singing = [cues[n]['nonverbal'] for n in range(first, last+1) if sung(n)]
+        if len(singing) < 4 or sum(kind in RECOGNIZED for kind in singing) < 2:
+            continue
+        # Centred on the line, but never beyond the passage: talk around it is not part of the song.
+        low, high = max(cues[first]['start'], origin), min(cues[last]['end'], origin+length)
+        start = min(max((cue['start']+cue['end']-SLICE)/2, low), high-SLICE)
+        if low <= start <= cue['start'] and cue['end'] <= start+SLICE:
+            spans[i] = [start-origin, start-origin+SLICE]
+    return spans
+
+
+def sung_in_context(cues, evidence, spans, heard):
+    """The lines of `context_spans` whose slice is sung, by the limits of a confirmed slice in `sung_lines`."""
+    found = []
+    for i, events in zip(spans, heard):
+        music, speech, singer = _scores(events)
+        evidence[cues[i]['id']]['song_context_scores'] = [music, speech, singer]
+        if music >= .5 and speech <= .35 and music >= speech + .2 and singer >= .015:
+            found.append(i)
+    return found

@@ -764,6 +764,63 @@ def _need_restored(source, original, candidate):
             and len(_content(rest) & _content(kept)) >= len(_content(rest)) * .6)
 
 
+# Only a bare "if you need us". "If you need us to help" says more than the pronouns.
+_IF_NEED = re.compile(r'\b[Ii]f (I|we|you)((?: (?:ever|still|really))? need(?:ed)? )(me|us|you)'
+                      r'(?: (?:again|here|now|today|tonight|tomorrow))?\s*(?:[,.!?…—–]|$)')
+
+
+def _same_conclusion(words, english):
+    """The main clause has the same pronoun as its subject, and still names everyone the Russian one does."""
+    words = words[1:] if words[0] == 'то' else words
+    said = re.match(r'\W*(?:then )?(I|we|you)\b(?! (?:and|or)\b)', english, re.I)
+    if not words or not said or _NOMINATIVE.get(words[0]) != said[1].lower():
+        return False
+    return all(re.search(r'\b(?:' + forms + '|' + oblique + r')\b', english, re.I)
+               for forms, oblique, russian_forms in map(_SUBJECTS.get, ('я', 'мы', 'ты', 'вы'))
+               if re.search(r'\b(?:' + russian_forms + r')\b', ' '.join(words)))
+
+
+def repair_need(source, english):
+    """Swap the pronouns of a reversed "if you need us" ("если вы нам понадобитесь"). Anything in doubt stays."""
+    need = _need(source)
+    if not need or need[2] or _need_status(need, english) != 'wrong':
+        return english
+    text = source.lower().replace('ё', 'е')
+    pieces = [words for piece in re.split(r'[,;:.!?…—–()]+|\s-\s', text)
+              for words in [re.findall('[а-я]+(?:-[а-я]+)*', piece)] if words]
+    conditions = [words for words in pieces if words[0] == 'если']
+    conclusions = [words for words in pieces if words[0] != 'если']
+    found, roles = list(_IF_NEED.finditer(english)), _need_roles(english)
+    # An exact reversal only: "I" for "we" could also be wrong in the rest of the line.
+    if (len(conditions) != 1 or len(conclusions) > 1 or len(found) != 1 or len(roles) != 1
+            or roles[0][:3] != (need[1], need[0], False) or _SPEECH.search(text) or re.search('["“”]', english)):
+        return english
+    others = [word for word in conditions[0][1:]
+              if word not in _NOMINATIVE and word not in _DATIVE and word not in _NEED_FILL]
+    if len(others) != 1 or not _NEED_WORD.fullmatch(others[0]):
+        return english
+    match = found[0]
+    rest = [part for part in (english[:match.start()], english[match.end():]) if re.search(r'\w', part)]
+    if len(rest) != len(conclusions) or not all(map(_same_conclusion, conclusions, rest)):
+        return english
+    who, whom = need[0].replace('i', 'I'), dict(i='me', we='us', you='you')[need[1]]
+    repaired = english[:match.start(1)] + who + match[2] + whom + english[match.end(3):]
+    return repaired if _need_restored(source, english, repaired) else english
+
+
+def repair_needs(sources, rows):
+    """repair_need for the Russian rows, in place. Returns {id: wording before the repair}."""
+    changed = {}
+    for row in rows:
+        source = sources.get(row['id'])
+        if source and source.get('language') in ('ru', 'rus'):
+            english = repair_need(source['text'], row['english'])
+            if english != row['english']:
+                changed[row['id']] = row['english']
+                row['english'] = english
+    return changed
+
+
 def _need_spliced(source, original, clause, witness):
     """The line with its reversed clause replaced by a separate translation of that clause, or None."""
     if (witness is None or isinstance(witness, MovieContentFallback) or not witness[1]

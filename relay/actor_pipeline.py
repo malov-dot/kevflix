@@ -3169,7 +3169,8 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
     def check_sung_passage():
         if mix_events is None or background is None or not rate:
             return
-        from .sung_passage import bridge_lines, bridged_in_mix, passage_slices, sung_lines
+        from .sung_passage import (bridge_lines, bridged_in_mix, context_spans, passage_slices, sung_in_context,
+                                   sung_lines)
         # Chosen before the passage protects any line, so its verdicts never enclose another one.
         held, doubtful = bridge_lines(cues, evidence)
         slices = passage_slices(cues, evidence, lambda a, b: _song_bed_levels(background, rate, origin, a, b),
@@ -3182,6 +3183,10 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
         if doubtful:
             heard = mix_labels([[cues[i]['start']-origin, cues[i]['end']-origin] for i in doubtful])
             keep(bridged_in_mix(cues, evidence, doubtful, heard), 'line_between_singing_in_mix')
+            # Lines left open there are heard once more, together with the singing around them.
+            spans = context_spans(cues, evidence, doubtful, origin, len(background)/rate)
+            if spans:
+                keep(sung_in_context(cues, evidence, spans, mix_labels(list(spans.values()))), 'line_within_song_in_mix')
 
     if not anchors:
         check_lyrics_in_mix()
@@ -4894,6 +4899,7 @@ class ActorPipeline:
                         report['translation_review']={'checked':len(translated_rows),'retries':review}
             # Correct the full wording first: every shorter one is compared with it.
             date_repairs=dialogue_review.repair_dates(sources,translated_rows)
+            need_repairs=dialogue_review.repair_needs(sources,translated_rows)
             overlong=[(row,words) for row in translated_rows if sources[row['id']].get('language') in ('ru','rus')
                       for words in [overlong_translation(row['english'],line_seconds[row['id']])] if words]
             if overlong:
@@ -4917,6 +4923,8 @@ class ActorPipeline:
                 if timed:report['timed_translation']=timed
             date_repairs.update(dialogue_review.repair_dates(sources,translated_rows))
             if date_repairs:report['date_repairs']=date_repairs
+            need_repairs.update(dialogue_review.repair_needs(sources,translated_rows))
+            if need_repairs:report['need_repairs']=need_repairs
             if youtube:
                 # Last, on wording that passed every check above: those compare the digits of the source.
                 clocks=_clock.speak(sources,translated_rows)
