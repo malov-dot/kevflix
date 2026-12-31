@@ -294,3 +294,115 @@ def local_continuity(cues, all_cues, turns, voices, picks, evidence, pitch, simi
             audit[c['id']]=dict(donor=donor['id'],source_hz=hz[j],reference_hz=hz[i],
                 minimum_cosine=round(min(scores.values()),3),lines=len(items))
     return audit
+
+
+RUN_MATCH_LIMIT = 6                # lines per window compared with an agreed scene voice (one new embedding each)
+
+
+def extend_scene_voice(cues, all_cues, turns, voices, picks, decisions, evidence, pitch, similarity, spare):
+    """Carry an agreed scene voice to the other lines of one uninterrupted speaker.
+
+    stabilize_scene only lends to short lines, so longer lines of the same
+    monologue still choose a reference each. Require the donor and at least
+    two of its existing scene loans to match the line. A line added here never
+    counts as evidence, and existing loans are never changed.
+
+    Every line of the run needs the donor's own window label, bound to the
+    same actor. A line matched to the actor's saved sample (known_ok) ends the
+    run: it can still open with another speaker's brief answer.
+    """
+    from .borrowed_reference import contaminated_reference, DONOR_ADJACENT_SECONDS, DONOR_PITCH_SEMITONES
+    loans={}
+    for cid,pick in picks.items():
+        if pick['label_relation']=='scene':
+            loans.setdefault(pick['donor']['id'],(pick['donor'],set()))[1].add(cid)
+    occupied=set(picks) | {p['donor']['id'] for p in picks.values()}
+    order=sorted(all_cues,key=lambda c:c['start'])
+
+    def actor(c):
+        """(window label, actor) of a clean line whose label is firmly bound to a known actor, else None."""
+        src=c.get('voice_source') or {}
+        local,ident=c.get('local_speaker'),src.get('bank_ident')
+        row=decisions.get(local) or {}
+        if (not local or not ident or src.get('local_speaker')!=local or row.get('decision')!=ident
+                or row.get('reason')!='bound_existing' or src.get('bind_reason')!='bound_existing'
+                or not (row.get('best') or 0)>=.75 or not (row.get('margin') or 0)>=.15
+                or c.get('language') not in ('ru','rus')
+                or any(c.get(k) for k in ('unclear','turn_overlap','overlapped','overlap_intervals','overlap_relaxed',
+                        'singing','nonverbal','split_parent','isolated_reply','separate_reply','caption_fallback'))):
+            return None
+        return local,ident
+
+    def level(c):
+        """Active level of a normally spoken line with its own clean, admitted voice, else None."""
+        ids=c.get('source_cue_ids') or [c['id']]
+        row=evidence.get(ids[0]) or {}
+        ev=row.get('events') or {}
+        db=(row.get('features') or {}).get('rms_active_db')
+        if (len(ids)!=1 or c.get('speaker')!='line-'+c['id'] or c['speaker'] not in voices
+                or c['end']-c['start']<1 or row.get('reason') or db is None or not -40<=db<=-11
+                or not ev.get('Speech',0)>=.4
+                or any(not ev.get(k,0)<.035 for k in ('Whispering','Shout','Yell','Bellow','Screaming','Singing'))
+                or not (c.get('line_reference') or {}).get('source_interval')
+                or contaminated_reference(c,all_cues,turns)):
+            return None
+        return db
+
+    def labels(a,b):
+        return {t['speaker'] for t in turns if t['start']<b and t['end']>a}
+
+    def speaker_run(donor,who,raw):
+        at=next(i for i,c in enumerate(order) if c['id']==donor['id'])
+        ids={donor['id']}
+        for side in (order[at+1:],order[:at][::-1]):
+            last=donor
+            for c in side:
+                a,b=sorted((last,c),key=lambda x:x['start'])
+                if (actor(c)!=who or not -.04<=b['start']-a['end']<=DONOR_ADJACENT_SECONDS
+                        or labels(a['start'],b['end'])!=raw):
+                    break
+                ids.add(c['id'])
+                last=c
+        return ids
+
+    audit={}
+    probes=0
+    for donor,borrowers in sorted(loans.values(),key=lambda row:-len(row[1])):
+        # level() also refuses a contaminated donor, before anything is compared with it.
+        who,raw,base=actor(donor),labels(donor['start'],donor['end']),level(donor)
+        if len(borrowers)<2 or not who or len(raw)!=1 or base is None:
+            continue
+        run=speaker_run(donor,who,raw)
+        peers=[c for c in cues if c['id'] in borrowers and c['id'] in run and level(c) is not None]
+        if len(peers)<2:
+            continue
+        tones=[pitch(c) for c in (donor,*peers)]
+        if not all(tones):
+            continue
+        for c in cues:
+            if c['id'] in occupied or c['id'] not in run:
+                continue
+            db=level(c)
+            gap=max(0.,c['start']-donor['end'],donor['start']-c['end'])
+            if (db is None or abs(db-base)>6 or gap>20
+                    or (c.get('film_speaker') and donor.get('film_speaker') and c['film_speaker']!=donor['film_speaker'])):
+                continue
+            if probes>=RUN_MATCH_LIMIT or not spare():
+                return audit
+            probes+=1
+            hz=pitch(c)
+            if not hz:
+                continue
+            delta,*others=[abs(12*math.log2(hz/tone)) for tone in tones]
+            if delta>3 or max(others)>DONOR_PITCH_SEMITONES:
+                continue
+            scores=[similarity(c,other) for other in (donor,*peers)]
+            if (any(s is None or not .52<=s<=1.00001 for s in scores) or scores[0]<.60
+                    or sum(scores)/len(scores)<.57):
+                continue
+            picks[c['id']]=dict(donor=donor,same_raw_label=True,gap_seconds=round(gap,3),pitch_mismatch=False,
+                label_relation='scene',adjacent=gap<=2,borrower_local_speaker=who[0],donor_local_speaker=who[0])
+            occupied.add(c['id'])
+            audit[c['id']]=dict(donor=donor['id'],source_hz=hz,donor_hz=tones[0],cosine=round(scores[0],4),
+                peer_cosines={p['id']:round(s,4) for p,s in zip(peers,scores[1:])})
+    return audit

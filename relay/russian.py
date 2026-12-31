@@ -885,10 +885,57 @@ def answered_question(source, english):
             and not re.match(r"^(?:no (?:one|more|other)|i wonder\b)",english,re.I))
 
 
+# A translator can write a mark and then its name ("..., comma."). "Period",
+# "full stop", "dash" and "colon" are ordinary words too, so they stay.
+_MARKS = r'(?:comma|semicolon|question mark|exclamation (?:mark|point)|ellipsis)'
+_POINTS = r'[,;:.!?…—–]'
+# How a Russian speaker names a mark. A line that does so keeps its wording.
+_NAMED_MARK = re.compile(
+    r'запят|многоточ|троеточ|три точки|вопросительн|восклицательн|препинан|пунктуац|'
+    r'\bзнак\w* (?:вопрос|восклиц)|\bкомм[аеуы]\b|'
+    r'\bcomma|semicolon|question mark|exclamation|ellipsis', re.I)
+
+
+def _marks_unsaid(source, language):
+    """A Russian line that names no punctuation mark. Other languages are never checked."""
+    return language in ('ru', 'rus') and not _NAMED_MARK.search(source)
+
+
+def spoken_marks(source, english, language='ru'):
+    """Drop the name of a punctuation mark that stands alone between marks. Any other wording stays untouched."""
+    if not _marks_unsaid(source, language):
+        return english
+    def closing(match):
+        lead, before, said, after = match.groups()
+        if re.search(r'[.!?…]', before) or (after and not re.search(r'[.!?…]', after)):
+            return lead + before
+        if '?' in after:
+            return after
+        if said.lower().endswith('question mark'):
+            return '?'
+        if re.search(r'exclamation \w+$', said, re.I):
+            return '!'
+        return after or lead + before
+    repaired = re.sub(r'(\s*)(%s+)((?:\s*\b%s\b\s*%s+)*\s*\b%s\b)\s*(%s+|(?=["”’)]|$))' %
+                      (_POINTS, _MARKS, _POINTS, _MARKS, _POINTS), closing, english, flags=re.I)
+    return repaired if re.search(r'\w', repaired) else english
+
+
+def stray_mark(source, english, language='ru'):
+    """A mark's name that spoken_marks cannot safely remove: nothing else is left, or it is run into the line."""
+    if _marks_unsaid(source, language) and re.search(
+            r'^\W*%s\W*$|^\W*comma\s*%s|\bcomma\W*$' % (_MARKS, _POINTS), spoken_marks(source, english, language), re.I):
+        return 'spoken_punctuation'
+    return None
+
+
 def problem(source, english):
     """Reject definite errors before budgeting a second take or speaking it."""
     if answered_question(source, english):
         return 'answered_question'
+    issue = stray_mark(source, english)
+    if issue:
+        return issue
     if _LOVE_INTENSIFIER.search(source) and re.search(r'\bloves?\s+death\b', english, re.I):
         return 'literal_intensifier'
     issue = spoken_problem(source, english)
@@ -957,11 +1004,23 @@ def names(text):
 
 INSTRUCTION = ('Dub this Russian speech into English: say it the way a native speaker really would, natural and idiomatic, with '
                'contractions where appropriate. Match the speaker’s level of formality. Avoid adding slang or enthusiasm. '
+               'Use plain standard English, never an invented dialect or nonstandard grammar. '
                'Translate only the current line. A reply may be spoken by a different person. Keep short replies brief. '
-               'The text comes from a speech recognizer, so punctuation may be missing and a word '
-               'may be misheard. Drop stutters, repeated words and empty fillers, but keep the whole meaning, the tone, who did what, '
+               'The text comes from a speech recognizer, so punctuation may be missing or mark only a pause, and a word '
+               'may be misheard. Never write out the name of a punctuation mark unless the speaker says it. '
+               'Someone being spoken to stays spoken to: keep names used as address, and keep who is I, you, he, she or they. '
+               'Drop stutters, repeated words and empty fillers, but keep the whole meaning, the tone, who did what, '
                'names, brands, questions, negatives and numbers. Never turn praise into criticism or the reverse. '
                'Keep digits as digits. Do not invent missing words. Output only the translation.')
+
+# Why the translation retry is asked, by the code of nonverbal.translation_artifact_reason. Only the code crosses the RPC.
+# One line each, and no longer than the word budget it can replace in an over-long prompt (language.translate_batch).
+RETRY_NOTES = {
+    'cyrillic_in_english': 'The last translation contained Cyrillic. Romanize names only. '
+                           'Translate all the rest, using only English letters.',
+    'transliteration_not_translation': 'The last answer only spelled the words in Latin letters. Romanize names only. '
+                                       'Give the meaning of the rest in English.',
+}
 
 # Calling someone by the short spoken form of a name: "Жень!" is Zhenya, not a word to translate ("Jeez!" on 2026-12-18).
 _CALLED = dict(pair.split(':') for pair in (
@@ -1006,15 +1065,21 @@ def normalize(text):
         return 'около %d тысяч' % (100*_HUNDREDS.index(match[1].lower()))
     text = re.sub(r'\bтысяч ('+'|'.join(_HUNDREDS[1:])+r')(?=[,.!?…]|$|\s+(?:рублей|долларов|евро)\b)',
                   quantity,text,flags=re.I)
-    return re.sub(r'(?<=[а-яё])\s+-\s*(?=[а-яё])','-',text,flags=re.I)
+    # Rejoin a split compound. No compound continues with "это": that hyphen is a dash or a pause.
+    return re.sub(r'(?<=[а-яё])\s+-\s*(?!эт(?:о|а|и|от)\b)(?=[а-яё])','-',text,flags=re.I)
 
-def prompt(text, context='', maximum=None, minimum=None, before='', after=''):
+def prompt(text, context='', maximum=None, minimum=None, before='', after='', note=''):
     parts = [INSTRUCTION]
     if '?' in text:
         after = ''
         parts.append("Translate each question as a question ending in a question mark. Never answer it.")
     if before or after:
         parts.append('The line may start or end in the middle of a sentence; then the English does too, and the lines join up.')
+    # The recognizer writes the same dash for a definition and for a breath after a name.
+    if re.search(r'[а-яё]\s*[-–—]\s*это\b',text,re.I):
+        parts.append('The dash before "это" may be a real dash or only a pause. Judge by the sense and the nearby lines: if the '
+                     'words before it address someone, keep them as address; if they are what is being described, keep them '
+                     'as the subject.')
     if re.search(r'\b(?:по)?куражиться\b',text,re.I):
         parts.append("Use the sense of having fun or showing off, depending on the tone.")
     if re.fullmatch(r"\s*(?:ну[, ]+)?(?:пошли|поехали)(?:[, ]+(?:тебе )?говорю)?[.!… ]*",text,re.I):
@@ -1067,6 +1132,7 @@ def prompt(text, context='', maximum=None, minimum=None, before='', after=''):
             parts.append('On the phone спрашивали means asked to speak to someone.')
     if re.search(r'\bсырник[аио]\w*',text,re.I):
         parts.append('Сырники are cottage cheese pancakes.')
+    if note: parts.append(note)
     if before: parts.append('\nJust before (already dubbed, only to understand): '+before[-BEFORE_CHARS:])
     if after: parts.append('Just after (comes next, only to understand): '+after[:AFTER_CHARS])
     parts.append(('\nDub only this line:\n' if before or after else '\n')+normalize(text))

@@ -275,11 +275,11 @@ def row_max_words(value):
     return value
 
 
-def qwen3_prompt(text, language, max_words=None, min_words=None, context='', before='', after=''):
+def qwen3_prompt(text, language, max_words=None, min_words=None, context='', before='', after='', note=''):
     """The exact user message of the approved demo prompt (max_words: the concise variant for one over-long line; min_words, when
-    there is no max_words: the fuller variant for one far-too-short line)."""
+    there is no max_words: the fuller variant for one far-too-short line). note: Russian only, like context."""
     if iso(language) == 'ru':
-        return russian.prompt(text, context, row_max_words(max_words), row_max_words(min_words), before, after)
+        return russian.prompt(text, context, row_max_words(max_words), row_max_words(min_words), before, after, note)
     if row_max_words(max_words) is not None and row_max_words(min_words) is not None and min_words <= max_words:
         return QWEN3_TIMED_TEMPLATE.format(language=qwen3_language_name(language), text=text,
                                            range=('about %d' % max_words) if min_words == max_words
@@ -902,20 +902,23 @@ class Qwen3Translator:
                 context = row[4][:140] if code == 'ru' and len(row) > 4 and isinstance(row[4],str) else ''
                 before, after = (tuple(x if isinstance(x, str) else '' for x in (tuple(row[5:7]) + ('', ''))[:2])
                                  if code == 'ru' or self.hymt else ('', ''))
-                work.setdefault((text, code, words, fuller, context, before, after), []).append(index)
+                # An eighth item only for a retry that says what was wrong with the last answer (russian.RETRY_NOTES).
+                reason = tuple(x for x in row[7:8] if x in russian.RETRY_NOTES and (code == 'ru' or self.hymt))
+                work.setdefault((text, code, words, fuller, context, before, after) + reason, []).append(index)
         if not work:
             return results
         with self._lock:
             self.load()
             sized = []
-            for (text, code, words, fuller, context, before, after), indices in work.items():
+            for (text, code, words, fuller, context, before, after, *reason), indices in work.items():
                 try:
                     tokens = len(self.tokenizer(text, add_special_tokens=False)['input_ids'])
                     if code == 'ru' or before or after:
-                        for near in ((before, after), ('', '')):       # an over-long prompt loses its neighbours, never the line
-                            message = self._message(text, code, words, fuller, context, *near)
+                        # An over-long prompt loses its neighbours, never the line. A retry then gives up its word budget
+                        # before the reason it is asked for.
+                        for words, before, after in ((words, before, after), (words, '', '')) + (((None, '', ''),) if reason else ()):
+                            message = self._message(text, code, words, fuller, context, before, after, *reason)
                             size = len(self.tokenizer(message, add_special_tokens=False)['input_ids']) - QWEN3_PROMPT_OVERHEAD_TOKENS + 24
-                            before, after = near
                             if max(tokens, size) <= self.max_input:
                                 break
                         tokens = max(tokens, size)
@@ -926,7 +929,7 @@ class Qwen3Translator:
                     self._settle(results, indices, MovieContentFallback('translation_input_too_long',
                                                                         'Dialogue is too long for one translation'))
                 else:
-                    sized.append((tokens, (text, code, words, fuller, context, before, after), indices))
+                    sized.append((tokens, (text, code, words, fuller, context, before, after, *reason), indices))
             sized.sort(key=lambda item: item[0])         # similar lengths share a batch: less padding
             start = 0
             while start < len(sized):
@@ -963,10 +966,11 @@ class Qwen3Translator:
             outcomes.extend(self._run([item]))
         return outcomes
 
-    def _message(self, text, code, words, fuller=None, topic='', before='', after=''):
+    def _message(self, text, code, words, fuller=None, topic='', before='', after='', reason=''):
+        note = russian.RETRY_NOTES.get(reason, '')
         if not self.hymt:
-            return qwen3_prompt(text, code, words, fuller, topic, before, after)
-        return hymt.message(russian.normalize(text) if code == 'ru' else text, code, words, fuller, topic, before, after)
+            return qwen3_prompt(text, code, words, fuller, topic, before, after, note)
+        return hymt.message(russian.normalize(text) if code == 'ru' else text, code, words, fuller, topic, before, after, note)
 
     def _chat_prompt(self, item):
         return self.tokenizer.apply_chat_template([{'role': 'user', 'content': self._message(*item)}],
@@ -1332,7 +1336,10 @@ class LanguageTools:
         except Exception as error:
             raise backend_fault('asr', error, self.device_name) from error
 
-    def speech(self, wav, language=None, *, vad=True, beam_size=5, task='transcribe', spoken_numbers=False, finished_line=False):
+    def speech(self, wav, language=None, *, vad=True, beam_size=5, task='transcribe', spoken_numbers=False, finished_line=False,
+               intended=None):
+        """`intended`: the words a finished line was meant to say. They never steer the recognizer; they only decide whether the
+        compact beam search may settle a line its quick pass (beam_size=1) abstained on."""
         if beam_size not in (1,5):raise ValueError('Unsupported bounded ASR beam size')
         if task not in ('transcribe', 'translate'):
             raise MovieConfigurationError('asr_task_invalid', 'ASR task must be transcribe or translate')
@@ -1357,10 +1364,17 @@ class LanguageTools:
                 # On 69 finished lines the small one's closer listen settled exactly as many doubts as the large one's, in a third of
                 # the time (one second against three, on the processor).
                 found = self._listen_first(wav) if beam_size == 1 else None
-                if beam_size == 5:
+                if not found:
                     # Same decoder and beam search, with a short interval of trailing
-                    # silence instead of padding each short line out to 30 s.
+                    # silence instead of padding each short line out to 30 s. An
+                    # abstaining quick pass gets it too, before the full window.
                     found = self._listen_first(wav,beam_size=5)
+                    if found and beam_size == 1 and intended is not None:
+                        # It can mishear a line with confidence ("Wanna come?" as "Want a cup?").
+                        # Only the very words that were meant settle it without the full window.
+                        meant = words(intended)
+                        if not meant or words(' '.join(x['text'] for x in found[0])) != meant:
+                            found = None
                     if found:
                         found[1]['readback_beam_size']=5
                         found[1]['compact_readback']=True
@@ -1549,7 +1563,7 @@ class LanguageTools:
                 self.asr.model.unload_model(to_cpu=True)
                 self.asr_parked = True
             translator.park_for_recognition(False)
-        results = translator.translate_batch([(row[0], iso(row[1])) + tuple(row[2:7]) for row in rows])
+        results = translator.translate_batch([(row[0], iso(row[1])) + tuple(row[2:8]) for row in rows])
         if translator.model is not None and self.translator is None:
             self.translator = translator               # device_report() shows the loaded Qwen3 model
             self.translation_state = dict(translator.state or {})
@@ -1598,7 +1612,8 @@ class LanguageTools:
         if self.translation_engine() == 'qwen3':
             outcomes = self._qwen3_translate([
                 (text, language, words, fuller, rows[i].get('context') or '', rows[i].get('before') or '', rows[i].get('after') or '')
-                if isinstance(rows[i], dict) and any(rows[i].get(k) for k in ('context', 'before', 'after'))
+                + ((rows[i]['retry_reason'],) if rows[i].get('retry_reason') else ())
+                if isinstance(rows[i], dict) and any(rows[i].get(k) for k in ('context', 'before', 'after', 'retry_reason'))
                 else _qwen3_row(text, language, words, fuller)
                 for i, text, language, words, fuller in pending])
             for (index, _, _, _, _), outcome in zip(pending, outcomes):

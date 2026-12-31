@@ -14,6 +14,7 @@ import json
 import re
 import struct
 import threading
+from os.path import commonprefix
 from pathlib import Path
 
 MODEL_TYPE = 'hunyuan_v1_dense'
@@ -283,8 +284,69 @@ def prospective_role(text):
     return re.search(r'\b(?:невеста|жених|помолвлен[аы]?)\b', text, re.I)
 
 
-def message(text, language, words=None, fuller=None, topic='', before='', after=''):
-    """The user message for one line: the conversation around it as background, then what a dub needs."""
+# "На ты" at the end of a phrase or before a word that goes with it. "На, ты возьми" without its comma stays out.
+_ADDRESS = re.compile(
+    r'(?<!\bиду )(?<!\bидём )(?<!\bидем )\bна\s+[«"„“]?(?:ты|вы)(?:[»"”“]|(?=\s*(?:[,.!?…;:—–]|$)'
+    r'|\s+(?:со?|и|или|уже|давай(?:те)?|будем|перей\w+|переш\w+|переход\w+|обращ\w+|разговар\w+|можно|лучше)\b))'
+    r'|\bвыка(?:ть|й(?:те)?|ю|ешь|ет|ем|ете|ют|л[аи]?)\b', re.I)
+# "Тыкать" is also "to poke": require a person, no object after it and nothing to poke with or into.
+_FAMILIAR = r'тыка(?:ть|й(?:те)?|ю|ешь|ет|ем|ете|ют|л[аи]?)'
+_TO_WHOM = r'(?:мне|нам|тебе|вам|ему|ей|им)'
+_FAMILIARITY = re.compile(r'\b(?:%s\s+(?:не\s+)?%s|%s\s+%s)(?=\s*(?:[,.!?…;:—–]|$))' % (
+    _TO_WHOM, _FAMILIAR, _FAMILIAR, _TO_WHOM), re.I)
+_POKING = re.compile(r'\b(?:во?|под|сюда|туда|эт\w+|пальц\w*|палк\w*|нос\w*)\b', re.I)
+
+
+def address_forms(text):
+    """The speaker talks about saying "ты" or "вы". Merely using either word does not count."""
+    return bool(_ADDRESS.search(text) or _FAMILIARITY.search(text) and not _POKING.search(text))
+
+
+# Neighbours that share letters through grammar, counting or chance: "друг друга", "после последнего", "пять пятьдесят".
+_ORDINARY = re.compile(
+    r'(?:эт|котор|как|так|сам|сво|тво|наш|ваш|теб|себ|мое|одн|кажд|перв|двадцат|тридцат|пят|шест|сем[иь]|восем|девят|десят'
+    r'|бы[лт]|буд|мож)[а-я]*|друг|просто|после|против|хоть|лишь|ведь|давай'
+    # Pronouns and adverbs built on one particle are not derived from each other: "никто никогда", "всем всего".
+    r'|ник(?:то|ого|ому|ем|огда|уда|ак[а-я]*)|нич(?:то|его|ему|ем|ей|ь[а-я]+)|нек(?:то|ого|ому|ем|огда|уда|отор[а-я]*)'
+    r'|вс(?:его|ему|ем|еми|ех|ей|егда|юду|як[а-я]*)|пото(?:м|му)')
+_PREFIX = re.compile(r'^(?:пере|при|про|пре|под|раз|рас|вы(?!ка)|за|на|до|по|от|об|из|ис)')
+# What may stand between a verb and the noun made from it: a short modal, particles, a preposition.
+_LINK = (r'(?:можно|нельзя|надо|нужно|пора|мог(?:у|ут|л[аио])?|мож(?:ешь|ет|ем|ете)|буд(?:у|ут|ешь|ет|ем|ете)'
+         r'|хо(?:чу|чешь|чет|тим|тите|тят)|не|ни|же|ли|бы|уж|вот|ведь|только|лишь|хоть'
+         r'|во?|на|за|под|над|со?|ко?|об?|от|из|у|по|до|для|без|через|про|при)')
+# A verb form, then its whole stem again with the suffix of a doer or a tool. Verb endings that a noun can share
+# ("лесу", "школа") are left out, and the noun has to come second: "писатель не может писать" is ordinary.
+_DERIVATION = re.compile(
+    r'(?<![А-Яа-я])(?i:([а-я]{3,})(?:(?:[ыио]ва|ну?|[аяеиоу])?(?:т[ьи]|[еи]шь|[еи]те?|[уюая]т)'
+    r'|(?:[ыио]ва|ну|[аяеиоу])л[аои]?|[аяе](?:ю|ем|й|йте)|нем)(?:ся|сь)?)'
+    r'(?=(?:\s+%s){0,3}\s+(?=[а-я])(?i:\1)[аяеиоу]?(?:тел|льщик|льник|щик|чик|ник|лк|ач|ун|е?ц)'
+    r'(?:ь|[аяуюеиыо]|[ое]м|[ое]й|ов|[ая]ми?|[ая]х)?(?![А-Яа-я]))' % _LINK)
+
+
+def shared_root(text):
+    """Two different neighbouring words of one root, as in set phrases and wordplay. A word repeated for emphasis is not one.
+    A verb and the doer or tool named after it also count across a short modal, particles and a preposition."""
+    for match in _DERIVATION.finditer(text.replace('ё', 'е').replace('Ё', 'Е')):
+        # "Задать можно задачу" shares little more than a verb prefix.
+        if len(_PREFIX.sub('', match[1].lower())) >= 3:
+            return True
+    # A capital on the second word means a name: "Иван Иванович".
+    for match in re.finditer(r'(?<![А-Яа-яЁё])([А-ЯЁа-яё]{4,})(?=(?:\s+|-)([а-яё]{4,})(?![А-Яа-яЁё]))', text):
+        first, second = (word.lower().replace('ё', 'е') for word in match.groups())
+        if (first == second or _ORDINARY.fullmatch(first) or _ORDINARY.fullmatch(second)
+                or first.endswith('ым') and second.endswith('о')):  # "давным-давно" is emphasis too
+            continue
+        common = commonprefix((first, second))
+        # "Посмотрел посмеялся" shares little more than a verb prefix.
+        root = _PREFIX.sub('', common)
+        if len(root) >= 3 and len(common) * 5 >= min(len(first), len(second)) * 3:
+            return True
+    return False
+
+
+def message(text, language, words=None, fuller=None, topic='', before='', after='', note=''):
+    """The user message for one line: the conversation around it as background, then what a dub needs.
+    note: one line on what was wrong with the previous answer (russian.RETRY_NOTES)."""
     russian = language in ('ru', 'rus', 'Russian')
     first_person = russian and re.fullmatch(r'(?:я|мы)\s+[^,;.:—–!?]+[.!]?', text, re.I)
     # A standalone shout immediately before a reply can override the reply's
@@ -305,7 +367,8 @@ def message(text, language, words=None, fuller=None, topic='', before='', after=
     if russian:
         tasks[0] = ('Use concise, grammatical spoken English that fits the same time. Keep tone, formality, speaker, intent and tense. '
                     'Translate slang and idioms by meaning. Recognize game names, titles and spoken letters in context. '
-                    'Keep short replies short. Never include another speaker’s words from context.')
+                    'Keep short replies short. Never include another speaker’s words from context. '
+                    'Never write out the name of a punctuation mark unless the speaker says it.')
         if first_person:
             tasks.append('Keep the explicit first-person subject and its action. The speaker is making a statement, not giving an order.')
         if before and re.match(r'^[А-ЯЁ][а-яё-]+\s*[—–:]\s+[а-яё-]+\s+\S', text):
@@ -313,10 +376,20 @@ def message(text, language, words=None, fuller=None, topic='', before='', after=
             # on the previous turn. It can also introduce a real definition.
             tasks.append('Use the preceding turn to decide whether the opening name is the subject or the listener. '
                          'If addressing the listener, set the name off with a comma and keep the topic of the previous speaker distinct.')
+        elif re.search(r'[а-яё]\s*[-–—]\s*это\b', text, re.I):
+            tasks.append('The dash before "это" may be a real dash or only a pause. Judge by the sense and the nearby lines: words that '
+                         'address someone stay an address, and words for what is being described stay the subject.')
         if fuller and not words and explicit_complement(text):
             tasks.append('Say what the speaker hopes or believes. Keep the subject and action of the following clause even in a short line.')
         if prospective_role(text):
             tasks.append('Distinguish marriageable age, an engagement and an actual marriage. Preserve the relationship status given.')
+        if address_forms(text):
+            tasks.append('The speaker is discussing the familiar and the polite Russian "you", which sound the same in English. Express what '
+                         'the choice means between these people, such as closeness, respect or distance, and what the speaker wants. '
+                         'Never present it as a change of the word "you".')
+        if shared_root(text):
+            tasks.append('Two neighbouring words share a root. If they form a set phrase or wordplay, give its sense in natural English '
+                         'instead of repeating a word or inventing a noun from the verb. If they are meant literally, translate them plainly.')
         if words:
             tasks.append('Shorten by rephrasing. Keep necessary articles and possessives.')
     if russian and re.search(
@@ -330,6 +403,8 @@ def message(text, language, words=None, fuller=None, topic='', before='', after=
         tasks.append('Translate each question as an English question ending in a question mark. Never answer it. Preserve who asks whom.')
         if len(text.split()) >= 10 and re.search(r'[,;:.!—]\s', text):
             tasks.append('Translate the opening statement as well as the question. Keep its actions, counts and negation.')
+    if note:
+        tasks.append(note)       # before the length: rules_first() looks for that one next to last
     if words and fuller:
         tasks.append('Use between %d and %d words.' % (min(words, fuller), max(words, fuller)))
     elif words:

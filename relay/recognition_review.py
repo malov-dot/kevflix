@@ -15,6 +15,15 @@ _UNSAFE = ('singing', 'nonverbal', 'overlapped', 'unclear', 'recognition_pass')
 _NUMBER = re.compile(r'(?:ноль|нуль|один|одна|одно|два|две|три|четыре|пять|шесть|семь|восемь|девять|'
                      r'десят|двадц|тридц|сорок|пятнадц|сто|тысяч|миллион|полтор|перв|втор|трет)')
 
+# A long first word whose beginning was clipped. The voice of the reply starts before the word does.
+_FIRST_LEAD = (.1, .35)     # seconds from the start of the detected voice to the start of the word
+_FIRST_PADS = (.25, .7)     # seconds of sound around the reply in the two cuts
+_FIRST_END = .35            # a last word can end this far from the end of the detected voice
+_FIRST_OVERLAP = .08        # two 40 ms recognizer frames: punctuation can push the first word's end this far
+_NUMERAL = re.compile(r'.*(?:дцат|десят)|двест|двое|двум|двух|трист|тр[её]х|трем|тро[ей]|четв|четыр|шест(?!в)|'
+                      r'седьм|восьм|восем|девят|девян|сотн|сотый|миллиард|половин')
+_ADDRESS = re.compile('[А-ЯЁа-яё]+[^оеёуюыиэь][,!]')     # "Name, ...": a name in the nominative
+
 # Basic gap check: several clips share one call of the resident recognizer (one piece of at most 22 s).
 _BATCH_SECONDS = 20.
 _BATCH_EDGE = .3
@@ -22,6 +31,14 @@ _BATCH_SILENCE = 1.3        # longer than the pause that ends a recognized line
 _BASIC_SECONDS = 4.         # wall time for later batches when the TV has no spare lead
 _ISOLATED_CALLS = 4         # extra calls per window for clips whose words got impossible times in a batch
 _REPEAT_SECONDS = 2.5       # the same words this close to a recognized line are its echo
+
+# Rest of a phrase beside an adopted gap fragment. Its softer words can stay under the burst level.
+_PHRASE_CONTEXT = ((3.,5.),(1.,3.))   # seconds before and after the fragment, widest first
+_PHRASE_PAUSE = .45
+_PHRASE_CALLS = 5           # recognizer calls per window: both contexts on both signals, and one third reading
+_PHRASE_PAD = .3            # the third reading hears the new phrase with only this much around it
+_PHRASE_SHIFT = .3          # an edge must move at least this much, or it would be the same clip again
+_PHRASE_FLOOR = .00126      # -58 dBFS, the level under which the recognizer input is not amplified
 
 
 def _raise_hold(error):
@@ -143,6 +160,161 @@ def recover(segments, turns, origin, render_start, render_end, duration, reread,
                      recognition_pass='source-crosscheck')
     check.update(adopted=True, before=token(target), after=' '.join(map(token, first)))
     return result, [check]
+
+
+def _plain(text):
+    return _lexical(dict(text=text)) and not _NUMERAL.match(text)
+
+
+def _first_candidates(segments, turns, origin, start, end, duration):
+    """Short replies after quiet whose voice begins before their long first word.
+    Yields (lead, segment index, free time before, free time after), times from the analysis origin.
+    """
+    for i,seg in enumerate(segments):
+        words=seg.get('words') or []
+        if (not 2<=len(words)<=4 or any(seg.get(k) for k in _UNSAFE) or seg.get('language','ru') not in ('ru','rus')
+                or (seg.get('no_speech_probability') or 0)>.4
+                or ' '.join(seg['text'].split())!=' '.join(w['text'].strip() for w in words)
+                or len(token(words[0]))<7 or not _plain(token(words[0]))
+                or not all(re.fullmatch('[а-яё-]+',token(w)) for w in words)
+                or any(x['end']>y['start'] for x,y in zip(words,words[1:]))):
+            continue
+        first,last=words[0]['start'],words[-1]['end']
+        spans=[(t['start']-origin,t['end']-origin,t.get('speaker')) for t in turns]
+        inside=[t for t in spans if t[0]<last and t[1]>first]
+        if len(inside)!=1 or not inside[0][2]:
+            continue
+        onset,stop,_=inside[0]
+        lead=first-onset
+        if (not _FIRST_LEAD[0]<=lead<=_FIRST_LEAD[1] or abs(last-stop)>_FIRST_END
+                or not start<=origin+onset<origin+last<=end or last-first>5
+                or any(w['start']>=stop for w in words)):
+            continue
+        others=[t for t in spans if t is not inside[0]]+[(s['start'],s['end']) for s in segments if s is not seg]
+        low=max([0.]+[t[1] for t in others if t[0]<first])
+        high=min([duration]+[t[0] for t in others if t[0]>=first])
+        if first-_FIRST_PADS[1]>=low and last+_FIRST_PADS[0]<=high:
+            yield lead,i,low,high
+
+
+def _names(segments):
+    """Words written with a capital inside a sentence anywhere in this window."""
+    return {token(w) for s in segments for left,w in zip(s.get('words') or (),(s.get('words') or ())[1:])
+            if w['text'].strip()[:1].isupper() and not re.search(r'[.!?…]["»)]*$',left['text'])}
+
+
+def _first_overlaps(first, second):
+    """Whether the first word really runs into the second, beyond frame rounding after punctuation."""
+    over=first['end']-second['start']
+    if over<=0:
+        return False
+    return (over>_FIRST_OVERLAP+1e-6 or not re.search('[,.!?…]$',first['text'].strip())
+            or not (first['start']<second['start'] and first['end']<second['end']))
+
+
+def _first_heard(rows, offset, known, lead):
+    """(first word, None) when a reading repeats every other word in place, else (None, reason)."""
+    words=[dict(w,start=w['start']+offset,end=w['end']+offset) for row in rows for w in row.get('words') or ()]
+    if not words:
+        return None,'nothing_heard'
+    # A failed Russian recognizer answers through Whisper.
+    if any(w.get('probability')!=WORD_PROBABILITY for w in words):
+        return None,'recognizer_unavailable'
+    if any(any(row.get(k) for k in _UNSAFE) or (row.get('no_speech_probability') or 0)>.4
+           or row.get('language','ru') not in ('ru','rus') for row in rows):
+        return None,'unclear_reading'
+    if len(words)!=len(known):
+        return None,'word_count'
+    if list(map(token,words[1:]))!=list(map(token,known[1:])):
+        return None,'other_words_changed'
+    # A comma or full stop moves the end of a word by up to .3 s, but not its start.
+    if (not -lead-.13<=words[0]['start']-known[0]['start']<=.13
+            or any(abs(w['start']-k['start'])>.13 for w,k in zip(words[1:],known[1:]))
+            or any(abs(w['end']-k['end'])>_FIRST_END or w['end']-w['start']<.05 for w,k in zip(words,known))
+            or _first_overlaps(*words[:2])
+            or any(x['end']>y['start'] for x,y in zip(words[1:],words[2:]))):
+        return None,'timing'
+    return words[0],None
+
+
+def _first_refusal(before, after, names):
+    """Why the new first word may not replace the old one, or None. Only a clipped beginning can be corrected."""
+    old,new=token(before),token(after)
+    if old==new:
+        return 'unchanged'
+    same=0
+    while same<min(len(old),len(new)) and old[-1-same]==new[-1-same]:
+        same+=1
+    if same<5 or same==len(new) or max(len(old),len(new))-same>3:
+        return 'not_similar'
+    if not _plain(old) or not _plain(new):
+        return 'protected_word'
+    if {old,new}&names or any(_ADDRESS.fullmatch(w['text'].strip()) for w in (before,after)):
+        return 'possible_name'
+
+
+def recover_first_word(segments, turns, origin, render_start, render_end, duration, reread,
+                       vocals, original, rate, folder, client, available):
+    """Hear one short reply again when its long first word starts later than the voice does.
+
+    Two different cuts of the isolated voice and the original mix must all give the
+    same new first word and repeat every other word in place. At most one reply and
+    three calls, each paid for by spare lead. Every time stays as it was.
+    """
+    if rate!=48000 or original.shape!=vocals.shape or original.ndim!=2 or original.shape[1] not in (1,2):
+        return segments,[]
+    found=list(_first_candidates(segments,turns,origin,render_start,render_end,duration))
+    if not found:
+        return segments,[]
+    lead,i,low,high=max(found)
+    words=segments[i]['words']
+    target,last=words[0],words[-1]
+    check=dict(kind='first_word',start=target['start'],end=target['end'],adopted=False,candidates=len(found),passes=[])
+    def kept(reason):
+        check['result']=reason
+        return segments,[check]
+    names=_names(segments)
+    if {token(target),token(words[1])}&names:
+        return kept('possible_name')
+    near,far=_FIRST_PADS
+    narrow=target['start']-max(near,lead+.07),last['end']+near
+    wide=target['start']-far,min(high,last['end']+far)
+    heard=None
+    try:
+        voice=_clip(vocals,rate,*wide,True)
+        if voice is None:
+            return kept('no_voice')
+        # No neighbours here: an answer may repeat the question.
+        refused=_refusal([dict(w,start=w['start']-wide[0],end=w['end']-wide[0]) for w in words],
+                         wide[0],voice,turns,origin,())
+        if refused:
+            return kept(refused)
+        for name,(a,b) in (('vocals',narrow),('wider_vocals',wide),('original',wide)):
+            if not available():
+                return kept('low_lead')
+            rows=(_original(original,rate,a,b,folder,client) if name=='original' else reread(a,b,False))
+            check['passes'].append(name)
+            word,reason=_first_heard(rows,a,words,lead)
+            if not reason and heard and (token(word)!=token(heard) or abs(word['start']-heard['start'])>.13):
+                reason='no_consensus'
+            reason=reason or _first_refusal(target,word,names)
+            if reason:
+                return kept(reason)
+            heard=heard or word
+    except Exception as error:  # optional reading
+        _raise_hold(error)
+        check['error']=type(error).__name__
+        return kept('error')
+    # Keep the times, the capital letter and the punctuation of the first reading.
+    old,new,text=token(target),token(heard),target['text']
+    at=text.casefold().index(old)
+    shown=new[0].upper()+new[1:] if text[at].isupper() else new
+    updated=[dict(target,text=text[:at]+shown+text[at+len(old):])]+words[1:]
+    result=list(segments)
+    result[i]=dict(segments[i],words=updated,text=' '.join(w['text'].strip() for w in updated),
+                   recognition_pass='first-word-crosscheck')
+    check.update(result='agreed',adopted=True,before=old,after=new)
+    return result,[check]
 
 
 def _pieces(group, rms):
@@ -483,6 +655,238 @@ def _coverage(gaps, checks, seconds):
                 seconds=round(seconds,3))
 
 
+def _confirmed_speech(labels):
+    from .nonverbal import SING_LABELS
+    return bool(labels and labels.get('Speech',0)>=.40 and labels.get('Music',0)<=.20
+                and max(labels.get(k,0) for k in SING_LABELS)<.08)
+
+
+def _phrases(rows, duration):
+    """Split one clear reading at its pauses. An unclear word anywhere rejects the whole clip."""
+    from .nonverbal import nonverbal_reason
+    parts=[]
+    for word in _gap_reading(rows,duration) or ():
+        if not parts or word['start']-parts[-1][-1]['end']>=_PHRASE_PAUSE:
+            parts.append([])
+        parts[-1].append(word)
+    return [p for p in parts if _gap_reading([dict(words=p)],duration)
+            and not nonverbal_reason(' '.join(w['text'].strip() for w in p))]
+
+
+def _phrase_context(vocals, rate, first, last, low, high, lead, tail):
+    """Cut the context at quiet frames, so that a clip edge does not split a word."""
+    import numpy as np
+    step=round(rate*.05)
+    def quietest(x, y):
+        part=vocals[round(x*rate):round(y*rate)]
+        count=len(part)//step
+        power=np.mean(part[:count*step].reshape(count,-1)**2,axis=1)
+        return x+(int(power.argmin())+.5)*.05
+    a,b=max(low,first-lead),min(high,last+tail)
+    if a>low:
+        a=quietest(a,min(a+1.,first-.2))
+    if b<high:
+        b=quietest(max(b-1.,last+.2),b)
+    return a,b
+
+
+def _each_audible(words, voice):
+    """Every word needs sound of its own in the isolated voice, not just two matching transcripts."""
+    import numpy as np
+    frames=voice[:len(voice)//800*800].reshape(-1,800)
+    if not len(frames):
+        return False
+    rms=np.sqrt(np.mean(frames**2,axis=1))
+    floor=max(_PHRASE_FLOOR,2*float(np.percentile(rms,10)))
+    for word in words:
+        first=int(word['start']/.05)
+        level=rms[first:max(first+1,int(np.ceil(word['end']/.05)))]
+        if not len(level) or level.max()<floor:
+            return False
+    return True
+
+
+def recover_phrases(segments, before, checks, vocals, original, rate, origin, start, end, analysis_wav,
+                    reread, folder, client, available, *, hold=None, turns=()):
+    """Replace a fragment adopted by recover_unheard with the whole phrase around it.
+
+    before: the segments as they were before recover_unheard. checks: its records.
+    A louder first word can be the only burst found in a gap. Read its free
+    neighbourhood again on the isolated voice AND the original mix. Both must
+    repeat the fragment and agree on every word of a phrase. One recognizer
+    hears the same interference in both, so their agreement is not enough: a
+    third reading of a different, closer clip must repeat the phrase in time.
+    Lyrics beside a spoken fragment pass all of that, so the sound classifier must
+    also confirm speech in the added words. That needs spare playback lead, so
+    without it nothing starts, and the lead is measured again before every call.
+    Otherwise the fragment stays exactly as it was. Known lines are never touched.
+    """
+    from .asr_rescue import merge_rescue
+    records=[]
+    spent=sum(c.get('seconds',0) for c in checks if c.get('kind')=='acoustic_gap_coverage')
+    started,calls=time.monotonic()-spent,0
+
+    def foreign(rows):
+        # A failed Russian recognizer answers through Whisper, which may not be loaded.
+        return hold is not None and any(w.get('probability')!=WORD_PROBABILITY
+                                        for r in rows for w in r.get('words') or ())
+
+    def paused():
+        """Why no recognizer or classifier call may start now, or None."""
+        reason=hold() if hold else None
+        if not reason and not available():
+            # The time already spent includes the basic gap check.
+            late=hold is not None and time.monotonic()-started>_BASIC_SECONDS
+            reason='time_limit' if late else 'low_lead'
+        return reason
+
+    def confirmed(a, b):
+        """Ask the sound classifier, at the thresholds of the reviewed gap check."""
+        try:
+            labels=client.audio_events(analysis_wav,[(a,b)])
+        except Exception as error:  # optional check
+            _raise_hold(error)
+            return False
+        return bool(labels) and _confirmed_speech(labels[0])
+
+    def refusal(words, a, voice, rest):
+        begin,stop=a+words[0]['start'],a+words[-1]['end']
+        if len({t.get('speaker') for t in turns
+                if min(origin+stop,t['end'])-max(origin+begin,t['start'])>.12})>1:
+            return 'speaker_change'
+        if voice is None or not _each_audible(words,voice):
+            return 'inaudible_words'
+        refused=_refusal(words,a,voice,turns,origin,rest)
+        if refused!='no_voice':
+            return refused
+        # A whisper has no measurable pitch.
+        return paused() or (None if confirmed(begin,stop) else refused)
+
+    def read(a, b, known, rest, record):
+        """(result, new rows with times from a, or None)."""
+        nonlocal calls
+        def repeats(word, words):
+            return any(token(word)==token(x) and abs(word['start']-a-x['start'])<=.24 for x in words)
+        calls+=1
+        rows=reread(a,b,False)
+        record['passes'].append('vocals')
+        if foreign(rows):
+            return 'recognizer_unavailable',None
+        mine=_phrases(rows,b-a)
+        if not mine:
+            return 'unclear_reading',None
+        if sum(map(len,mine))<=len(known):
+            return 'no_more_words',None
+        reason=paused()
+        if reason:
+            return reason,None
+        calls+=1
+        found,odd=_batch_reading(original,rate,[(a,b)],folder,client,False)
+        record['passes'].append('original')
+        if foreign(found[0]) or foreign([dict(words=[w for w,_ in odd])]):
+            return 'recognizer_unavailable',None
+        if odd:
+            return 'impossible_timing',None
+        theirs=_phrases(found[0],b-a)
+        agreed=[p for p in mine if any(_same_words(p,q) for q in theirs)]
+        if not all(any(repeats(w,p) for p in agreed) for w in known):
+            return 'no_consensus',None
+        # A separate phrase nearby is not the rest of this one.
+        kept=[p for p in agreed if any(repeats(w,p) for w in known)]
+        voice=_clip(vocals,rate,a,b,True)
+        for words in kept:
+            refused=refusal(words,a,voice,rest)
+            if refused:
+                return refused,None
+        if sum(map(len,kept))<=len(known):
+            return 'no_more_words',None
+        c,d=max(a,a+kept[0][0]['start']-_PHRASE_PAD),min(b,a+kept[-1][-1]['end']+_PHRASE_PAD)
+        if max(c-a,b-d)<_PHRASE_SHIFT:
+            return 'no_third_window',None
+        reason=paused()
+        if reason:
+            return reason,None
+        calls+=1
+        closer=reread(c,d,False)
+        record['passes'].append('closer_vocals')
+        record['closer']=[round(float(c),3),round(float(d),3)]
+        if foreign(closer):
+            return 'recognizer_unavailable',None
+        third=[[dict(w,start=w['start']+c-a,end=w['end']+c-a) for w in p] for p in _phrases(closer,d-c)]
+        kept=[p for p in kept if any(_same_words(p,q) for q in third)]
+        if sum(map(len,kept))<=len(known) or not all(any(repeats(w,p) for p in kept) for w in known):
+            return 'not_corroborated',None
+        for words in kept:
+            runs=[[]]
+            for word in words:
+                if any(repeats(w,[word]) for w in known):
+                    runs.append([])
+                else:
+                    runs[-1].append(word)
+            runs=[run for run in runs if run]
+            # Each run of new words by itself: the spoken fragment must not vouch for lyrics beside it.
+            for span in runs+[words] if runs else ():
+                reason=paused()
+                if reason:
+                    return reason,None
+                begin,stop=a+span[0]['start'],a+span[-1]['end']
+                if not confirmed(begin,stop):
+                    record['unconfirmed']=[round(float(begin),3),round(float(stop),3)]
+                    return 'unconfirmed_speech',None
+        return 'agreed',[dict(next(r for r in rows if p[0] in (r.get('words') or ())),
+                              start=p[0]['start'],end=p[-1]['end'],words=p,
+                              text=' '.join(w['text'].strip() for w in p)) for p in kept]
+
+    for check in checks:
+        if check.get('kind')!='acoustic_gap' or not check.get('added') or 'start' not in check:
+            continue
+        inside=[s for s in segments if s not in before
+                and s['start']<check['stop'] and s['end']>check['start']]
+        known=[w for s in inside for w in s.get('words') or ()]
+        if not known:
+            continue
+        first,last=min(s['start'] for s in inside),max(s['end'] for s in inside)
+        rest=[s for s in segments if s not in inside]
+        low=max([0.,start-origin]+[s['end']+.12 for s in rest if s['start']<first])
+        high=min([end-origin,len(vocals)/rate]+[s['start']-.12 for s in rest if s['start']>=first])
+        record=dict(kind='acoustic_phrase',start=first,stop=last,added_words=0,passes=[])
+        records.append(record)
+        previous=None
+        for lead,tail in _PHRASE_CONTEXT:
+            a,b=_phrase_context(vocals,rate,first,last,low,high,lead,tail)
+            if b-a<last-first+.5 or (a,b)==previous:
+                record.setdefault('result','no_room')
+                break
+            previous=(a,b)
+            # Without room for the third reading, the first two could not be used.
+            reason='call_limit' if calls+3>_PHRASE_CALLS else paused()
+            if reason:
+                record['recheck' if 'result' in record else 'result']=reason
+                break
+            try:
+                record['result'],fresh=read(a,b,known,rest,record)
+            except Exception as error:  # optional reading
+                _raise_hold(error)
+                record.update(result='error',error=type(error).__name__)
+                return segments,records
+            if record['result']=='recognizer_unavailable':
+                return segments,records
+            if fresh:
+                grown,added=merge_rescue(rest,fresh,a,label='acoustic_gap')
+                if added!=len(fresh):
+                    record['result']='already_covered'
+                    break
+                segments=grown
+                record.update(added_words=sum(len(r['words']) for r in fresh)-len(known),
+                              before=' '.join(map(token,known)),
+                              after=' '.join(token(w) for r in fresh for w in r['words']))
+                break
+            # Never try more clips until one happens to confirm a doubted phrase.
+            if record['result'] in ('no_more_words','no_third_window','not_corroborated','unconfirmed_speech'):
+                break
+    return segments,records
+
+
 def recover_unheard(segments, vocals, original, rate, origin, start, end, analysis_wav,
                      reread, folder, client, available, *, hold=None, turns=()):
     """Check an acoustic gap against the isolated voice AND original mix.
@@ -492,7 +896,7 @@ def recover_unheard(segments, vocals, original, rate, origin, start, end, analys
     gaps that measured lead cannot pay for get the batched basic check, and a
     coverage row is recorded. Without it they are only reported as low_lead.
     """
-    from .nonverbal import SING_LABELS, nonverbal_reason
+    from .nonverbal import nonverbal_reason
     from .asr_rescue import merge_rescue
     if rate!=48000 or original is None or vocals is None or original.shape!=vocals.shape:
         return segments,[] if hold is None else [dict(kind='acoustic_gap',result='unsupported_audio')]
@@ -534,8 +938,7 @@ def recover_unheard(segments, vocals, original, rate, origin, start, end, analys
             continue
         check=dict(kind='acoustic_gap',start=a,stop=b,added=0)
         checks.append(check)
-        if (not labels or labels.get('Speech',0)<.40 or labels.get('Music',0)>.20
-                or max(labels.get(k,0) for k in SING_LABELS)>=.08):
+        if not _confirmed_speech(labels):
             check['result']='unconfirmed_speech'
             continue
         if not available():

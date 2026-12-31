@@ -35,6 +35,121 @@ def _participants(tail, english=None):
             and (english is None or re.search(r'\b(?:' + speakers[word] + r')\b', english, re.I))}
 
 
+# Subject: (English subject, its other English forms, its other Russian forms).
+_SUBJECTS = {
+    'я': ('i|let me', 'me|my|mine|myself', r'мн(?:е|ой|ою)|меня|мо(?:й|я|е|и|ю|его|ему|ей|их|им|ими|ем)'),
+    'мы': ('we|let[\'’]?s', 'us|our|ours|ourselves', r'нас|нами?|наш[а-я]*'),
+    'ты': ('you', 'your|yours|yourself', r'теб[яе]|тобой|тво[а-я]+'),
+    'вы': ('you', 'your|yours|yourself|yourselves', r'вас|вами?|ваш[а-я]*'),
+    'он': ('he|it', 'him|his|its|this|that', r'н?е(?:го|му)|н?им|нем'),
+    'она': ('she|it', 'her|hers|its|this|that', r'н?е[ей]'),
+    'они': ('they', 'them|their|theirs|these|those', r'н?(?:их|им|ими)')}
+_PRESENT = {'я': r'[а-я]+[ую](?:сь)?|[а-я]*дам', 'мы': r'[а-я]{2,}[еи]м(?:ся)?', 'ты': r'[а-я]+шь(?:ся)?',
+            'вы': r'[а-я]+ете(?:сь)?', 'он': r'[а-я]{2,}[еи]т(?:ся)?|[а-я]*даст', 'она': r'[а-я]{2,}[еи]т(?:ся)?|[а-я]*даст',
+            'они': r'[а-я]{2,}[уюая]т(?:ся)?'}
+_PAST = r'[а-я]+(?:л(?:а|о|и)?|лся|л[аои]сь)|[а-я]*(?:мог|лег)'
+# Without "я", only endings and common verbs that an object ("воду", "кружку") cannot share.
+_FIRST_PERSON = (r'[а-я]{2,}(?:[ая]ю|ею|[ую]сь)|хочу|(?:по|с)?могу|буду|иду|приду|(?:вы|до|за|на|по|подо|у)йду'
+                 r'|(?:вы|за|по|при|у)?еду|(?:подо)?жду|[а-я]*кажу|люблю')
+_ORDER = r'[а-я]+(?:(?:й|(?<!ш)ь)(?:те|ся|тесь)?|и(?:те|сь|тесь)?)|(?:по|съ|до)?ешь(?:те)?'
+# "У меня дома ещё есть": the owner is genitive, so no nominative subject or finite verb shows the clause.
+_OWNERS = dict(меня='я', тебя='ты', него='он', нее='она', нас='мы', вас='вы', них='они')
+# Owner: (English subject, its possessives). "Take it" does not account for "he".
+_OWNS = {'я': ('i', 'my|mine'), 'ты': ('you', 'your|yours'), 'он': ('he', 'his'), 'она': ('she', 'her|hers'),
+         'мы': ('we', 'our|ours'), 'вы': ('you', 'your|yours'), 'они': ('they', 'their|theirs')}
+# After these words "есть" can mean "to eat", or the possession is negated.
+_NOT_OWNED = (r'не|нет|нечего|нечем|некому|некогда|негде|можно|нельзя|надо|нужно|пора|хо(?:чу|чешь|чет|тим|тите|тят|чется|тел[аи]?)'
+              r'|люб(?:лю|ишь|ит|им|ите|ят)|буд(?:у|ешь|ет|ем|ете|ут)|мо(?:гу|жешь|жет|жем|жете|гут)|прос(?:ит|ят)')
+_POSSESSION = re.compile(r'у (' + '|'.join(_OWNERS) + r')(?: (?!(?:' + _NOT_OWNED + r')\b)[а-я]+){1,3} есть')
+# English can imply the owner: "plenty left", "there's more", "lots at home".
+_IMPLIED = re.compile(r"\b(?:plenty|got|there(?:['’]s| is| are))\b"
+                      r'|^(?:still|lots|loads|tons|more|another|spare|extra|some|many|much|one more|a few|enough(?= ))\b')
+_LEADS = set('и а но ну да не же вот так то уже сейчас потом тогда скоро сразу тоже только просто лучше сегодня завтра '
+             'пожалуйста'.split())
+_SUBORDINATE = set('что чтобы чтоб если когда пока хотя потому поскольку раз как где куда откуда зачем почему кто чем '
+                   'будто словно'.split())
+# "Садись, прошу тебя" is one request, and "думаю, он придёт" is one statement.
+_ASIDES = set('прошу умоляю говорю сказал сказала говорил говорила думаю думаем считаю считаем полагаю полагаем надеюсь '
+              'надеемся верю верим знаю знаем знаешь знаете вижу видишь видите слышу слышишь слышите понимаю понимаешь '
+              'понимаете'.split())
+_NOT_VERBS = set('ему нему кому тому этому почему потому сразу одну эту всю свою мою твою нашу вашу всем совсем этим '
+                 'своим моим твоим нашим вашим если или опять здесь очень есть теперь хоть'.split())
+_FILLERS = set('да нет ну эй ой ох ах вот так ладно хорошо пожалуйста yes no oh hey well ok okay please now'.split()) | {'come on'}
+
+
+def _parts(text):
+    """Distinct pieces of a line between its punctuation, without repeats and interjections."""
+    pieces = (' '.join(re.findall(r"[\w'’-]+", piece)) for piece in
+              re.split(r'[,;:.!?…—–]+|\b(?:and|but|then|because)\b', text.lower()))
+    return [piece for piece in dict.fromkeys(pieces) if piece and piece not in _FILLERS]
+
+
+def _clause(text):
+    """(subject, tense) of an independent finite clause, from its word forms alone."""
+    words = re.findall('[а-я]+', text.lower().replace('ё', 'е'))
+    if 'не' not in words and _ASIDES.intersection(words) or any(w.startswith('котор') for w in words):
+        return
+    while words and words[0] in _LEADS:
+        words.pop(0)
+    if not words or words[0] in _SUBORDINATE:
+        return
+    owned = _POSSESSION.fullmatch(' '.join(words))
+    if owned:
+        return _OWNERS[owned[1]], 'has'
+    verbs = [w for w in words if w not in _NOT_VERBS]
+    subject = next((w for w in words if w in _SUBJECTS), None)
+    if subject:
+        for word in verbs:
+            if word not in _SUBJECTS and re.fullmatch(_PAST, word):
+                return subject, 'past'
+            if word not in _SUBJECTS and re.fullmatch(_PRESENT[subject], word):
+                return subject, 'present'
+    elif re.fullmatch(_FIRST_PERSON, words[0]):
+        return 'я', 'present'
+    if words[0] in ('ты', 'вы'):
+        words.pop(0)
+    if words and words[0] in verbs and words[0] not in _SUBJECTS and re.fullmatch(_ORDER, words[0]):
+        return 'order', 'order'
+
+
+def _implies_possession(source, english):
+    """Idiomatic wording can say that there is more without naming the owner."""
+    if any(_IMPLIED.search(part) for part in _parts(english)):
+        return True
+    # "Turn left" is a direction when the Russian has one too.
+    return bool(re.search(r'\bleft\b', english, re.I) and not re.search(r'\b(?:на|с|в)?лев', source, re.I))
+
+
+def _missing_clause(source, english):
+    """An independent clause with its own person or tense that left no trace in a short translation."""
+    spoken = _parts(english)
+    if len(spoken) >= len(_parts(source)) or len(english.split()) > len(source.split()) + 1:
+        return
+    clauses = [(piece.strip(), clause) for piece in re.findall(r'[^,;:.!?…—–]+[,;:.!?…—–]*', source)
+               for clause in [_clause(piece)] if clause]
+    for i, (piece, (subject, tense)) in reversed(list(enumerate(clauses))):
+        # A possession clause is only checked itself. It says nothing about the person or tense of the rest.
+        others = [other for j, other in enumerate(clauses) if j != i and other[1][1] != 'has']
+        if subject == 'order' or not others:
+            continue
+        if tense == 'has' and (clauses[0][1][0] != 'order' or '?' in piece and '?' in english
+                               or _implies_possession(source, english)):
+            continue
+        if any(other != subject for _, (other, _) in others):
+            forms, oblique, russian_forms = _SUBJECTS[subject]
+            if tense == 'has':
+                forms, oblique = _OWNS[subject]
+            # "Help me" does not account for "я" when another clause has its own "мне".
+            rest = ' '.join(text for text, _ in others).lower().replace('ё', 'е')
+            if not re.search(r'\b(?:' + russian_forms + r')\b', rest):
+                forms += '|' + oblique
+            missing = not re.search(r'\b(?:' + forms + r')\b', english, re.I)
+        else:
+            missing = len(spoken) < 2 and any(other != tense for _, (_, other) in others)
+        if missing:
+            return piece.rstrip(' ,;:.!?…—–') + ('?' if '?' in piece else '.')
+
+
 _MONTHS = 'January February March April May June July August September October November December'.split()
 _MONTH_DAYS = 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31
 _DAY_WORDS = ('first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth '
@@ -155,6 +270,10 @@ def drops_setup(source, english, shorter):
         return True
     if _marriage_error(source, shorter) and not _marriage_error(source, english):
         return True
+    if _missing_clause(source, shorter) and not _missing_clause(source, english):
+        return True
+    if _literal_wording(source, shorter) and not _literal_wording(source, english):
+        return True
     parts = _setup(source)
     if not parts:
         return False
@@ -240,6 +359,98 @@ def _restored(source, original, candidate, witness):
     return len(missing & content(candidate)) >= max(2, len(missing) * .6)
 
 
+_NOT = re.compile(r"\b(?:not|never|cannot)\b|n['’]t\b", re.I)
+_LIGHT = set('a an the i me my we us our you your he him his she her it its they them their this that and to of at in on '
+             'for with am is are was were be been do does did will would can could have has had not never cannot no just '
+             'now too so please let'.split())
+
+
+def _stem(word):
+    # "sit" and "sitting", "come" and "coming" should agree.
+    return re.sub(r'([a-z])\1$', r'\1', re.sub(r'(?<=[a-z]{2})(?:ing|ed|es|s|e)$', '', word))
+
+
+def _content(text):
+    words = set(re.findall('[a-z]+', re.sub(r"\b\w*n['’]t\b|['’]\w+", ' ', text.lower()))) - _LIGHT
+    return {_stem(word) for word in words}
+
+
+def _regained(source, clause, original, candidate, witness):
+    """The fuller answer must keep the first one and add only what the lost clause says by itself."""
+    if isinstance(witness, MovieContentFallback) or not witness[1] or witness[1] == 'already-English':
+        return False
+    separate = witness[0].strip()
+    who, tense = _clause(clause)
+    subject = r'\b(?:' + (_OWNS if tense == 'has' else _SUBJECTS)[who][0] + r')\b'
+    if (not separate or translation_artifact_reason(separate, clause) or russian.problem(clause, separate)
+            or russian.says_more(clause, separate) or _missing_clause(source, candidate)
+            or not re.search(subject, separate, re.I) or not re.search(subject, candidate, re.I)
+            or candidate.count('?') > source.count('?')
+            or len(candidate.split()) > len(original.split()) + len(separate.split()) + 3):
+        return False
+    from .verified_speech import critical_readback_changes
+    if 'number_changed' in critical_readback_changes(_counts(original + ' ' + separate), _counts(candidate)):
+        return False
+    if re.search(r'\bне\b', clause, re.I) and not _NOT.search(separate):
+        return False
+    first, added, parts = _content(original), _content(separate), _parts(candidate)
+    own = ' '.join(part for part in parts if _content(part) & added)
+    rest = ' '.join(part for part in parts if not _content(part) & added)
+    missing = added - first
+    return bool(missing and len(missing & _content(own)) >= len(missing) * .6
+                and len(first & _content(candidate)) >= len(first) * .6
+                and bool(_NOT.search(own)) == bool(_NOT.search(separate))
+                and bool(_NOT.search(rest)) == bool(_NOT.search(original)))
+
+
+# "Let's switch to you", "say 'you' to me". English has no second "you" to switch to.
+_LITERAL_YOU = re.compile(
+    r'''["“‘'«]you[,.!?]?["”’'»](?!\w)|\b(?:(?:switch(?:ed|ing)?|chang(?:e|ed|ing)|mov(?:e|ed|ing)|shift(?:ed|ing)?|go(?:ing)?'''
+    r'''|us(?:e|ed|ing)|say(?:ing)?)(?: over)?(?: to| on)?|on) you(?=\s*(?:[.,;:!?…—–]|$))''', re.I)
+# What the choice between "ты" and "вы" is about. Without any of it a new wording proves nothing.
+_REGISTER = re.compile(
+    r"\b(?:(?:in)?formal\w*|ceremon\w+|casual\w*|(?:un|over)?familiar\w*|first[- ]names?|(?:dis)?respect(?:ful\w*)?|(?:im)?polite\w*"
+    r"|manners|friend\w*|distance|(?:that|so) close|closer|close enough|sir|ma['’]am)\b", re.I)
+
+
+def _literal_agent(english):
+    """The noun in "joke the joker": a verb right before the noun made from it. "The teacher teaches" is ordinary."""
+    for verb, noun in re.findall(r'\b([a-z]{3,})[ -](?=(?:(?:an?|the|this|that|my|your|his|her|our|their) )?([a-z]{3,}[eo]rs?)\b)',
+                                 english.lower()):
+        if _stem(verb) == re.sub(r'([a-z])\1$', r'\1', re.sub('[eo]rs?$', '', noun)):
+            return noun
+
+
+def _literal_wording(source, english):
+    """Wording that only makes sense in Russian. Both the line and its translation must show it."""
+    if hymt.address_forms(source) and _LITERAL_YOU.search(english):
+        return 'literal_address', None
+    noun = _literal_agent(english) if hymt.shared_root(source) else None
+    if noun:
+        return 'literal_same_root', noun
+
+
+def _reworded(reason, noun, source, original, candidate):
+    """The new wording must replace the literal part and keep the rest of the line."""
+    if _literal_wording(source, candidate) or drops_setup(source, original, candidate):
+        return False
+    was, now = (bool(russian._NEGATIVE.search(text)) for text in (original, candidate))
+    if reason == 'literal_address':
+        # "Let's not be so formal" may add a negative. None may be lost.
+        if not _REGISTER.search(candidate) or was and not now:
+            return False
+    # A noun that comes back was meant literally: "teach the teachers".
+    elif was != now or re.search(r'\b' + noun.rstrip('s') + r's?\b', candidate, re.I):
+        return False
+    from .verified_speech import critical_readback_changes
+    if 'number_changed' in critical_readback_changes(_counts(original), _counts(candidate)):
+        return False
+    rest = _content(' '.join(piece for piece in re.split('[,;:.!?…—–]+', original)
+                             if not _LITERAL_YOU.search(piece) and not _literal_agent(piece)))
+    return (len(rest & _content(candidate)) >= len(rest) * .6
+            and len(candidate.split()) * 2 >= len(original.split()))
+
+
 def _numeric_repair(source, english):
     """A single explicit identifier or calendar year, never a unit conversion, list or range."""
     if len(re.findall(r'\d+', source)) != 1 or len(re.findall(r'\d+', english)) != 1:
@@ -298,8 +509,12 @@ def _confirmed(reason, expected, key, original, candidate, results):
         return _restored(key, original, candidate, results[expected])
     if reason == 'missing_complement':
         return _confirmed_complement(key, original, candidate, results[expected])
+    if reason == 'missing_clause':
+        return _regained(key, expected, original, candidate, results[expected])
     if reason == 'changed_relationship':
         return bool(expected.fullmatch(candidate))
+    if reason in ('literal_address', 'literal_same_root'):
+        return _reworded(reason, expected, key, original, candidate)
     return candidate.replace('’', "'") in [s.replace('’', "'") for s in expected]
 
 
@@ -323,20 +538,28 @@ def review(sources, translated_rows, translate):
         request = russian.request(sources[row['id']])
         if not re.search('[а-яё]', text, re.I):
             continue
+        lost = None
         if len(english.split()) * 5 <= len(text.split()) * 3 and english.endswith('?'):
             parts = _setup(text)
-            if parts and parts[0] not in plain:
-                omissions.setdefault(text, (request, parts[0], 'missing_setup', []))[3].append(row)
-        if _ELLIPSIS.fullmatch(english):
+            if parts:
+                lost = parts[0], 'missing_setup'
+        if not lost and _ELLIPSIS.fullmatch(english):
             complement = hymt.explicit_complement(text)
-            if complement and complement[1] not in plain:
-                omissions.setdefault(text, (request, complement[1], 'missing_complement', []))[3].append(row)
+            if complement:
+                lost = complement[1], 'missing_complement'
+        if not lost:
+            clause = _missing_clause(text, english)
+            if clause:
+                lost = clause, 'missing_clause'
+        if lost and lost[0] not in plain:
+            omissions.setdefault(text, (request, *lost, []))[3].append(row)
         if request['text'] in plain:
             continue
         evidence = (_numeric_repair(text, english) or _polarity_repair(text, english)
                     or _marriage_error(text, english)
                     or _echo_repair(request, english, [('before', adjacent.get(i-1), 0),
-                                                       ('after', adjacent.get(i+1), 1)]))
+                                                       ('after', adjacent.get(i+1), 1)])
+                    or _literal_wording(text, english))
         if not evidence:
             continue
         key = request['text']
@@ -349,7 +572,9 @@ def review(sources, translated_rows, translate):
     for text, (request, head, reason, rows) in omissions.items():
         if len(requests) + 2 > MAX_RECHECKS or text in requests or head in requests:
             continue
-        requests[text] = dict(russian.alone(request), min_words=max(5, min(60, round(.8 * len(text.split())))))
+        # A lost clause can be two words long. Never push a short line to pad.
+        floor = len(rows[0]['english'].split()) + 2 if reason == 'missing_clause' else 5
+        requests[text] = dict(russian.alone(request), min_words=max(floor, min(60, round(.8 * len(text.split())))))
         requests[head] = dict(text=head, language=request['language'])
         checks.extend((row, text, (reason, head)) for row in rows)
     if not requests:

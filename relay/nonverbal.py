@@ -479,6 +479,8 @@ def translation_artifact_reason(english, source=None):
 # they cannot be thresholded on their own; Gasp >= 0.2 occurs on 38 dubbed lines and Sigh >= 0.2 on 13, nearly all ordinary speech.
 SING_LABELS = ('Singing', 'Choir', 'Chant', 'Mantra', 'Male singing', 'Female singing', 'Child singing', 'Humming', 'Yodeling')
 SING_LABEL_MIN = 0.15
+# A rock band in the ORIGINAL mix. Never evidence of singing by itself: people also talk over rock music.
+ROCK_LABELS = ('Rock music', 'Punk rock', 'Rock and roll', 'Heavy metal', 'Grunge', 'Progressive rock', 'Psychedelic rock')
 BURST_LABELS = {
     'Sneeze': 'sneeze', 'Cough': 'cough', 'Throat clearing': 'cough', 'Sigh': 'sigh_groan', 'Groan': 'sigh_groan',
     'Grunt': 'sigh_groan', 'Snort': 'sigh_groan', 'Wail, moan': 'sigh_groan', 'Gasp': 'breath', 'Breathing': 'breath',

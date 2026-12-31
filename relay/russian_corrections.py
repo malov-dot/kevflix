@@ -180,6 +180,15 @@ def _suffix_continuation(cue, prior, render_start, window, cues, committed):
     return cut
 
 
+def _number(value):
+    """A finite probe result, or None when it cannot be used as a measurement."""
+    import math
+    try:
+        return value if not isinstance(value, bool) and math.isfinite(value) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def _unmarked_break(cue, words, compare, turns, pitch):
     """Look for an independent speaker change where ASR missed punctuation.
 
@@ -202,11 +211,11 @@ def _unmarked_break(cue, words, compare, turns, pitch):
         if len(holders)==1 and b-max(holders[0]['start'],cue['start']-.32)>=1.06:
             start=max(holders[0]['start'],cue['start']-.32)
             end=min(b+3,cue['end'])
-            first,second=pitch(start,a),pitch(b,end)
+            first,second=_number(pitch(start,a)),_number(pitch(b,end))
             if (first and second and min(first,second)>=75 and max(first,second)<=420
                     and abs(12*math.log2(first/second))>=6):
-                scores=[compare(start,a,b,end),compare(cue['start'],a,b+.08,end-.12)]
-                if all(v is not None and math.isfinite(v) and -.999<=v<.16 for v in scores):
+                scores=[_number(compare(start,a,b,end)),_number(compare(cue['start'],a,b+.08,end-.12))]
+                if all(v is not None and -.999<=v<.16 for v in scores):
                     cuts.append(1)
     for j in range(2,len(words)-1):
         a,b=words[j-1]['end'],words[j]['start']
@@ -223,27 +232,182 @@ def _unmarked_break(cue, words, compare, turns, pitch):
             continue
         left,right=max(a-3,cue['start']),min(b+3,cue['end'])
         threshold=.27 if onset else .36
-        score=compare(left,a,b,right)
-        if score is None or not math.isfinite(score) or not -.999<=score<threshold:
+        score=_number(compare(left,a,b,right))
+        if score is None or not -.999<=score<threshold:
             continue
-        interior=compare(left+.15,a-.12,b+.12,right-.15)
-        if interior is not None and math.isfinite(interior) and -.999<=interior<threshold:
+        interior=_number(compare(left+.15,a-.12,b+.12,right-.15))
+        if interior is not None and -.999<=interior<threshold:
             cuts.append(j)
     if len(cuts)==1:
         return cuts[0]
 
 
-def _speaker_break(cue, words, compare, turns, pitch):
+def _register_step(pitch, left, a, b, right):
+    """Semitones between two steady registers that change at this gap, else 0.
+
+    One actor can glide or reset pitch between clauses. The jump across the
+    gap must therefore clearly exceed the movement within either side.
+    """
+    import math
+    def heard(*spans):
+        values=[_number(pitch(x,y)) for x,y in spans]
+        if all(v and 75<=v<=420 for v in values):
+            return [12*math.log2(v) for v in values]
+    whole=heard((left,a),(b,right)) if pitch else None
+    if not whole or abs(whole[0]-whole[1])<4:
+        return 0.
+    # The audio beside the gap must already be in its own side's register.
+    first,second=heard((left,a-.45),(a-.45,a)),heard((b,b+.45),(b+.45,right))
+    if not first or not second:
+        return 0.
+    step=max(min(first)-max(second),min(second)-max(first))
+    spread=max(abs(first[0]-first[1]),abs(second[0]-second[1]))
+    return step if step>=max(1.5,1.5*spread) else 0.
+
+
+def _person(tokens):
+    """The only grammatical subject among these words: first, second or None."""
+    first=any(t in ('я','мы') for t in tokens)
+    second=any(t in ('ты','вы') or re.search(r'..(?:ешь|ёшь|ишь)(?:ся)?$',t) for t in tokens)
+    return None if first==second else 'first' if first else 'second'
+
+
+_POSSESSIVE = '(?:й|я|е|ё|и|ю|ей|ею|его|ему|ем|ём|им|их|ими)'
+_PLURAL_POSSESSIVE = '(?:а|е|и|у|ей|ею|его|ему|ем|им|их|ими)?'
+_FIRST_CASES = re.compile('меня|мне|мно[йю]|нас|нами?|мо'+_POSSESSIVE+'|наш'+_PLURAL_POSSESSIVE)
+_SECOND_CASES = re.compile('тебя|тебе|тобо[йю]|вас|вами?|тво'+_POSSESSIVE+'|ваш'+_PLURAL_POSSESSIVE)
+
+
+def _case_reversal(tokens, j):
+    """Inflected or possessive pronouns naming a different person on each side.
+
+    A subject commonly takes the other person as its object in one sentence,
+    so any subject pronoun or second-person verb rules this evidence out.
+    """
+    if any(t in ('я','мы','ты','вы') for t in tokens) or _person(tokens):
+        return False
+    def named(part):
+        return (any(_FIRST_CASES.fullmatch(t) for t in part),
+                any(_SECOND_CASES.fullmatch(t) for t in part))
+    return {named(tokens[:j]),named(tokens[j:])}=={(True,False),(False,True)}
+
+
+def _pitch_apart(pitch, left, a, b, right, semitones=5):
+    """The two whole sides differ by at least this many semitones."""
+    import math
+    values=[_number(pitch(left,a)),_number(pitch(b,right))] if pitch else [None]
+    return (all(v and 75<=v<=420 for v in values)
+            and abs(12*math.log2(values[0]/values[1]))>=semitones)
+
+
+def _rapid_break(cue, words, compare, turns, pitch):
+    """Find a fast reply inside one unpunctuated line under a single raw label.
+
+    The pause is too short to be evidence. Require a register change, or a
+    reversal of grammatical person with distant pitch, before spending any
+    embedding, then a low voice match on both the full and the interior audio.
+    One excited actor can say both "я" and "ты", so the words never relax the
+    voice match. Inflected pronouns are weaker evidence: they need a larger
+    pitch difference and a nearly unrelated voice.
+    """
+    if (cue['end']-cue['start']>6
+            or any(re.search('[.!?…,;:—–]',w['text']) for w in words[:-1])):
+        return
+    near=[t for t in turns or () if t['start']<cue['end'] and t['end']>cue['start']]
+    if len({t.get('speaker') for t in near})!=1 or not near[0].get('speaker'):
+        return
+    def covered(x,y):
+        return sum(max(0.,min(y,t['end'])-max(x,t['start'])) for t in near)>=.8*(y-x)
+    tokens=[re.sub('[^а-яё]', '', w['text'].lower()) for w in words]
+    cuts=[]
+    for j in range(2,len(words)-1):
+        a,b=words[j-1]['end'],words[j]['start']
+        # Each side must remain a complete one-second reference by itself.
+        if not .02<=b-a<=.25 or min(a-cue['start'],cue['end']-b)<1.02:
+            continue
+        left,right=max(a-3,cue['start']),min(b+3,cue['end'])
+        if not covered(left,a) or not covered(b,right):
+            continue
+        step=_register_step(pitch,left,a,b,right)
+        person={_person(tokens[:j]),_person(tokens[j:])}=={'first','second'}
+        if step or (person and _pitch_apart(pitch,left,a,b,right,4)):
+            limit=.27 if step else .22
+            cuts.append((bool(step and person),step,b-a,j,limit,(left,a,b,right)))
+        elif _case_reversal(tokens,j) and _pitch_apart(pitch,left,a,b,right):
+            cuts.append((False,0.,b-a,j,.12,(left,a,b,right)))
+    heard=[]
+    for _,_,_,j,limit,spans in sorted(cuts,reverse=True)[:2]:
+        score=_number(compare(*spans))
+        if score is None or score<-.999:
+            return
+        heard.append((score,j,limit,spans))
+    if not heard:
+        return
+    heard.sort()
+    score,j,limit,(left,a,b,right)=heard[0]
+    # A word on the wrong side is worse than an intact line.
+    if score>=limit or (len(heard)>1 and heard[1][0]-score<.05):
+        return
+    # The strictest limit keeps more of a one-second reference.
+    outer,inner=(.06,.06) if limit==.12 else (.08,.1)
+    interior=_number(compare(left+outer,a-inner,b+inner,right-outer))
+    if interior is not None and -.999<=interior<limit:
+        return j
+
+
+def _voiced(word):
+    """False for a punctuation mark that the recognizer timed as its own token."""
+    return any(ch.isalnum() for ch in word['text'])
+
+
+def _quoted_break(cue, words, compare, turns, pitch, cues=()):
+    """Separate a short quoted line from its narrator at a detached dash.
+
+    The dash only nominates a cut. The one raw turn must also begin there, the
+    registers must differ by more than an octave error can explain, and the
+    voices must be nearly unrelated on both the full and the interior audio.
+    """
+    import math
+    voiced = [j for j, w in enumerate(words) if _voiced(w)]
+    dashes = [j for j, w in enumerate(words) if re.fullmatch('[-–—―]+', w['text'].strip())]
+    gaps = [(n, i, j) for n, (i, j) in enumerate(zip(voiced, voiced[1:]), 1)
+            if any(i < k < j for k in dashes)]
+    # A second dash can return to the first voice. Leave that line whole.
+    if (len(dashes) != 1 or len(gaps) != 1 or cue.get('overlap_intervals')
+            or any(re.search('[–—―]', words[j]['text']) for j in voiced)):
+        return
+    n, i, j = gaps[0]
+    a, b, c, d = words[voiced[0]]['start'], words[i]['end'], words[j]['start'], words[voiced[-1]]['end']
+    # Two longer sides are already judged by _unmarked_break.
+    if (min(n, len(voiced)-n) < 2 or not .10 <= c-b <= .5
+            or not .8 <= min(b-a, d-c) < 1.2 or d-a > 6):
+        return
+    near = [t for t in turns or () if t['start'] < d and t['end'] > a]
+    if (len(near) != 1 or not near[0].get('speaker')
+            or not b-.10 <= near[0]['start'] <= c+.06 or near[0]['end'] < d-.05
+            or any(o['id'] != cue['id'] and o['start'] < d-.05 and o['end'] > a+.05 for o in cues)):
+        return
+    values = [_number(pitch(a, b)), _number(pitch(c, d))] if pitch else [None]
+    if not all(v and 60 <= v <= 420 for v in values) or abs(12*math.log2(values[0]/values[1])) < 17:
+        return
+    for inset in (0., .06):
+        score = _number(compare(a+inset, b-inset, c+inset, d-inset))
+        if score is None or not -.999 <= score < .12:
+            return
+    # The dash introduces the second voice. Earlier marks close the first.
+    return dashes[0]
+
+
+def _speaker_break(cue, words, compare, turns, pitch, cues=(), rapid_compare=None):
     """A brief second voice at a timed word break can be a handoff, even
     when diarization assigns the same dominant label to the entire line.
     Compare independent clean spans and leave uncertain cases intact.
     """
-    import math
     spans = cue.get('overlap_intervals') or ()
-    if (not compare or len(words) < 4
+    if (not compare
             or cue.get('split_parent')
             or any(cue.get(k) for k in ('unclear', 'singing', 'nonverbal', 'overlapped', 'turn_overlap'))
-            or any((w.get('probability') or 0) < .7 for w in words)):
+            or any((w.get('probability') or 0) < .7 for w in words if _voiced(w))):
         return
     # Grouping wraps even one untouched ASR utterance. Keep its word
     # timings eligible, but never reopen an assembled or retimed unit.
@@ -255,8 +419,28 @@ def _speaker_break(cue, words, compare, turns, pitch):
                 or cue.get('source_intervals') != [[cue['start'], cue['end']]]
                 or any(w.get('source_cue_id') != ids[0] for w in words)):
             return
+    quoted = _quoted_break(cue, words, compare, turns, pitch, cues)
+    if quoted:
+        return quoted
+    # Only a quoted break may ignore an uncertain or untimed punctuation token.
+    if any((w.get('probability') or 0) < .7 or w['start'] >= w['end'] for w in words):
+        return
+    brief = _brief_handoff(cue, words, compare, turns, cues)
+    if brief:
+        return brief
+    if len(words) < 4:
+        return
     if not spans:
-        return _unmarked_break(cue,words,compare,turns,pitch)
+        compared=[]
+        def measured(*span):
+            compared.append(span)
+            return compare(*span)
+        cut=_unmarked_break(cue,words,measured,turns,pitch)
+        # Voices compared without a cut were refused or ambiguous. The rapid
+        # pass has weaker evidence and may only judge a line not yet heard.
+        if cut is not None or compared:
+            return cut
+        return _rapid_break(cue,words,rapid_compare or compare,turns,pitch)
     if len(spans)!=1 or not cue.get('speaker'):
         return
     a, b = spans[0]
@@ -266,9 +450,77 @@ def _speaker_break(cue, words, compare, turns, pitch):
             if a-.04 <= words[j-1]['end'] < words[j]['start'] <= b+.04
             and words[j]['start']-words[j-1]['end'] >= .08]
     if len(cuts) == 1:
-        similarity = compare(max(a-3, cue['start']), a, b, min(b+3, cue['end']))
-        if similarity is not None and math.isfinite(similarity) and -.999 <= similarity < .42:
+        similarity = _number(compare(max(a-3, cue['start']), a, b, min(b+3, cue['end'])))
+        if similarity is not None and -.999 <= similarity < .42:
             return cuts[0]
+
+
+def _brief_handoff(cue, words, compare, turns, cues=()):
+    """Separate a very short reply where the raw speaker label changes sharply.
+
+    The label change only nominates a cut. It must agree with a pause between
+    whole words, and the two voices must differ in two comparisons. The text
+    is never consulted. The caller has already checked the cue itself.
+    """
+    heard = [t for t in turns or () if t['start'] < cue['end'] and t['end'] > cue['start']]
+    if len(heard) != 2:
+        return
+    first, second = sorted(heard, key=lambda t: t['start'])
+    if (not first.get('speaker') or not second.get('speaker') or first['speaker'] == second['speaker']
+            or first['start'] > cue['start']+.05 or second['end'] <= first['end']
+            or not -.06 <= second['start']-first['end'] <= .12):
+        return
+    # Audio shared by both turns belongs to neither comparison.
+    b, c = sorted((first['end'], second['start']))
+    if any(x < b-.01 or y > c+.01 for x, y in cue.get('overlap_intervals') or ()):
+        return
+    a, d = max(first['start'], cue['start']-.32), min(second['end'], cue['end']+.32)
+    leading = b-a < d-c
+    if leading:
+        brief, outside = b-a, cue['start']-first['start']
+        d = min(d, cue['end'], c+3)
+    else:
+        brief, outside = d-c, second['end']-cue['end']
+        a = max(a, cue['start'], b-3)
+    # A brief turn reaching far outside the cue is more likely the edge of
+    # a neighboring line than a reply spoken here.
+    if outside > .32 or not .35 <= brief <= 1.2 or max(b-a, d-c) < 1.2:
+        return
+    if (any(t is not first and t is not second and t['start'] < d and t['end'] > a for t in turns)
+            or any(o['id'] != cue['id'] and o['start'] < d-.05 and o['end'] > a+.05 for o in cues)):
+        return
+
+    def held(turn, part):
+        return sum(max(0, min(turn['end'], w['end'])-max(turn['start'], w['start'])) for w in part)
+    cuts = []
+    for j in range(1, len(words)):
+        before, after = words[:j], words[j:]
+        stop, onset = before[-1]['end'], after[0]['start']
+        # Recognized words often end late, so the label can change shortly
+        # before the pause. Each word must still belong mostly to its side.
+        if (onset-stop >= .10 and stop-.25 <= b and c <= onset+.10
+                and min(stop-cue['start'], cue['end']-onset) >= .35
+                and all(held(first, [w]) > held(second, [w]) for w in before)
+                and all(held(second, [w]) > held(first, [w]) for w in after)
+                and held(first, before) >= .65*sum(w['end']-w['start'] for w in before)
+                and held(second, after) >= .65*sum(w['end']-w['start'] for w in after)):
+            cuts.append(j)
+    if len(cuts) != 1:
+        return
+    # Repeat without the turn edges. A reply too short to trim stays whole,
+    # needs a clearer first result, and is checked against later speech from
+    # the other voice, away from the change.
+    limit = .16
+    if brief >= .6:
+        inner = a+.10, b-.10, c+.10, d-.10
+    else:
+        limit = .10
+        inner = (a, b, c+.35, d-.10) if leading else (a+.10, b-.35, c, d)
+    for span, ceiling in (((a, b, c, d), limit), (inner, .16)):
+        score = _number(compare(*span))
+        if score is None or not -.999 <= score < ceiling:
+            return
+    return cuts[0]
 
 
 def split_exchanges(cues, issues, committed=(), render_start=None, *, window=None, prepared=(), revision=None, compare=None, turns=(), pitch=None):
@@ -282,6 +534,10 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
     blocked = {i.get('cue') for i in issues if i.get('kind') != 'speaker_unresolved'}
     children = {}
     result = []
+    # Two embeddings each. Lines left when a busy window runs out stay intact.
+    probes = iter(range(16))
+    def rapid_compare(*spans):
+        return compare(*spans) if next(probes, None) is not None else None
     for cue in cues:
         # Only the YouTube cue-start path supplies a window. Exact-prefix
         # recovery without a measured cut applies only to Russian.
@@ -324,7 +580,7 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
         handoff = None
         if (window and not prior and not window_cut and cue['id'] not in blocked
                 and render_start <= cue['start'] and cue['end'] <= window[1]):
-            handoff = _speaker_break(cue, words, compare, turns, pitch)
+            handoff = _speaker_break(cue, words, compare, turns, pitch, cues, rapid_compare)
             cut = handoff
         # Some recognizers include leading spaces in their word tokens,
         # others use separate words or a script without spaces. Accept only
@@ -346,7 +602,8 @@ def split_exchanges(cues, issues, committed=(), render_start=None, *, window=Non
                     ('caption', 'unclear', 'overlapped', 'turn_overlap', 'nonverbal', 'singing'))
                 or not handoff and any(a < words[cut]['start'] and b > words[cut-1]['end']
                        for a, b in cue.get('overlap_intervals', ()))
-                or any(w['start'] >= w['end'] for w in words)
+                or any(w['start'] >= w['end'] and not (handoff and w['start'] == w['end'] and not _voiced(w))
+                       for w in words)
                 or any(a['end'] > b['start'] for a, b in zip(words, words[1:]))
                 or abs(words[0]['start'] - cue['start']) > .01 or abs(words[-1]['end'] - cue['end']) > .01
                 or min(words[cut-1]['end'] - cue['start'], cue['end'] - words[cut]['start']) < .35

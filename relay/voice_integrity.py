@@ -4,8 +4,34 @@ CPU only. This detects severe changes in voicing and bandwidth, not speaker
 identity. It neither runs a second model nor adjusts the pitch of the voice.
 """
 import math
+import re
 
 from .dialogue_units import non_english_source
+
+# A shorter overlap is recorded on the cue but never flagged or relaxed.
+EDGE_OVERLAP_SECONDS = .12
+
+
+def odd_harmonics(frames, frequencies):
+    """Share of 40 ms voiced frames whose upper odd harmonics confirm their pitch.
+
+    This works without the fundamental itself. A voice really one octave
+    higher has nothing at 3, 5 and 7 times the apparent pitch.
+    """
+    import numpy as np
+    spectrum = abs(np.fft.rfft(frames*np.hanning(640),4096))**2
+    def near(multiple):
+        at = (multiple+np.linspace(-.12,.12,9))*frequencies[:,None]*4096/16000
+        return np.take_along_axis(spectrum,np.rint(at).astype(int),axis=1).max(axis=1)
+    votes = np.zeros(len(frames),dtype=int)
+    for k in (3,5,7):
+        peak = near(k)
+        # Compare with the even neighbours too: between pure tones there is
+        # almost no energy, and any ratio to the valleys is meaningless.
+        votes += ((peak > 2*(near(k-.5)+near(k+.5)))
+                  & (peak >= .05*np.maximum(near(k-1),near(k+1))))
+    steady = abs(np.log2(frequencies/np.median(frequencies))) <= .25
+    return float(np.mean((votes >= 2) & steady))
 
 
 def profile(samples, rate):
@@ -47,12 +73,13 @@ def profile(samples, rate):
         strength = region.max(axis=1)
         peaks = ((region[:,1:-1] >= region[:,:-2]) & (region[:,1:-1] > region[:,2:])
                  & (region[:,1:-1] >= np.maximum(.65,.90*strength[:,None])))
-        return strength, 16000/(first+1+np.argmax(peaks[peaks.any(axis=1)],axis=1))
+        voiced = peaks.any(axis=1)
+        return strength, 16000/(first+1+np.argmax(peaks[voiced],axis=1)), voiced
 
     # Retain the original lag range for every hard check. The wider search
     # catches sustained high notes which can look like half their true pitch.
-    strength, frequencies = periods(40)
-    _, wide = periods(26)
+    strength, frequencies, voiced = periods(40)
+    _, wide, _ = periods(26)
     minimum = max(7,len(frames)*.38)
     hz = float(np.median(frequencies)) if len(frequencies) >= minimum else None
     centre, upper = map(float, np.quantile(wide, [.5,.75])) if len(wide) >= minimum else (None,None)
@@ -66,8 +93,10 @@ def profile(samples, rate):
         if (abs(peak*25-hz) <= max(14,hz*.08) and power[peak] >= .4*power[3:17].sum()
                 and power[peak] > 4*power[max(1,round(first/2))]):
             fundamental = peak*25
+    # Below 100 Hz a 40 ms block cannot separate neighbouring harmonics.
+    harmonics = odd_harmonics(frames[voiced],frequencies) if hz and hz >= 100 else None
     return dict(low=band(75,425)-middle, high=band(4500,7100)-middle,
-                pitch=hz,fundamental=fundamental, voiced_fraction=len(wide)/len(frames),
+                pitch=hz,fundamental=fundamental,harmonics=harmonics, voiced_fraction=len(wide)/len(frames),
                 review_pitch=centre, review_upper=upper,
                 regular=float(np.median(strength)), strong=float(np.quantile(strength,.8)),
                 weak=float(np.mean(strength < .44)))
@@ -99,6 +128,14 @@ def defect(ref, take):
                 and abs(12*math.log2(take['fundamental']/ref['fundamental'])) > 8
                 and min(ref['pitch'],take['pitch']) < 180 < max(ref['pitch'],take['pitch'])):
             return 'register_shift'
+        # A low clone can lack its fundamental. Accept its upper harmonics
+        # instead, but leave a near-exact octave to the retry comparison.
+        if (9 < gap <= 11 and ref.get('fundamental') and not take.get('fundamental')
+                and (take.get('harmonics') or 0) >= .6
+                and min(ref['regular'],take['regular']) >= .76
+                and min(ref['strong'],take['strong']) >= .83
+                and ref['pitch'] > 230 and take['pitch'] < 180):
+            return 'register_shift'
         if (6 <= gap <= 9 and ref['regular'] >= .68 and ref['strong'] >= .83
                 and ref['pitch'] > 230 and take['pitch'] < 200):
             return 'register_shift'
@@ -129,6 +166,14 @@ def retry_voicing(ref, take):
     if (take['voiced_fraction'] <= .1 and take['weak'] >= .75
             and take['regular'] < .4 and take['strong'] < .5):
         return True
+    # A high voice became a low one, octaves included. Weaker harmonic support
+    # than for a hard fault is enough to compare another seed.
+    if (ref.get('pitch') and take.get('pitch') and ref['pitch'] >= 230 and take['pitch'] <= 180
+            and 12*math.log2(ref['pitch']/take['pitch']) > 9
+            and min(ref['regular'],take['regular']) >= .7
+            and (ref.get('fundamental') or (ref.get('harmonics') or 0) >= .35)
+            and (take.get('harmonics') or 0) >= .35):
+        return True
     # A mostly voiced reference can become gravelly for part of a take
     # without losing every pitched frame. Compare independent changes in
     # periodicity, voiced coverage and register before spending another seed.
@@ -156,9 +201,92 @@ def retry_voicing(ref, take):
                 and take['review_upper'] >= max(340, 2**(2.5/12) * ref['review_upper']))
 
 
+def syllables(text):
+    """Approximate spoken syllables of plain English words."""
+    count = 0
+    for word in re.findall(r'[a-z]+', text.lower().replace("'",'').replace('’','')):
+        silent = re.search(r'(?:[^aeiouyl]|[aeiouy]l)e$|[^aeiouytd]ed$|[^aeiouysxzcgh]es$', word)
+        count += max(1, len(re.findall(r'[aeiouy]+', word))-bool(silent))
+    return count
+
+
+def short_ending(samples, rate, text):
+    """Whether a brief last sentence after a real pause is too short for its words.
+
+    True is only a reason to compare a second take, never evidence for
+    suppressing speech. None means that the ending cannot be measured.
+    """
+    import numpy as np
+    from scipy.signal import medfilt
+    text = str(text or '').strip()
+    sentences = [s for s in re.split(r'[.!?…]+["\'”’)]*(?:\s+|$)', text) if s.strip()]
+    # Figures and initials say more than their letters show.
+    if len(sentences) < 2 or re.search(r'\d|[A-Z]{2}', text):
+        return None
+    last = sentences[-1]
+    wanted, before = syllables(last), syllables(' '.join(sentences[:-1]))
+    # Interjections vary too much. Punctuation inside can hold its own pause.
+    if not 2 <= len(last.split()) <= 4 or wanted < 3 or before < 4 or re.search(r'[,;:—–…]| - ', last):
+        return None
+    data = np.asarray(samples, dtype=np.float32)
+    if data.ndim == 2:
+        data = data.mean(axis=1)
+    if not 16000 <= rate <= 192000 or data.ndim != 1 or len(data) < .8*rate or not np.isfinite(data).all():
+        return None
+    # 10 ms blocks, relative to the loud parts of this take.
+    size = rate//100
+    energy = np.mean((data[:len(data)//size*size].reshape(-1,size)-data.mean())**2, axis=1)
+    if energy.max() < 1.e-7:
+        return None
+    loud = np.quantile(energy[energy >= 1.e-4*energy.max()], .9)
+    active = energy >= .001*loud
+    # Background noise can fill a real pause above that level. A long, steady
+    # stretch 20 dB below the speech is a pause too; soft words rise and fall.
+    level = medfilt(energy, 9)
+    clear = np.flatnonzero(level >= .01*loud)
+    noise = 0.
+    for a, b in zip(clear[:-1], clear[1:]):
+        if b-a > 50:
+            low, high = np.quantile(level[a+1:b], [.1,.9])
+            if .001*loud <= high <= 10*low:
+                active[a+1:b] = False
+                noise = max(noise, high)
+    if noise:
+        # The same noise before the first word or after the last is not speech.
+        for edge in (slice(clear[0]), slice(clear[-1]+1, None)):
+            active[edge] &= level[edge] >= 2*noise
+    active = np.flatnonzero(active)
+    # Only gaps of 200 ms split the speech, never a stop consonant. Clicks
+    # and faint breaths are not words.
+    parts = [(p[-1]-p[0]+1)*size/rate for p in np.split(active, np.flatnonzero(np.diff(active) > 20)+1)
+             if p[-1]-p[0] >= 5 and energy[p].max() >= .01*loud]
+    if len(parts) < 2:
+        return None
+    ending = parts[-1]
+    expected = wanted*sum(parts[:-1])/before
+    if ending > 2.5*expected:
+        return None      # the pause was earlier: this is more than the last sentence
+    def plain(sentence):
+        return re.findall(r'\w+', sentence.lower())
+    if len(parts) > 2 and plain(last) == plain(sentences[-2]) and ending >= .85*parts[-2]:
+        return False     # the same words were just as brief before
+    # Judge by the pace of this take, so that quick speech alone never counts.
+    return bool(ending < .8*expected and ending < .16*wanted)
+
+
+def short_ending_file(path, text):
+    import soundfile as sf
+    try:
+        samples, rate = sf.read(str(path), dtype='float32')
+    except (RuntimeError, OSError, ValueError):
+        return None
+    return short_ending(samples, rate, text)
+
+
 def solo_after_overlap(cue, voice):
     """Only use a proven, trimmed own reference outside every disputed span."""
-    if (cue.get('overlap_relaxed') != 'no_second_transcribed_line'
+    label=cue.get('overlap_relaxed')
+    if ((label and label != 'no_second_transcribed_line')
             or not cue.get('overlap_intervals') or not isinstance(voice,dict)):
         return False
     meta=voice.get('line_reference')
@@ -171,7 +299,13 @@ def solo_after_overlap(cue, voice):
         if (voice.get('source_intervals') != [[a,b]] or not cue['start']<=a<b<=cue['end']
                 or b-a < 1. - 1e-7):
             return False
-        return all(x<y and (x>=b or y<=a) for x,y in cue['overlap_intervals'])
+        # Only flagged overlaps are ever relaxed. A brief unflagged edge has
+        # no label, but the same trimmed reference is proof enough.
+        if not label and (cue.get('overlapped') or cue.get('turn_overlap')
+                or sum(y-x for x,y in cue['overlap_intervals']) > EDGE_OVERLAP_SECONDS+1e-6):
+            return False
+        # The reference is cut on whole samples; allow for rounding only.
+        return all(x<y and (x>=b-1e-6 or y<=a+1e-6) for x,y in cue['overlap_intervals'])
     except (TypeError,ValueError,KeyError):
         return False
 

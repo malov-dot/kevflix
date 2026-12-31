@@ -656,6 +656,8 @@ class Worker:
                 keys[index]['context'] = row['context'][:140]
             if code and code not in ('en', 'eng', 'und', 'unknown'):  # context is part of the cache key
                 keys[index].update({k: row[k][:600] for k in ('before', 'after') if isinstance(row.get(k), str) and row[k]})
+                if isinstance(row.get('retry_reason'), str) and row['retry_reason'] in russian.RETRY_NOTES:
+                    keys[index]['retry_reason'] = row['retry_reason']      # never answered with the refused take
             if code == 'en' or not code or code in ('und', 'unknown'):
                 misses.append(index)                  # passthrough / unresolved: decided without a model or the cache
                 continue
@@ -667,7 +669,7 @@ class Worker:
                 results[index] = {'english': str(hit[0]), 'basis': str(hit[1])}
         if misses:
             outcomes = self.language.english_batch([
-                keys[i] if any(k in keys[i] for k in ('context', 'before', 'after')) else
+                keys[i] if any(k in keys[i] for k in ('context', 'before', 'after', 'retry_reason')) else
                 {'text': rows[i]['text'], 'language': rows[i].get('language'), 'min_words': fuller[i],
                  **({'max_words': words[i]} if words.get(i) else {})} if fuller.get(i) else
                 (rows[i]['text'], rows[i].get('language')) + ((words[i],) if words.get(i) else ()) for i in misses])
@@ -696,6 +698,8 @@ class Worker:
             vad, beam = bool(args.get('vad', True)), int(args.get('beam_size', 5))
             task = args.get('task', 'transcribe')
             options = {key: True for key in ('spoken_numbers', 'finished_line') if args.get(key) is True}
+            if isinstance(args.get('intended'), str):  # decides which pass answers, so it is part of the cache key
+                options['intended'] = args['intended']
             return self._cached('faster-whisper-speech-v2',
                                 {'audio': self.file_identity(wav), 'language': language, 'vad': vad,
                                  'beam_size': beam, 'task': task, **options},

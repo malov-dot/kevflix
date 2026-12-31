@@ -657,8 +657,8 @@ def translate_original_dialogue(rows, extra, cues, translate, report, *, batched
             if isinstance(answer, Exception):
                 _check_caption_failure(answer)
                 continue
-            english = answer[0].strip()
             source = row['text']
+            english = russian.spoken_marks(source, answer[0].strip(), row['language'])
             if (not english or translation_artifact_reason(english, source)
                     or (already_english(source, english) and any(c.isalpha() for c in source))
                     or (row['language'] in ('ru','rus') and
@@ -749,6 +749,7 @@ def keeps_the_line(source,english,shorter,language='ru'):
 def shorter_russian(source,english,shorter):
     """The shorter wording of a Russian line with the months of its dates checked, or None when it loses part of the line."""
     from . import dialogue_review
+    shorter=russian.spoken_marks(source,shorter)
     shorter=dialogue_review.repair_months(source,russian.short_question(source,english,shorter))
     return shorter if keeps_the_line(source,english,shorter) else None
 
@@ -764,6 +765,15 @@ def translation_retry_budget(seconds):
     """Word budget for translating a line again after a truncated or empty answer: its own duration at a brisk pace, with a
     little room, never fewer than 4 words."""
     return max(4,min(60,int(float(seconds)*CONCISE_WORDS_PER_SECOND)+2))
+
+
+def translation_retry_row(row,answer,seconds):
+    """The one retry of a line whose answer cannot be spoken. An answer left in Cyrillic, or spelled in Latin letters, is named
+    in the request (russian.RETRY_NOTES): asked the same way again, the translator tends to repeat it."""
+    question=row.get('language') in ('ru','rus') and '?' in row['text']
+    reason=translation_artifact_reason(answer[0],row['text']) if isinstance(answer,tuple) else None
+    return dict(russian.alone(row) if question else russian.request(row),max_words=translation_retry_budget(seconds),
+                **({'retry_reason':reason} if reason in russian.RETRY_NOTES else {}))
 
 
 # F13 length-aware translation, step A (before the first render). Measured on the 906 published takes of the reference
@@ -964,11 +974,14 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
     clear speech, then its last word heard, then a natural pace (tempo fit <= PREFERRED_FIT_FACTOR), then the LOWEST tempo
     factor. For tied fallback takes with a known line span, prefer lower word error then the closest ending.
     When the first take has a voice fault and no attempt is safe, rescue_budget(cost_seconds) -> bool may allow ONE more take
-    of the same words (voice_rescue_text) on the first take's seed, judged like every other attempt.
+    of the same words (voice_rescue_text) on the first take's seed, judged like every other attempt. The same budget may allow
+    seed 7 for an accepted take whose last sentence sounds cut short; that alone never rejects the accepted take. The new take
+    must read back exactly, or as the very same words as the first with the last TAIL_WORDS words exact.
     A retry failing with an error `recoverable` accepts leaves the attempts so far; cancellation, resource
     waits and every other error propagate. A changed result records every attempt in receipt['seed_retry'] (seed, seconds,
     overrun, critical, error, factor, fast, accepted, plus text / tail_ok / tail_missing when they apply)."""
     if window<=0:return path,receipt
+    readings={}      # seed -> (intended, readback), only to compare two takes
     def judge(seed,got,text=None):
         seconds=float(got[1].get('seconds') or 0)
         verdict=check(*got) if check is not None else {'critical':False,'error':0.}
@@ -988,6 +1001,7 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
         entry['fast']=window_fit_factor(got[1],window)>PREFERRED_FIT_FACTOR      # F03: the window's demand, not the line-end fit
         if text is not None:entry['text']=text
         intended=verdict.get('intended') or got[1].get('requested_text') or text
+        readings[seed]=intended,verdict.get('readback')
         if repair_failed_voice and intended and verdict.get('readback') and entry['error']>0:
             requested,heard=_tail_tokens(intended),_tail_tokens(verdict['readback'])
             if (0<len(heard)<len(requested) and not any(w.isdigit() for w in heard)
@@ -1059,6 +1073,40 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
                 and not attempts[-1][0].get('possible_omission')):break
         if clear_but_word_limited(initial,receipt.get('requested_text')):break
         attempt(seed)
+    # The recognizer can complete a chopped last sentence from context. When
+    # its sound is too short, spend spare lead on the approved alternate. The
+    # first take stays accepted unless that one is provably complete.
+    completed=False
+    if (rescue_budget and len(attempts)==1 and initial['accepted'] and initial.get('tail_ok') is True
+            and primary != 7 and 7 in seeds):
+        from .voice_integrity import short_ending_file
+        spoken=receipt.get('requested_text') or receipt.get('text')
+        if short_ending_file(path,spoken):
+            initial['short_ending']=True
+            if rescue_budget(max(.75,window*.4)):
+                attempt(7)
+                alternate,got,_=attempts[-1]
+                def off_register(audio):
+                    delta=pitch_distance(audio) if pitch_distance else None
+                    return delta if delta is not None and delta>=3 else 0.
+                def same_words():
+                    (asked,first),(_,second)=readings[primary],readings[7]
+                    first,second=_tail_tokens(first),_tail_tokens(second)
+                    return bool(second) and first==second and second[-TAIL_WORDS:]==_tail_tokens(asked)[-TAIL_WORDS:]
+                # A name can be misspelled in every readback. The very same
+                # words, with an exact ending, are no worse than the first take.
+                if alternate['accepted'] and alternate['error']!=0:
+                    alternate['same_readback']=alternate['error']<=initial['error'] and same_words()
+                completed=(alternate['accepted'] and alternate.get('tail_ok') is True
+                           and not alternate.get('voice_unmeasured')
+                           and (alternate['error']==0 or alternate['same_readback'])
+                           and not alternate.get('pitch_burst') and not alternate.get('possible_omission')
+                           and alternate['factor']<=max(PREFERRED_FIT_FACTOR,initial['factor']+.02)
+                           and short_ending_file(got[0],spoken) is False
+                           and off_register(got[0])<=off_register(path))
+                if not completed and (alternate.get('voice_unmeasured') or alternate['error']!=0):
+                    # Not for its pitch either, in the comparison below.
+                    alternate.update(accepted=False,pitch_review_rejected=True)
     # With a confirmed playable lead, also check an otherwise accepted but
     # off-register line. Use the same actor, text and approved alternate. The
     # ordinary winner stays first until the stricter pitch comparison below.
@@ -1071,7 +1119,7 @@ def choose_take(path,receipt,window,*,render,fit,check=None,seeds=TAKE_RETRY_SEE
             if alternate.get('voice_unmeasured') or not alternate.get('exact_words'):
                 # No optional pitch improvement can displace words.
                 alternate.update(accepted=False,pitch_review_rejected=True)
-    usable=[item for item in attempts if item[1] is not None]
+    usable=[attempts[-1]] if completed else [item for item in attempts if item[1] is not None]
     # A bad reading can survive both approved seeds even at a normal
     # speaking rate. Try a different faithful wording on the same actor.
     def safe_voice(entry):
@@ -2637,7 +2685,7 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
     only near singing. A loud bed alone never identifies a song.
     """
     from functools import lru_cache
-    from .nonverbal import SING_LABELS, SING_LABEL_MIN, _events_dict
+    from .nonverbal import ROCK_LABELS, SING_LABELS, SING_LABEL_MIN, _events_dict
 
     anchors = [i for i, c in enumerate(cues)
                if c.get('nonverbal') in ('singing_label', 'singing_held_note', 'chant_monotone')]
@@ -2689,6 +2737,23 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
             cues[i].update(unclear=True, nonverbal='singing_continuation')
             record(i).update(reason='singing_continuation', song_rule=rule)
 
+    def mix_labels(spans):
+        """Labels of the original mix per span, {} for an unusable row. A failed or incomplete check gives []: dub normally."""
+        from .process import Cancelled
+        try:
+            rows = []
+            for events in mix_events(spans) or ():
+                ev, _ = _events_dict(events)
+                usable = events and len(ev) == len(events) and all(0. <= v <= 1. for v in ev.values())
+                rows.append(ev if usable else {})
+        except (Cancelled, ResourceYield):
+            raise
+        except (MovieConfigurationError, MovieContentFallback, OSError, RuntimeError, ValueError, TypeError) as exc:
+            import logging
+            logging.getLogger(__name__).warning('Song mix check failed: %s', type(exc).__name__)
+            return []
+        return rows if len(rows) == len(spans) else []
+
     # A short sung pickup can be the only recognized lyric in a scene.
     # Require a sustained melodic run, a singing event and an independently
     # audible accompaniment. Do not grow this decision into adjacent speech.
@@ -2735,8 +2800,7 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
                  and possible_lyric(i) and possible_lyric(i+1)]
         if pairs:
             spans = [[cues[a]['start']-origin, cues[b]['end']-origin] for a,b in pairs]
-            for pair, events in zip(pairs, mix_events(spans) or ()):
-                ev, _ = _events_dict(events)
+            for pair, ev in zip(pairs, mix_labels(spans)):
                 music, speech = ev.get('Music',0.), ev.get('Speech',1.)
                 if (music >= .4 and speech < .38 and music >= speech + .14
                         and max(ev.get(k,0.) for k in SING_LABELS) >= .03):
@@ -2745,7 +2809,7 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
     # An isolated singer can be classified as ordinary speech throughout.
     # Require repeated, rhythmically aligned words AND an independent beat
     # in the accompaniment. Grow only through connected, backed vocal cues.
-    from .chorus import scored_repeat, metered_stanzas
+    from .chorus import scored_repeat, metered_stanzas, chanted_words, spaced_words, steady_beat, struck_bed
     for verse in metered_stanzas(cues,evidence):
         if all(eligible(i) and backed(i) for i in verse):
             keep(verse,'metered_verse')
@@ -2786,7 +2850,153 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
                     chorus.append(other)
                     edge = other
             keep(chorus, 'rhythmic_refrain')
+
+    # Shouted or rapped lyrics hold no note, and sound like speech once
+    # isolated. Ask the original mix, but only about a loud, erratic voice
+    # level with its accompaniment, or a word chanted on its beat. Every cue
+    # is judged on its own audio. Only a long shouted line may be uncertain,
+    # and then two sung lines must follow or precede it on a steady beat.
+    # Without a measurable beat, both must follow it with a rock band
+    # audible, and the second must be clearly sung. People also shout and
+    # repeat themselves over rock, so a lyric always needs a vocal label.
+    def check_lyrics_in_mix():
+        if mix_events is None or background is None:
+            return
+
+        def level_with_bed(i):
+            if cues[i].get('language') not in ('ru','rus') or not eligible(i) or not backed(i):
+                return False
+            voice, levels = features(i).get('rms_active_db'), record(i).get('song_bed_db')
+            return (voice is not None and levels is not None and math.isfinite(voice)
+                    and levels[1] >= voice - 12)
+
+        def in_window(i):
+            # A cue cut off at the window edge cannot be judged on its own audio.
+            return (cues[i]['start'] >= origin - .05
+                    and cues[i]['end'] <= origin + len(background)/rate + .05)
+
+        def shouted(i):
+            f, duration = features(i), cues[i]['end'] - cues[i]['start']
+            return (duration >= 3 and (f.get('rms_active_db') or -99.) >= -24
+                    and (f.get('pitch_range_semitones') or 0.) >= 14
+                    and (f.get('jumps') or 0) >= 4 * duration
+                    and (f.get('tone_run_s') or 0.) >= .25 and (f.get('voiced_fraction') or 0.) >= .25
+                    and max(labels(i)[1:]) >= .04 and level_with_bed(i))
+
+        def continues(i):
+            speech, song, music = labels(i)
+            return level_with_bed(i) and speech < .45 and song >= .02 and music + song >= .1
+
+        def connected(starts, accept, rest=1):
+            # `rest` is the longest pause after the first connected line.
+            found = list(starts)
+            for first in starts:
+                for step in (-1, 1):
+                    i = first + step
+                    while (0 <= i < len(cues) and i not in found and accept(i)
+                           and cues[max(i, i-step)]['start'] - cues[min(i, i-step)]['end']
+                           <= (1 if i-step == first else rest)):
+                        found.append(i)
+                        i += step
+            return found
+
+        def mix_scores(ev):
+            # Only the top labels are returned: a missing one is below them all.
+            return (ev.get('Music', 0.), ev.get('Speech', min(ev.values(), default=1.)),
+                    max(ev.get(k, 0.) for k in (*SING_LABELS, 'Rapping')),
+                    max(ev.get(k, 0.) for k in ROCK_LABELS))
+
+        def song_in_mix(music, speech, voice, band):
+            # Low speech alone can be a shout buried under a loud score.
+            return music >= .5 and speech < .2 and music >= speech + .35 and voice >= .03
+
+        def lyric_in_mix(music, speech, voice, band):
+            # Weaker: never counts without other evidence beside it.
+            return music >= .4 and speech < .3 and music >= 1.6 * speech and voice >= .03
+
+        def faint_lyric_with_band(music, speech, voice, band):
+            # Only for lines after an uncertain one off the beat, judged together.
+            return music >= .4 and speech < .3 and music >= 1.6 * speech and voice >= .02 and band >= .02
+
+        def uncertain_in_mix(music, speech, voice, band):
+            return music >= .4 and speech < .4 and music >= speech + .1 and voice > 0
+
+        leads = [i for i in range(len(cues)) if shouted(i)]
+        chanted = set()
+        for run, step in chanted_words(cues):
+            run = [i for i in run if cues[i].get('language') in ('ru','rus') and eligible(i) and backed(i)]
+            if run and steady_beat(background, rate, origin, cues[run[0]]['start'], cues[run[-1]]['end'], step):
+                chanted.update(run)
+        spaced = [run for run in spaced_words(cues)
+                  if all(cues[i].get('language') in ('ru','rus') and eligible(i) and backed(i) for i in run)
+                  and struck_bed(background, rate, origin, cues[run[0]]['start'], cues[run[-1]]['end'])]
+        if not leads and not chanted and not spaced:
+            return
+        on_beat = [i for i in leads if steady_beat(background, rate, origin, cues[i]['start'], cues[i]['end'])]
+        off_beat = [[i, i+1, i+2] for i in leads if i not in on_beat and i+2 in connected([i], continues, 2.5)
+                    and struck_bed(background, rate, origin, cues[i]['start'], cues[i]['end'])]
+        # Check long cues in pieces, so a song cannot hide a spoken half.
+        # One batch of at most 12 pieces. Anything beyond it is dubbed.
+        # Groups come last, and are only worth checking whole.
+        spans, pieces = [], {}
+        single = sorted({*connected([*leads, *chanted], continues), *connected([*on_beat, *chanted], continues, 2.5)})
+        for group in [*([i] for i in single), *off_beat, *spaced]:
+            group = [i for i in group if i not in pieces]
+            counts = [math.ceil((cues[i]['end'] - cues[i]['start']) / 6) for i in group]
+            if len(spans) + sum(counts) > 12 or not all(in_window(i) for i in group):
+                continue
+            for i, count in zip(group, counts):
+                start = max(0., cues[i]['start']-origin)
+                duration = min(len(background)/rate, cues[i]['end']-origin) - start
+                pieces[i] = range(len(spans), len(spans) + count)
+                spans.extend([start + duration*n/count, start + duration*(n+1)/count] for n in range(count))
+        if not spans:
+            return
+        scores = [mix_scores(ev) for ev in mix_labels(spans)]
+        if not scores:
+            return
+        for i, rows in pieces.items():
+            record(i)['song_mix_scores'] = [list(scores[n][:3]) for n in rows]  # music, speech, voice
+            record(i)['song_mix_band'] = [scores[n][3] for n in rows]
+
+        def passing(rule):
+            return {i for i, rows in pieces.items() if all(rule(*scores[n]) for n in rows)}
+
+        confirmed = passing(song_in_mix)
+        keep(connected([i for i in leads if i in confirmed], confirmed.__contains__), 'shouted_lyrics_in_mix')
+
+        # In a dense mix a lyric can score like speech over music. A long
+        # line, uncertain in every one of its pieces, needs two sung lines
+        # connected to it. A single uncertain window is always dubbed.
+        lyrics = confirmed | passing(lyric_in_mix)
+        uncertain = {i for i in passing(uncertain_in_mix) if len(pieces[i]) >= 2}
+        passages = [connected([i], lyrics.__contains__, 2.5) for i in on_beat if i in lyrics | uncertain]
+        passages = [p for p in passages if sum(i in lyrics for i in p) >= 2]
+        # A chant repeats itself, and has already matched the beat.
+        passages += [connected([i], lyrics.__contains__, 2.5) for i in sorted(chanted & lyrics)]
+        for passage in passages:
+            keep([i for i in passage if not cues[i].get('unclear')], 'lyrics_on_beat')
+
+        # No beat was measured. Require some singer in every piece, the band
+        # itself in both lines after the uncertain one, and an unmistakable
+        # singer in the second. The first may be fainter than a lyric on its
+        # own, but then the second must make up for it in their mean.
+        banded = passing(faint_lyric_with_band)
+        for lead, *after in off_beat:
+            if lead not in uncertain or not banded.issuperset(after):
+                continue
+            voices = [scores[n][2] for i in after for n in pieces[i]]
+            if (all(scores[n][2] > 0 for n in pieces[lead])
+                    and all(scores[n][2] >= .08 for n in pieces[after[-1]])
+                    and sum(voices) >= .06 * len(voices)):
+                keep([i for i in (lead, *after) if not cues[i].get('unclear')], 'lyrics_with_band')
+        # A word repeated with rests stands or falls as a whole.
+        for run in spaced:
+            if lyrics.issuperset(run):
+                keep([i for i in run if not cues[i].get('unclear')], 'spaced_refrain')
+
     if not anchors:
+        check_lyrics_in_mix()
         return
 
     def bridge(left, right, limit):
@@ -2936,6 +3146,12 @@ def protect_song_phrases(cues, evidence, *, background=None, rate=None, origin=0
         if (len(lead) >= 3 and sum(labels(i)[1] >= .02 and labels(i)[0] < .45 and
                                     (features(i).get('tone_share') or 0) >= .6 for i in lead) >= 2):
             keep(lead, 'voiced_lead')
+
+    # A solo singer without accompaniment has no bed to confirm the lines.
+    from .chorus import melodic_chain, recurrent_verse
+    keep(melodic_chain(cues, evidence), 'melodic_chain')
+    keep(recurrent_verse(cues, evidence), 'recurrent_verse')
+    check_lyrics_in_mix()
 
     # Recognize a clipped tail from either side of an overlapping window.
     # Use only local pre-roll, since seeks and parallel preparation mean
@@ -3235,10 +3451,11 @@ class ActorPipeline:
                 'language':self._language_client(owner).device_report(),
                 'speakers':self._speaker_client(owner).device_report()}
 
-    def _speech(self,owner,wav,language=None,*,vad=True,beam_size=5,finished_line=False):
+    def _speech(self,owner,wav,language=None,*,vad=True,beam_size=5,finished_line=False,intended=None):
         """ASR through the current owner's client, called directly. The ONE authoritative raw-inference cache
         (exact content + model identity) lives in the AnalysisService's GPU child; this process adds none."""
         extra={'finished_line':True} if finished_line and self._checks_beside() else {}
+        if extra and intended is not None:extra['intended']=intended
         segments,info=self._language_client(owner).speech(wav,language,vad=vad,beam_size=beam_size,**extra)
         return segments,info
 
@@ -3305,7 +3522,7 @@ class ActorPipeline:
             if isinstance(answer,MovieContentFallback):entry['reason']=answer.fault_code
             elif isinstance(answer,Exception):raise answer
             else:
-                timed=str(answer[0]).strip()
+                timed=str(answer[0]).strip()      # never Russian: those lines are skipped above
                 entry.update(text=timed,words=english_word_count(timed))
                 reason=(translation_artifact_reason(timed,source) or ('already_english' if already_english(source,timed) else None)
                         or timed_adoptable(plain,timed,high))
@@ -3760,10 +3977,17 @@ class ActorPipeline:
                 from . import recognition_review, russian_speech
                 try:
                     # The basic check needs the resident Russian recognizer. Without it, only spare lead pays for a review.
+                    before=list(segments)
+                    hold=gap_hold(store,job_id,revision,owner) if russian_speech.configured(self.config) else None
                     segments,extra=recognition_review.recover_unheard(segments,speech,original,rate,origin,
                         render_start,render_end,analysis_wav,reread,folder,self._language_client(owner),lambda:spare(.75,gap=True),
-                        hold=gap_hold(store,job_id,revision,owner) if russian_speech.configured(self.config) else None,turns=turns)
+                        hold=hold,turns=turns)
                     russian_checks.extend(extra)
+                    # One loud word can be all that was found of a softly spoken phrase.
+                    segments,phrases=recognition_review.recover_phrases(segments,before,extra,speech,original,rate,origin,
+                        render_start,render_end,analysis_wav,reread,folder,self._language_client(owner),lambda:spare(.75,gap=True),
+                        hold=hold,turns=turns)
+                    russian_checks.extend(phrases)
                 except (MovieConfigurationError,MovieContentFallback) as exc:
                     russian_checks.append(dict(kind='acoustic_gap',result=type(exc).__name__))
                 segments,gap_checks=russian.restore_gaps(segments,turns,origin,render_start,render_end,reread)
@@ -3778,6 +4002,12 @@ class ActorPipeline:
                     russian_checks.extend(crosschecks)
             segments,turn_checks=russian.restore_turns(segments,turns,origin,render_start,render_end,reread)
             russian_checks.extend(turn_checks)
+            if spare():
+                # Last, so that it never delays the retries above. Only a YouTube window has spare lead.
+                from . import recognition_review
+                segments,first_words=recognition_review.recover_first_word(segments,turns,origin,render_start,render_end,
+                    len(recognition)/16000.,reread,speech,original,rate,folder,self._language_client(owner),lambda:spare(.5))
+                russian_checks.extend(first_words)
             elapsed=time.perf_counter()-review_start
             timing['asr']+=elapsed
             stamp+=elapsed
@@ -4268,19 +4498,28 @@ class ActorPipeline:
                         report['scene_voice_matches']=stable
                         for cid in decisions.keys() & stable.keys():
                             decisions[cid].update(result='scene',donor=stable[cid]['donor'])
-                    from .scene_consensus import local_continuity
+                    from .scene_consensus import extend_scene_voice, local_continuity
                     matched=local_continuity(active,all_cues,turns,line_voices,picks,
                         nonverbal_record,scene_pitch,scene_similarity)
                     if matched:
                         report['local_voice_matches']=matched
                         for cid in decisions.keys() & matched.keys():
                             decisions[cid].update(result='local-consensus',donor=matched[cid]['donor'])
+                    # Settle the rest of a monologue before the movie bank
+                    # chooses a different sample for each remaining line.
+                    extended=extend_scene_voice(active,all_cues,turns,line_voices,picks,bind_decisions,
+                        nonverbal_record,scene_pitch,scene_similarity,lambda:spare(.1))
+                    if extended:
+                        report['scene_run_matches']=extended
+                        for cid in decisions.keys() & extended.keys():
+                            decisions[cid].update(result='scene',donor=extended[cid]['donor'])
                     # Pitch, embedding and scene retries must pass the same sample check.
                     for cid, pick in list(picks.items()):
                         if not contaminated_reference(pick['donor'], all_cues, turns):
                             continue
                         picks.pop(cid)
-                        for key in ('second_pitch_matches', 'short_reference_matches', 'scene_voice_matches','local_voice_matches'):
+                        for key in ('second_pitch_matches', 'short_reference_matches',
+                                    'scene_voice_matches','local_voice_matches','scene_run_matches'):
                             report.get(key, {}).pop(cid, None)
                         if cid in decisions:
                             decisions[cid].update(result='rejected', reason='neighboring_speech')
@@ -4382,13 +4621,12 @@ class ActorPipeline:
                 for i,answer in zip(more,second):answers[i]=answer
             retry=[i for i,answer in enumerate(answers)
                    if (isinstance(answer,MovieContentFallback) and getattr(answer,'fault_code',None) in TRANSLATION_RETRY_CODES)
-                   or (isinstance(answer,tuple) and translation_artifact_reason(answer[0],translation_rows[i]['text']))]
+                   or (isinstance(answer,tuple) and (translation_artifact_reason(answer[0],translation_rows[i]['text'])
+                       or russian.stray_mark(translation_rows[i]['text'],answer[0],translation_rows[i].get('language'))))]
             if retry:
                 seconds={c['id']:float(c['end'])-float(c['start']) for c in active}
                 second=self._language_client(owner).english_batch(
-                    [dict(russian.alone(translation_rows[i]) if (translation_rows[i].get('language') in ('ru','rus')
-                          and '?' in translation_rows[i]['text']) else russian.request(translation_rows[i]),
-                          max_words=translation_retry_budget(seconds[translation_rows[i]['id']])) for i in retry])
+                    [translation_retry_row(translation_rows[i],answers[i],seconds[translation_rows[i]['id']]) for i in retry])
                 if len(second)!=len(retry):
                     raise MovieConfigurationError('translation_batch_mismatch',
                         'Translator answered %d retry rows for %d'%(len(second),len(retry)))
@@ -4400,7 +4638,8 @@ class ActorPipeline:
                     continue
                 if isinstance(answer,Exception):raise answer
                 english,basis=answer
-                artifact=translation_artifact_reason(english,row['text']) or (
+                english=russian.spoken_marks(row['text'],english,row.get('language'))
+                artifact=translation_artifact_reason(english,row['text']) or russian.stray_mark(row['text'],english,row.get('language')) or (
                     'translation_adds_lines' if row.get('language') in ('ru','rus') and russian.says_more(row['text'],english) else None)
                 if artifact:
                     # The model answered with commentary, Cyrillic or the source spelled in Latin letters: not a translation.
@@ -4428,6 +4667,8 @@ class ActorPipeline:
                     else:
                         owner.check()
                         translated_rows=reviewed
+                        for row in translated_rows:
+                            row['english']=russian.spoken_marks(sources[row['id']]['text'],row['english'],sources[row['id']].get('language'))
                         report['translation_review']={'checked':len(translated_rows),'retries':review}
             # Correct the full wording first: every shorter one is compared with it.
             date_repairs=dialogue_review.repair_dates(sources,translated_rows)
@@ -4732,7 +4973,7 @@ class ActorPipeline:
         def readback_of(english,audio,seconds):
             """What an English take sounds like to the recognizer (no VAD trimming of short clips) and whether it changed a
             number or a negation. Shared by the seed search and the final verification, so both read the same result."""
-            heard,info=self._speech(owner,str(audio),'en',vad=seconds>=2,beam_size=1,finished_line=True)
+            heard,info=self._speech(owner,str(audio),'en',vad=seconds>=2,beam_size=1,finished_line=True,intended=english)
             text=' '.join(x['text'] for x in heard)
             fast_error=word_error(english,text)
             # An empty or repetitive fast pass already ran the full check
@@ -4760,8 +5001,8 @@ class ActorPipeline:
             if isinstance(answer,Exception):
                 if _beta.is_cue_unavailable(self.config,answer) or isinstance(answer,MovieContentFallback):return None
                 raise answer
-            english=str(answer[0]).strip()
-            if translation_artifact_reason(english,source['text']):return None
+            english=russian.spoken_marks(source['text'],str(answer[0]).strip(),code)
+            if translation_artifact_reason(english,source['text']) or russian.stray_mark(source['text'],english,code):return None
             if _units.non_english_source(code):
                 if code in ('ru','rus'):
                     english=shorter_russian(source['text'],cue['english'],english)
@@ -4779,7 +5020,8 @@ class ActorPipeline:
             if isinstance(answer,Exception):
                 if _beta.is_cue_unavailable(self.config,answer) or isinstance(answer,MovieContentFallback):return None
                 raise answer
-            english=str(answer[0]).strip()
+            english=russian.spoken_marks(source['text'],str(answer[0]).strip(),code)
+            if russian.stray_mark(source['text'],english,code):return None
             return english if english and english!=cue['english'] else None
         voice_check=None
         if (self._audio_stream or {}).get('kevflix_youtube_id') and _beta.beta_settings(self.config):
